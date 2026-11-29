@@ -1186,7 +1186,11 @@ class Magnitude(Number[_T]):
 
 
 class Date(Number[_T]):
-    """Date parameter of datetime or date type."""
+    """Date parameter of datetime or date type.
+
+    Serialization preserves the UTC offset of aware datetimes. Deserialization
+    restores a fixed-offset timezone.
+    """
 
     _slot_defaults = {**Number._slot_defaults, 'default': None}
 
@@ -1277,13 +1281,19 @@ class Date(Number[_T]):
             return None
         if not isinstance(value, (dt.datetime, dt.date)): # i.e np.datetime64
             value = value.astype(dt.datetime)
+        if isinstance(value, dt.datetime) and value.utcoffset() is not None:
+            return value.isoformat(timespec="microseconds")
         return value.strftime("%Y-%m-%dT%H:%M:%S.%f")
 
     @classmethod
     def deserialize(cls, value: str | None) -> dt.datetime | None:
         if value == 'null' or value is None:
             return None
-        return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
+        date_format = "%Y-%m-%dT%H:%M:%S.%f"
+        try:
+            return dt.datetime.strptime(value, date_format)
+        except ValueError:
+            return dt.datetime.strptime(value, date_format + "%z")
 
 
 class CalendarDate(Number[_T]):

@@ -4082,13 +4082,13 @@ class Parameters:
         >>> class P(param.Parameterized):
         ...     a = param.Number()
         ...     b = param.String()
-        >>> p = P(a=1, b="hello")
+        >>> p = P(name="example", a=1, b="hello")
 
         Serialize parameters:
 
         >>> serialized_data = p.param.serialize_parameters()
         >>> serialized_data
-        '{"name": "P00002", "a": 1, "b": "hello"}'
+        '{"name": "example", "a": 1, "b": "hello"}'
         """
         if mode not in Parameter._serializers:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')

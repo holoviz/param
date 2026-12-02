@@ -1199,7 +1199,7 @@ def output(func, *output, **kw):
     def _output(*args,**kw):
         return func(*args,**kw)
 
-    _output._dinfo = _dinfo  # type: ignore[attr-defined, ty:unresolved-attribute]  # pyright: ignore[reportAttributeAccessIssue]
+    _output._dinfo = _dinfo  # type: ignore[attr-defined, ty:missing-attribute]  # pyright: ignore[reportAttributeAccessIssue]
 
     return _output
 
@@ -4344,7 +4344,7 @@ class Parameters:
         >>> p.param.values(onlychanged=True)
         {'a': 10}
         """
-        param_objs = self_.objects('existing')  # type: ignore[union-attr, ty:unresolved-attribute]
+        param_objs = self_.objects('existing')  # type: ignore[union-attr, ty:missing-attribute]
 
         vals = []
         for name, val in param_objs.items():
@@ -4368,7 +4368,7 @@ class Parameters:
         If name is not dynamic, its current value is returned
         (i.e. equivalent to ``getattr(name)``).
         """
-        param_obj = self_.objects('existing').get(name)  # type: ignore[union-attr, ty:unresolved-attribute]
+        param_obj = self_.objects('existing').get(name)  # type: ignore[union-attr, ty:missing-attribute]
         if not param_obj:
             return getattr(self_.self_or_cls, name)
         elif not hasattr(param_obj, '_force'):
@@ -4422,14 +4422,14 @@ class Parameters:
         if parameters and name in parameters:
             param_obj: Parameter | None = parameters[name]
         else:
-            param_obj = self_.objects('existing').get(name)  # type: ignore[union-attr, ty:unresolved-attribute]
+            param_obj = self_.objects('existing').get(name)  # type: ignore[union-attr, ty:missing-attribute]
 
         if not param_obj:
             value = getattr(cls_or_slf, name)
 
         # CompositeParameter detected by being a Parameter and having 'attribs'
         elif hasattr(param_obj, 'attribs'):
-            value = [self_.get_value_generator(a) for a in param_obj.attribs]  # type: ignore[union-attr, ty:unresolved-attribute]
+            value = [self_.get_value_generator(a) for a in param_obj.attribs]  # type: ignore[union-attr, ty:missing-attribute]
 
         # not a Dynamic Parameter
         elif not hasattr(param_obj, '_value_is_dynamic'):
@@ -4484,12 +4484,12 @@ class Parameters:
         -0.7312715117751976
         """
         cls_or_slf = self_.self_or_cls
-        param_obj = self_.objects('existing').get(name)  # type: ignore[union-attr, ty:unresolved-attribute]
+        param_obj = self_.objects('existing').get(name)  # type: ignore[union-attr, ty:missing-attribute]
 
         if not param_obj:
             value = getattr(cls_or_slf,name)
         elif hasattr(param_obj,'attribs'):
-            value = [self_.inspect_value(a) for a in param_obj.attribs]  # type: ignore[union-attr, ty:unresolved-attribute]
+            value = [self_.inspect_value(a) for a in param_obj.attribs]  # type: ignore[union-attr, ty:missing-attribute]
         elif not hasattr(param_obj,'_inspect'):
             value = getattr(cls_or_slf, name)
         else:
@@ -5453,7 +5453,7 @@ class ParameterizedMetaclass(type):
 
     @property
     def __get_params(mcs) -> Parameters:
-        return mcs._param__parameters  # type: ignore[attr-defined,return-value, ty:invalid-return-type]
+        return mcs._param__parameters  # type: ignore[attr-defined,return-value, ty:invalid-explicit-return]
 
     def __set_name(mcs, name: str, dict_: dict[str, t.Any]):
         """
@@ -5528,7 +5528,7 @@ class ParameterizedMetaclass(type):
             return False
 
     def __get_private(mcs) -> _ClassPrivate:
-        return mcs._param__private  # type: ignore[attr-defined,return-value, ty:invalid-return-type]  # pyright: ignore[reportReturnType]
+        return mcs._param__private  # type: ignore[attr-defined,return-value, ty:invalid-explicit-return]  # pyright: ignore[reportReturnType]
 
     def __get_signature(mcs) -> inspect.Signature | None:
         """
@@ -6828,7 +6828,7 @@ class ParamOverrides(dict):
         else:
             dict.__setattr__(self,name,val)
 
-    def get(self, key: str, default: t.Any = None) -> t.Any:
+    def get(self, key: str, default: t.Any = None) -> t.Any:  # ty: ignore[incompatible-method-override]
         """
         Retrieve the value for a given key, with a default if the key is not found.
 
@@ -7003,7 +7003,7 @@ class ParameterizedFunction(Parameterized, t.Generic[_P, _R]):
             params.pop('name')
             cls = self_or_cls.__class__
 
-        inst = Parameterized.__new__(cls)  # pyrefly: ignore[bad-argument-type]
+        inst = t.cast("Self", Parameterized.__new__(cls))  # pyrefly: ignore[bad-argument-type]
         Parameterized.__init__(inst, **params)
         if 'name' in params:
             setattr(inst, "__name__", params['name'])

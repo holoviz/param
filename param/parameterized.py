@@ -4346,7 +4346,7 @@ class Parameters:
         """
         param_objs = self_.objects('existing')  # type: ignore[union-attr, ty:missing-attribute]
 
-        vals = []
+        vals: list[tuple[str, t.Any]] = []
         for name, val in param_objs.items():
             value = self_.get_value_generator(name, param_objs)
             if name == 'name' and onlychanged and isinstance(value, str) and _is_auto_name(self_.cls.__name__, value):
@@ -6041,7 +6041,7 @@ script_repr_reg[FunctionType] = function_script_repr
 #: before every call to __db_print, and is expected to evaluate to a
 #: string that is suitable for prefixing messages and warnings (such
 #: as some indicator of the global state).
-dbprint_prefix = None
+dbprint_prefix: Callable[[], str] | None = None
 
 
 def truncate(str_, maxlen = 30):

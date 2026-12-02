@@ -678,13 +678,16 @@ class _HasTypes(t.Protocol):
     def types(cls) -> abc.Iterable[type]: ...
 
 class _GeneratorIsMeta(type):
-    def __instancecheck__(cls: type[_HasTypes], inst):
+    if t.TYPE_CHECKING:
+        def types(cls) -> abc.Iterable[type]: ...
+
+    def __instancecheck__(cls, inst: t.Any) -> bool:
         return isinstance(inst, tuple(cls.types()))
 
-    def __subclasscheck__(cls: type[_HasTypes], sub: type) -> bool:
+    def __subclasscheck__(cls, sub: type) -> bool:
         return issubclass(sub, tuple(cls.types()))
 
-    def __iter__(cls: type[_HasTypes]) -> abc.Iterator[type]:
+    def __iter__(cls) -> abc.Iterator[type]:
         yield from cls.types()
 
 class _GeneratorIs(metaclass=_GeneratorIsMeta):

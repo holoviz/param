@@ -1,5 +1,6 @@
 """Unit test for Parameterized."""
 import abc
+import contextvars
 import inspect
 import re
 import sys
@@ -1128,6 +1129,40 @@ class TestSharedParameters(unittest.TestCase):
     def test_shared_list(self):
         self.assertTrue(self.p1.inst is self.p2.inst)
         self.assertTrue(self.p1.param['inst'].default is not self.p2.inst)
+
+    def test_shared_parameters_does_not_leak_to_other_thread(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def share():
+            with shared_parameters():
+                entered.set()
+                release.wait(timeout=5)
+
+        thread = threading.Thread(target=contextvars.Context().run, args=(share,))
+        thread.start()
+        entered.wait(timeout=5)
+        p1, p2 = TestPO(), TestPO()
+        release.set()
+        thread.join(timeout=5)
+        self.assertTrue(p1.inst is not p2.inst)
+
+    def test_shared_parameters_kept_until_own_block_exits(self):
+        entered, exited = threading.Event(), threading.Event()
+
+        def share():
+            with shared_parameters():
+                entered.set()
+            exited.set()
+
+        with shared_parameters():
+            p1 = TestPO()
+            thread = threading.Thread(target=contextvars.Context().run, args=(share,))
+            thread.start()
+            entered.wait(timeout=5)
+            exited.wait(timeout=5)
+            thread.join(timeout=5)
+            p2 = TestPO()
+        self.assertTrue(p1.inst is p2.inst)
 
 
 def test_inheritance_None_is_not_special_cased_default():

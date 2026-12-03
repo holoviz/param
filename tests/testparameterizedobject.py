@@ -1,5 +1,6 @@
 """Unit test for Parameterized."""
 import abc
+import contextvars
 import inspect
 import re
 import sys
@@ -333,6 +334,88 @@ class TestParameterized(unittest.TestCase):
         assert testpo.param['const'].constant
         assert TestPO.param['const'].constant
         assert TestPO.param['const'].default not in (670, 891)
+
+    def test_edit_constant_does_not_modify_parameters(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            testpo.const = 2
+            assert testpo.param['const'].constant
+            assert TestPO.param['const'].constant
+        assert testpo.const == 2
+
+    def test_edit_constant_does_not_leak_to_other_instance(self):
+        a, b = TestPO(), TestPO()
+        initial = b.const
+        with edit_constant(a):
+            with pytest.raises(TypeError, match="Constant parameter 'const'"):
+                b.const = 5
+        assert b.const == initial
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            b.const = 6
+
+    def test_edit_constant_does_not_leak_to_other_thread(self):
+        testpo = TestPO()
+        initial = testpo.const
+        errors = []
+        def set_const():
+            try:
+                testpo.const = 5
+            except TypeError as e:
+                errors.append(e)
+        with edit_constant(testpo):
+            thread = threading.Thread(target=contextvars.Context().run, args=(set_const,))
+            thread.start()
+            thread.join()
+        assert len(errors) == 1
+        assert testpo.const == initial
+
+    def test_edit_constant_exit_out_of_order(self):
+        a, b = TestPO(), TestPO()
+        cm_a, cm_b = edit_constant(a), edit_constant(b)
+        cm_a.__enter__()
+        cm_b.__enter__()
+        cm_a.__exit__(None, None, None)
+        b.const = 7
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            a.const = 7
+        cm_b.__exit__(None, None, None)
+        assert b.const == 7
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            b.const = 8
+
+    def test_edit_constant_nested_same_object(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            with edit_constant(testpo):
+                testpo.const = 2
+            testpo.const = 3
+        assert testpo.const == 3
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            testpo.const = 4
+
+    def test_edit_constant_does_not_outlive_block_in_copied_context(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            ctx = contextvars.copy_context()
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            ctx.run(setattr, testpo, 'const', 2)
+
+    def test_edit_constant_does_not_invalidate_init_cache(self):
+        class P(param.Parameterized):
+            c = param.Integer(0, constant=True)
+            l = param.List([], instantiate=True)
+
+        p = P()
+        invalidated = []
+        original = param.Parameter._invalidate_init_cache
+        param.Parameter._invalidate_init_cache = lambda self: invalidated.append(self)
+        try:
+            with edit_constant(p):
+                p.c = 1
+                assert P().l is not P.l
+        finally:
+            param.Parameter._invalidate_init_cache = original
+        assert invalidated == []
 
     def test_edit_constant_does_not_mutate_cls_value_if_not_constant(self):
         # Regression https://github.com/holoviz/param/issues/1100

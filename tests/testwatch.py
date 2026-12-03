@@ -1814,3 +1814,128 @@ def test_changed_comparison_runs_once_per_event(count_changed, what):
     set_x([{'a': 1}] if what == 'value' else 3)
     assert len(count_changed) == 1
     assert acc.call_count() == 1
+
+
+def _run_concurrently(fn, n_threads=8):
+    barrier = threading.Barrier(n_threads)
+    errors = []
+
+    def target(i):
+        try:
+            barrier.wait(timeout=5)
+            fn(i)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=target, args=(i,)) for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    return errors
+
+
+class TestConcurrentWatcherRegistration:
+
+    def test_unwatch_from_finalizer_during_swap_does_not_deadlock(self):
+        # A GC finalizer (such as the one rx uses to drop dead watchers) can
+        # run while _register_watcher holds the lock that guards the swap.
+        class P(param.Parameterized):
+            x = param.Number(0)
+
+        p = P()
+        dead = p.param.watch(lambda event: None, 'x')
+        lock = param.parameterized._watcher_lock
+        finalized = []
+
+        class FinalizerOnAcquire:
+            def __enter__(self):
+                if not lock.acquire(timeout=2):
+                    raise RuntimeError('deadlock')
+                if not finalized:
+                    finalized.append(True)
+                    try:
+                        p.param.unwatch(dead)
+                    except BaseException:
+                        lock.release()
+                        raise
+
+            def __exit__(self, *exc_info):
+                lock.release()
+
+            def _is_owned(self):
+                return lock._is_owned()
+
+        param.parameterized._watcher_lock = FinalizerOnAcquire()
+        try:
+            live = p.param.watch(lambda event: None, 'x')
+        finally:
+            param.parameterized._watcher_lock = lock
+        assert p.param.watchers['x']['value'] == [live]
+
+    def test_concurrent_watch_keeps_every_watcher(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        n_threads = 8
+        for _ in range(150):
+            p = P()
+            errors = _run_concurrently(lambda i: p.param.watch(lambda e: None, 'x'), n_threads)
+            assert errors == []
+            assert len(p.param.watchers['x']['value']) == n_threads
+
+    def test_concurrent_watch_and_unwatch(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        p = P()
+        keep = [p.param.watch(lambda e: None, 'x') for _ in range(8)]
+
+        def churn(i):
+            for _ in range(50):
+                p.param.unwatch(p.param.watch(lambda e: None, 'x'))
+
+        assert _run_concurrently(churn) == []
+        assert p.param.watchers['x']['value'] == keep
+
+    def test_watcher_unwatching_itself_does_not_skip_the_next(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        calls = []
+
+        def first(event):
+            calls.append('first')
+            P.param.unwatch(watcher)
+
+        watcher = P.param.watch(first, 'x', what='precedence')
+        P.param.watch(lambda e: calls.append('second'), 'x', what='precedence')
+        P.param.x.precedence = 1
+        assert calls == ['first', 'second']
+
+
+class TestConcurrentRefRewiring:
+
+    def test_concurrent_ref_updates_leave_one_ref_watcher(self):
+        class Source(param.Parameterized):
+            x = param.Number(default=0)
+
+        class Target(param.Parameterized):
+            x = param.Number(default=0, allow_refs=True)
+
+        sources = [Source() for _ in range(8)]
+        target = Target()
+
+        def repoint(i):
+            for _ in range(30):
+                target.x = sources[i].param.x
+
+        assert _run_concurrently(repoint) == []
+        assert len(target._param__private.ref_watchers) == 1
+        current = target._param__private.refs['x'].owner
+        registered = [
+            s for s in sources
+            if any(getattr(w.fn, '__self__', None) is not None and w.fn.__self__.self is target
+                   for w in s.param.watchers.get('x', {}).get('value', []))
+        ]
+        assert registered == [current]

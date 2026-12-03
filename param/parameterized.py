@@ -20,6 +20,7 @@ import operator
 import os
 import re
 import sys
+import threading
 import types
 import typing as t
 import warnings
@@ -790,6 +791,29 @@ def batch() -> Generator[None, None, None]:
             # The propagating exception's traceback holds this frame;
             # drop the references to it (see _flush_batch).
             error = flush_error = None
+
+
+# Guards swapping in a new watcher list in `_register_watcher`. The lists
+# are replaced rather than mutated, so readers iterate a stable snapshot
+# without it. Only held for a lookup and a store, but a pending GC can
+# still run a finalizer there that (un)registers a watcher: rather than
+# deadlocking or interleaving with the swap, such a registration is
+# recorded in `_watcher_swaps` under the thread's id and applied by the
+# swapping call once it releases the lock. An RLock only so that
+# `_is_owned` can tell; it is never acquired recursively.
+_watcher_lock = threading.RLock()
+_watcher_swaps: dict[int, tuple] = {}
+
+# Serialise rewiring the reference and dynamic dependency watchers of an
+# object (`_rewatch_refs`, `_update_deps`), which removes its old watchers
+# and registers new ones in several steps. Striped by object to avoid a
+# lock per instance; they may take `_watcher_lock` but never the other
+# way round.
+_rewire_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _rewire_lock(obj) -> threading.RLock:
+    return _rewire_locks[(id(obj) >> 4) % len(_rewire_locks)]
 
 
 @contextmanager
@@ -3210,15 +3234,18 @@ class Parameters:
 
     def _rewatch_refs(self_, name: str, refs: dict[str, t.Any]):
         # must be called from `_update_ref` or `_remove_ref`
-        param_private = t.cast("Parameterized", self_.self)._param__private
-        if name in param_private.async_refs:
-            param_private.async_refs.pop(name).cancel()
-        for _, watcher in param_private.ref_watchers:
-            watcher.remove()
-        param_private.ref_watchers = []
-        deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
-        self_._setup_refs(deps)
-        param_private.refs = refs
+        obj = t.cast("Parameterized", self_.self)
+        param_private = obj._param__private
+        with _rewire_lock(obj):
+            async_ref = param_private.async_refs.pop(name, None)
+            if async_ref is not None:
+                async_ref.cancel()
+            for _, watcher in param_private.ref_watchers:
+                watcher.remove()
+            param_private.ref_watchers = []
+            deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
+            self_._setup_refs(deps)
+            param_private.refs = refs
 
     def _sync_refs(self_, *events):
         if self_.self is None:
@@ -3291,8 +3318,9 @@ class Parameters:
         if self_.self is None:
             return 0
         private = self_.self._param__private
-        private.async_ref_scheduled[pname] += 1
-        return private.async_ref_scheduled[pname]
+        with _rewire_lock(self_.self):
+            private.async_ref_scheduled[pname] += 1
+            return private.async_ref_scheduled[pname]
 
     def _settle_async_ref(self_, pname: str, generation: int):
         """
@@ -3433,23 +3461,25 @@ class Parameters:
                 m = getattr(self_.self, method)
                 if on_init and m not in init_methods:
                     init_methods.append(m)
-            elif dynamic:
-                for w in obj._param__private.dynamic_watchers.pop(method, []):
-                    w.remove()
-            else:
+            elif not dynamic:
                 continue
 
-            # Resolve dynamic dependencies one-by-one to be able to trace their watchers
-            grouped = defaultdict(list)
-            for ddep in dynamic:
-                for dep in _resolve_mcs_deps(obj, [], [ddep]):
-                    grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
+            with _rewire_lock(obj):
+                if not init:
+                    for w in obj._param__private.dynamic_watchers.pop(method, []):
+                        w.remove()
 
-            for group in grouped.values():
-                watcher = self_._watch_group(
-                    obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
-                )
-                obj._param__private.dynamic_watchers[method].append(watcher)
+                # Resolve dynamic dependencies one-by-one to be able to trace their watchers
+                grouped = defaultdict(list)
+                for ddep in dynamic:
+                    for dep in _resolve_mcs_deps(obj, [], [ddep]):
+                        grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
+
+                for group in grouped.values():
+                    watcher = self_._watch_group(
+                        obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
+                    )
+                    obj._param__private.dynamic_watchers[method].append(watcher)
         for m in init_methods:
             if iscoroutinefunction(m):
                 async_executor(m)
@@ -4728,6 +4758,13 @@ class Parameters:
                 'Parameterized instance constructor before trying to set up a watcher.',
             )
 
+        if _watcher_lock._is_owned():
+            # Re-entered while this thread holds _watcher_lock, e.g. by a
+            # GC finalizer that unwatches; applied once the swap is done.
+            me = threading.get_ident()
+            _watcher_swaps[me] = (*_watcher_swaps.get(me, ()), (self_, action, watcher, what))
+            return
+
         parameter_names = watcher.parameter_names
         cls_param = self_.cls.param
         for parameter_name in parameter_names:
@@ -4737,28 +4774,39 @@ class Parameters:
 
             if self_.self is not None and what == "value":
                 instance_watchers = self_.self._param__private.watchers
-                if parameter_name not in instance_watchers:
-                    instance_watchers[parameter_name] = {}
-                if what not in instance_watchers[parameter_name]:
-                    instance_watchers[parameter_name][what] = []
-                watchers = instance_watchers[parameter_name][what]
+                param_watchers = instance_watchers.get(parameter_name)
+                if param_watchers is None:
+                    param_watchers = instance_watchers.setdefault(parameter_name, {})
             else:
                 param_watchers = self_[parameter_name].watchers
-                if what not in param_watchers:
-                    param_watchers[what] = []
-                watchers = param_watchers[what]
 
-            if action == 'append':
-                watchers.append(watcher)
-            else:
-                # Matches by value (Watcher is a namedtuple), which is
-                # what lets unwatch keep working on a Watcher rebuilt
-                # with the same fields, e.g. by Parameterized.__setstate__
-                # after a copy or unpickle. Missing is a no-op.
-                try:
-                    watchers.remove(watcher)
-                except ValueError:
-                    pass
+            # Build the new list outside the lock and only swap it in if
+            # nobody else did in the meantime: comparing watchers and
+            # allocating can run arbitrary code, including a GC finalizer
+            # that unwatches.
+            while True:
+                old = param_watchers.get(what, ())
+                if action == 'append':
+                    watchers = [*old, watcher]
+                else:
+                    # Matches by value (Watcher is a namedtuple), which is
+                    # what lets unwatch keep working on a Watcher rebuilt
+                    # with the same fields, e.g. by Parameterized.__setstate__
+                    # after a copy or unpickle. Missing is a no-op.
+                    try:
+                        index = old.index(watcher)
+                    except ValueError:
+                        break
+                    watchers = [*old[:index], *old[index + 1:]]
+                with _watcher_lock:
+                    swapped = param_watchers.get(what, ()) is old
+                    if swapped:
+                        param_watchers[what] = watchers
+                if _watcher_swaps:
+                    for (obj_param, *args) in _watcher_swaps.pop(threading.get_ident(), ()):
+                        obj_param._register_watcher(*args)
+                if swapped:
+                    break
 
     def watch(
         self_,

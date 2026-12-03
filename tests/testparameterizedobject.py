@@ -2038,14 +2038,14 @@ def test_no_op_slot_set_does_not_invalidate_init_cache():
 
     P.param.objects('existing')
     private = P._param__private
-    assert private.params_to_deepcopy is not None
+    assert private.init_cache is not None
 
     P.param.x.constant = P.param.x.constant
     P.param.x.instantiate = P.param.x.instantiate
-    assert private.params_to_deepcopy is not None
+    assert private.init_cache is not None
 
     P.param.x.constant = not P.param.x.constant
-    assert private.params_to_deepcopy is None
+    assert private.init_cache is None
 
 
 def test_cls_parameters_rebuild_survives_concurrent_invalidation():
@@ -2062,9 +2062,7 @@ def test_cls_parameters_rebuild_survives_concurrent_invalidation():
                     owner = None
                 if owner is not None:
                     private = owner._param__private
-                    private.params_to_deepcopy = None
-                    private.params_to_ref = None
-                    private.params_with_default_factory = None
+                    private.init_cache = None
             return super().__getattribute__(key)
 
     class P(param.Parameterized):
@@ -2077,9 +2075,7 @@ def test_cls_parameters_rebuild_survives_concurrent_invalidation():
     # branch that reuses the already cached parameters
     private = P._param__private
     assert private.params
-    private.params_to_deepcopy = None
-    private.params_to_ref = None
-    private.params_with_default_factory = None
+    private.init_cache = None
 
     assert set(P.param.objects('existing')) == {'name', 'a', 'b'}
 
@@ -2135,3 +2131,63 @@ def test_param_namespace_getattr_does_not_mask_descriptor_errors():
             P().param.objects('existing')
     finally:
         parameterized.Parameters._cls_parameters = original
+
+
+def _run_threads(*targets):
+    errors = []
+    barrier = threading.Barrier(len(targets))
+
+    def wrap(fn):
+        def run():
+            try:
+                barrier.wait(timeout=5)
+                fn()
+            except Exception as e:
+                errors.append(e)
+        return run
+
+    threads = [threading.Thread(target=wrap(fn)) for fn in targets]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    return errors
+
+
+def test_init_cache_invalidation_does_not_skip_instantiate():
+    class P(param.Parameterized):
+        c = param.Integer(0, constant=True)
+        l = param.List([], instantiate=True)
+
+    stop = threading.Event()
+    shared = []
+
+    def toggle():
+        while not stop.is_set():
+            P.param.c.constant = False
+            P.param.c.constant = True
+
+    def make():
+        try:
+            for _ in range(1500):
+                if P().l is P.l:
+                    shared.append(True)
+        finally:
+            stop.set()
+
+    errors = _run_threads(toggle, toggle, make, make, make, make)
+    assert errors == []
+    assert shared == []
+
+
+def test_concurrent_first_access_shares_instance_parameter():
+    class P(param.Parameterized):
+        x = param.Number(0)
+
+    for _ in range(200):
+        p = P()
+        seen = []
+        errors = _run_threads(*[lambda: seen.append(p.param.x)] * 8)
+        assert errors == []
+        assert all(s is seen[0] for s in seen)
+

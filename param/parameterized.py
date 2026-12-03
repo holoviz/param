@@ -1025,10 +1025,12 @@ def _instantiated_parameter(parameterized: Parameterized, param: Parameter):
         if key is None:
             raise ValueError("Parameter name is not set")
 
-        if key not in parameterized._param__private.params:
-            parameterized._param__private.params[key] = _instantiate_param_obj(param, parameterized)
-
-        param = parameterized._param__private.params[key]
+        params = parameterized._param__private.params
+        instance_param = params.get(key)
+        if instance_param is None:
+            # setdefault so that concurrent first accesses share one copy.
+            instance_param = params.setdefault(key, _instantiate_param_obj(param, parameterized))
+        param = instance_param
 
     return param
 
@@ -2274,11 +2276,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         if owner is None:
             return
         private = owner._param__private
-        if not hasattr(private, 'params_to_deepcopy'):
-            return
-        private.params_to_deepcopy = None
-        private.params_to_ref = None
-        private.params_with_default_factory = None
+        if isinstance(private, _ClassPrivate):
+            private.init_cache = None
 
     def __getattribute__(self, key: str) -> t.Any:
         """
@@ -3111,9 +3110,7 @@ class Parameters:
         """
         self = self_.self
         objects = self_._cls_parameters
-        private = self_.cls._param__private
-        params_to_deepcopy = private.params_to_deepcopy or []
-        params_to_ref = private.params_to_ref or []
+        params_to_deepcopy, params_to_ref, _ = _init_cache(self_.cls)
 
         if not params and not params_to_deepcopy and not params_to_ref:
             return {}, {}, set()
@@ -3743,22 +3740,6 @@ class Parameters:
         private = cls._param__private
         pdict = private.params
         if pdict:
-            if private.params_to_deepcopy is None or private.params_to_ref is None or private.params_with_default_factory is None:
-                to_deepcopy = []
-                to_ref = []
-                with_default_factory = []
-                for pname, pobj in pdict.items():
-                    if pname == 'name':
-                        continue
-                    if pobj.default_factory is not None:
-                        with_default_factory.append((pname, pobj))
-                    elif pobj.instantiate:
-                        to_deepcopy.append(pobj)
-                    elif pobj.constant:
-                        to_ref.append(pobj)
-                private.params_to_deepcopy = to_deepcopy
-                private.params_to_ref = to_ref
-                private.params_with_default_factory = with_default_factory
             return pdict
 
         paramdict = {}
@@ -3767,28 +3748,13 @@ class Parameters:
                 if isinstance(val, Parameter):
                     paramdict[name] = val
 
-        params_to_deepcopy: list[Parameter] = []
-        params_to_ref: list[Parameter] = []
-        params_with_default_factory: list[tuple[str, Parameter]] = []
-        for pname, pobj in paramdict.items():
-            if pname == 'name':
-                continue
-            if pobj.default_factory is not None:
-                params_with_default_factory.append((pname, pobj))
-            elif pobj.instantiate:
-                params_to_deepcopy.append(pobj)
-            elif pobj.constant:
-                params_to_ref.append(pobj)
-
         # We only want the cache to be visible to the cls on which
         # params() is called, so we mangle the name ourselves at
         # runtime (if we were to mangle it now, it would be
         # _Parameterized.__params for all classes).
         # cls._param__private.params[f'_{cls.__name__}__params'] = paramdict
+        private.init_cache = _build_init_cache(paramdict)
         private.params = paramdict
-        private.params_to_deepcopy = params_to_deepcopy
-        private.params_to_ref = params_to_ref
-        private.params_with_default_factory = params_with_default_factory
         return paramdict
 
     def objects(self_, instance: t.Literal[True, False, 'existing'] = True) -> dict[str, Parameter]:
@@ -5601,9 +5567,7 @@ class ParameterizedMetaclass(type):
                     private = cls._param__private
                     if private.params.get(attribute_name) is inherited:
                         private.params[attribute_name] = parameter
-                        private.params_to_deepcopy = None
-                        private.params_to_ref = None
-                        private.params_with_default_factory = None
+                        private.init_cache = None
             mcs.__dict__[attribute_name].__set__(None,value)
 
         else:
@@ -6163,6 +6127,42 @@ def _parameterized_repr_html(p, open):
         '  </table>\n </div>\n</details>\n'
     )
 
+_InitCache = tuple[
+    tuple[Parameter, ...], tuple[Parameter, ...], tuple[tuple[str, Parameter], ...]
+]
+
+
+def _build_init_cache(pdict: dict[str, Parameter]) -> _InitCache:
+    to_deepcopy = []
+    to_ref = []
+    with_default_factory = []
+    for pname, pobj in pdict.items():
+        if pname == 'name':
+            continue
+        if pobj.default_factory is not None:
+            with_default_factory.append((pname, pobj))
+        elif pobj.instantiate:
+            to_deepcopy.append(pobj)
+        elif pobj.constant:
+            to_ref.append(pobj)
+    return tuple(to_deepcopy), tuple(to_ref), tuple(with_default_factory)
+
+
+def _init_cache(cls: type[Parameterized]) -> _InitCache:
+    """Return the parameters of ``cls`` that `Parameterized.__init__`
+    deep-copies, references and sets from a ``default_factory``.
+
+    Built and published as one tuple, and invalidated by replacing it
+    with None, so that a reader never sees a partially rebuilt or
+    invalidated cache.
+    """
+    private = cls._param__private
+    cache = private.init_cache
+    if cache is None:
+        cache = private.init_cache = _build_init_cache(cls.param._cls_parameters)
+    return cache
+
+
 # _ClassPrivate and _InstancePrivate are the private namespaces of Parameterized
 # classes and instance respectively, stored on the `_param__private` attribute.
 # They are implemented with slots for performance reasons.
@@ -6177,6 +6177,10 @@ class _ClassPrivate:
         Whether the class has been renamed by a super class
     params: dict
         Dict of parameter_name:parameter.
+    init_cache: tuple | None
+        The parameters `Parameterized.__init__` deep-copies, references and
+        sets from a ``default_factory`` (see `_init_cache`), or None until
+        next needed.
     """
 
     __slots__ = [
@@ -6184,9 +6188,7 @@ class _ClassPrivate:
         'disable_instance_params',
         'renamed',
         'params',
-        'params_to_deepcopy',
-        'params_to_ref',
-        'params_with_default_factory',
+        'init_cache',
         'initialized',
         'signature',
         'explicit_no_refs',
@@ -6196,9 +6198,7 @@ class _ClassPrivate:
     disable_instance_params: bool
     renamed: bool
     params: dict[str, Parameter]
-    params_to_deepcopy: list[Parameter] | None
-    params_to_ref: list[Parameter] | None
-    params_with_default_factory: list[tuple[str, Parameter]] | None
+    init_cache: _InitCache | None
     initialized: bool
     signature: inspect.Signature | None
     explicit_no_refs: list[str]
@@ -6222,9 +6222,7 @@ class _ClassPrivate:
         self.disable_instance_params = disable_instance_params
         self.renamed = renamed
         self.params = {} if params is None else params
-        self.params_to_deepcopy = None
-        self.params_to_ref = None
-        self.params_with_default_factory = None
+        self.init_cache = None
         self.initialized = False
         self.signature = None
         self.explicit_no_refs = [] if explicit_no_refs is None else explicit_no_refs
@@ -6564,7 +6562,7 @@ class Parameterized(metaclass=ParameterizedMetaclass):
 
         # Find parameters with default_factory through the class
         # parameters to avoid making a copy.
-        params_with_default_factory = type(self)._param__private.params_with_default_factory or []
+        params_with_default_factory = _init_cache(type(self))[2]
         # Set from default_factory once initialized so instance parameters
         # are copied.
         if params_with_default_factory:

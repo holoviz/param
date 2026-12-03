@@ -12,7 +12,7 @@ from .parameterized import (
 from ._utils import iscoroutinefunction
 
 if t.TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator
+    from collections.abc import Callable
 
     _Y = t.TypeVar("_Y")
     _T = t.TypeVar("_T")
@@ -102,17 +102,15 @@ def _depends_impl(
     )
 
     if inspect.isgeneratorfunction(func):
-        func_gen = t.cast("Callable[_FullP, Generator[t.Any, t.Any, t.Any]]", func)
         @wraps(func)
         def _depends_gen(*args, **kw):
-            for val in func_gen(*args, **kw):
+            for val in func(*args, **kw):
                 yield val
         _depends = t.cast("Callable[_FullP, _R]", _depends_gen)
     elif inspect.isasyncgenfunction(func):
-        func_agen = t.cast("Callable[_FullP, AsyncGenerator[t.Any, t.Any]]", func)
         @wraps(func)
         async def _depends_async_gen(*args, **kw):
-            async for val in func_agen(*args, **kw):
+            async for val in func(*args, **kw):
                 yield val
         _depends = t.cast("Callable[_FullP, _R]", _depends_async_gen)
     elif iscoroutinefunction(func):
@@ -205,16 +203,14 @@ def _depends_impl(
         def cb_gen(*events: Event):
             args = _resolve_args()
             dep_kwargs = _resolve_kwargs()
-            func_gen = t.cast("Callable[_FullP, Generator[t.Any, t.Any, t.Any]]", func)
-            for val in func_gen(*args, **dep_kwargs):
+            for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_gen
     elif inspect.isasyncgenfunction(func):
         async def cb_async_gen(*events: Event):
             args = _resolve_args()
             dep_kwargs = _resolve_kwargs()
-            func_agen = t.cast("Callable[_FullP, AsyncGenerator[t.Any, t.Any]]", func)
-            async for val in func_agen(*args, **dep_kwargs):
+            async for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_async_gen
     elif iscoroutinefunction(func):

@@ -889,7 +889,7 @@ class Number(Dynamic[_T]):
 
         Non-dynamic default values are checked against the bounds.
         """
-        super().__init__(  # type: ignore[misc, call-overload]
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
         )
         object.__setattr__(self, 'bounds', bounds)
@@ -1109,7 +1109,7 @@ class Integer(Number[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **kwargs: Unpack[_IntegerInitKwargs]
     ) -> None:
-        super().__init__(default=default, allow_None=allow_None, **kwargs)  # type: ignore[misc]
+        super().__init__(default=default, allow_None=allow_None, **kwargs)  # type: ignore[misc]  # ty: ignore[no-matching-overload]
 
     def _validate_value(self, value: t.Any, allow_None: bool) -> None:
         if callable(value):
@@ -1180,7 +1180,7 @@ class Magnitude(Number[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **kwargs: Unpack[_NumberInitKwargs]
     ) -> None:
-        super().__init__(  # type: ignore[misc, call-overload]
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
         )
 
@@ -1239,7 +1239,7 @@ class Date(Number[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **kwargs: Unpack[_DateInitKwargs]
     ) -> None:
-        super().__init__(  # type: ignore[misc, call-overload]
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **kwargs
         )
 
@@ -1742,7 +1742,7 @@ class NumericTuple(Tuple[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ) -> None:
-        super().__init__( # type: ignore[misc]
+        super().__init__( # type: ignore[misc]  # ty: ignore[no-matching-overload]
             default=default, length=length, allow_None=allow_None, **params
         )
 
@@ -1814,7 +1814,7 @@ class XYCoordinates(NumericTuple[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ) -> None:
-        super().__init__( # type: ignore[misc]
+        super().__init__( # type: ignore[misc]  # ty: ignore[no-matching-overload]
             default=default,
             length=2,
             allow_None=allow_None,
@@ -1893,7 +1893,7 @@ class Range(NumericTuple[_T]):
         object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
         object.__setattr__(self, 'softbounds', softbounds)
         object.__setattr__(self, 'step', step)
-        super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
+        super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
 
     def _validate(self, val):
         super()._validate(val)
@@ -2304,7 +2304,7 @@ class Action(Callable[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ) -> None:
-        super().__init__(default=default, **params)  # type: ignore[misc]  # pyrefly: ignore[bad-argument-type]
+        super().__init__(default=default, **params)  # type: ignore[misc]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[no-matching-overload]
         self._validate(self.default)
 
 # Currently same implementation as Callable, but kept separate to allow different handling in GUIs
@@ -3457,7 +3457,7 @@ class DataFrame(ClassSelector["DF"]):
         object.__setattr__(self, 'rows', rows)
         object.__setattr__(self, 'columns', columns)
         object.__setattr__(self, 'ordered', ordered)
-        super().__init__(  # type: ignore[misc, call-overload]
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default,  # type: ignore[arg-type]
             class_=pandas.DataFrame,  # type: ignore[arg-type]
             is_instance=True,
@@ -3856,7 +3856,7 @@ class Series(ClassSelector["ST"]):
     ) -> None:
         import pandas
         object.__setattr__(self, 'rows', rows)
-        super().__init__(  # type: ignore[misc, call-overload]
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, # type: ignore[arg-type]
             class_=pandas.Series,  # type: ignore[arg-type]
             allow_None=allow_None,  # type: ignore[arg-type]

@@ -1,5 +1,6 @@
 """Unit test for watch mechanism."""
 import asyncio
+import contextvars
 import copy
 import gc
 import pickle
@@ -1572,7 +1573,7 @@ class TestBatch:
         with batch():
             use(p)
 
-        assert p._param__private.parameters_state['BATCH_WATCH'] is False
+        assert p.param._BATCH_WATCH is False
 
         calls = []
         p.param.watch(lambda e: calls.append(e.new), 'x')
@@ -1814,3 +1815,150 @@ def test_changed_comparison_runs_once_per_event(count_changed, what):
     set_x([{'a': 1}] if what == 'value' else 3)
     assert len(count_changed) == 1
     assert acc.call_count() == 1
+
+
+def _run_in_thread(fn, context=None):
+    """Run ``fn`` to completion in a new thread, in ``context`` or a fresh
+    one, and return what it returned or raise what it raised.
+    """
+    result = {}
+
+    def target():
+        try:
+            result['value'] = (context or contextvars.Context()).run(fn)
+        except BaseException as e:
+            result['error'] = e
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    thread.join(timeout=5)
+    if 'error' in result:
+        raise result['error']
+    return result.get('value')
+
+
+class TestWatchStateIsolation:
+
+    def setup_method(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        self.p = P()
+        self.calls = []
+        self.p.param.watch(
+            lambda *events: self.calls.extend(
+                (e.name, e.new, threading.get_ident()) for e in events
+            ), ['x', 'y']
+        )
+
+    @pytest.mark.parametrize('use', [
+        lambda obj: batch_call_watchers(obj),
+        lambda obj: discard_events(obj),
+    ], ids=['batch_call_watchers', 'discard_events'])
+    def test_other_thread_is_not_batched(self, use):
+        with use(self.p):
+            ident = _run_in_thread(lambda: (setattr(self.p, 'y', 1), threading.get_ident())[1])
+            assert self.calls == [('y', 1, ident)]
+
+    def test_discard_events_keeps_events_of_other_thread(self):
+        with discard_events(self.p):
+            self.p.x = 1
+            _run_in_thread(lambda: setattr(self.p, 'y', 1))
+        assert [c[:2] for c in self.calls] == [('y', 1)]
+
+    def test_batch_flag_not_left_set_by_overlapping_threads(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def other():
+            with batch_call_watchers(self.p):
+                entered.set()
+                release.wait(timeout=5)
+                self.p.y = 2
+
+        cm = batch_call_watchers(self.p)
+        cm.__enter__()
+        thread = threading.Thread(target=contextvars.Context().run, args=(other,))
+        thread.start()
+        entered.wait(timeout=5)
+        self.p.x = 1
+        cm.__exit__(None, None, None)
+        release.set()
+        thread.join(timeout=5)
+
+        assert not self.p.param._BATCH_WATCH
+        assert sorted(c[:2] for c in self.calls) == [('x', 1), ('y', 2)]
+        self.p.x = 3
+        assert self.calls[-1][:2] == ('x', 3)
+
+    def test_concurrent_updates_deliver_every_event(self):
+        n_threads, n_updates = 4, 20
+        barrier = threading.Barrier(n_threads)
+
+        def update(i):
+            barrier.wait(timeout=5)
+            for k in range(n_updates):
+                self.p.param.update(x=i * 1000 + k + 1)
+
+        threads = [threading.Thread(target=update, args=(i,)) for i in range(n_threads)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert len(self.calls) == n_threads * n_updates
+        assert not self.p.param._BATCH_WATCH
+        self.p.x = -1
+        assert self.calls[-1][:2] == ('x', -1)
+
+    def test_trigger_in_other_thread_does_not_mark_sets_as_triggered(self):
+        events = []
+        self.p.param.watch(events.append, 'y')
+        started, release = threading.Event(), threading.Event()
+
+        def block(event):
+            started.set()
+            release.wait(timeout=5)
+
+        self.p.param.watch(block, 'x')
+        thread = threading.Thread(
+            target=contextvars.Context().run, args=(self.p.param.trigger, 'x')
+        )
+        thread.start()
+        started.wait(timeout=5)
+        self.p.y = 0
+        release.set()
+        thread.join(timeout=5)
+
+        assert events == []
+
+    def test_trigger_flag_reset_when_watcher_raises(self):
+        def fail(event):
+            raise RuntimeError('fail')
+
+        self.p.param.watch(fail, 'x')
+        with pytest.raises(RuntimeError):
+            self.p.param.trigger('x')
+        assert not self.p.param._TRIGGER
+        self.p.y = 0
+        assert self.calls == [('x', 0, threading.get_ident())]
+
+    def test_update_error_restores_outer_batch_flag(self):
+        with batch_call_watchers(self.p):
+            with pytest.raises(ValueError):
+                self.p.param.update(z=1)
+            assert self.p.param._BATCH_WATCH
+            self.p.x = 1
+            assert self.calls == []
+        assert self.calls[0][:2] == ('x', 1)
+
+    def test_copied_context_does_not_outlive_batch(self):
+        with batch_call_watchers(self.p):
+            context = contextvars.copy_context()
+        context.run(setattr, self.p, 'x', 1)
+        assert [c[:2] for c in self.calls] == [('x', 1)]
+
+    def test_inherited_context_in_other_thread_is_not_batched(self):
+        with batch_call_watchers(self.p):
+            _run_in_thread(lambda: setattr(self.p, 'x', 1), contextvars.copy_context())
+            assert [c[:2] for c in self.calls] == [('x', 1)]

@@ -168,9 +168,13 @@ def _depends_impl(
     if string_specs or not watch:
          # string_specs case handled elsewhere (later), in Parameterized.__init__
          return typed_depends
-    param_args = [dep for dep in dependencies if isinstance(dep, Parameter)]
-    param_kwargs = {n: dep for n, dep in kw.items() if isinstance(dep, Parameter)}
-    param_deps = list(param_args) + list(param_kwargs.values())
+    state: dict[str, t.Any] = {}
+
+    def _set_deps(dependencies, kw) -> None:
+        state['args'] = [dep for dep in dependencies if isinstance(dep, Parameter)]
+        state['kwargs'] = {n: dep for n, dep in kw.items() if isinstance(dep, Parameter)}
+
+    _set_deps(dependencies, kw)
 
     def _dep_owner_name(dep: Parameter) -> tuple[Parameterized, str] | None:
         owner = dep.owner
@@ -181,7 +185,7 @@ def _depends_impl(
 
     def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []
-        for dep in param_args:
+        for dep in state['args']:
             owner_name = _dep_owner_name(dep)
             if owner_name is None:
                 continue
@@ -191,7 +195,7 @@ def _depends_impl(
 
     def _resolve_kwargs() -> dict[str, t.Any]:
         dep_kwargs: dict[str, t.Any] = {}
-        for key, dep in param_kwargs.items():
+        for key, dep in state['kwargs'].items():
             owner_name = _dep_owner_name(dep)
             if owner_name is None:
                 continue
@@ -227,14 +231,34 @@ def _depends_impl(
             return func(*args, **dep_kwargs)
         cb = cb_sync
 
-    grouped = defaultdict(list)
-    for dep in param_deps:
-        grouped[id(dep.owner)].append(dep)
-    for group in grouped.values():
-        if group[0].owner is None:
-            continue
-        typed_depends._watchers.append(
-            group[0].owner.param.watch(cb, [dep.name for dep in group])
-        )
+    own_watchers: list[t.Any] = []
+
+    def _watch_deps() -> None:
+        grouped = defaultdict(list)
+        for dep in [*state['args'], *state['kwargs'].values()]:
+            grouped[id(dep.owner)].append(dep)
+        for group in grouped.values():
+            if group[0].owner is None:
+                continue
+            watcher = group[0].owner.param.watch(cb, [dep.name for dep in group])
+            own_watchers.append(watcher)
+            typed_depends._watchers.append(watcher)
+
+    def _rewatch() -> None:
+        """Watch the dependencies now in ``_dinfo`` instead of the ones watched so far."""
+        for watcher in own_watchers:
+            watcher.inst.param.unwatch(watcher)
+            try:
+                typed_depends._watchers.remove(watcher)
+            except ValueError:
+                pass
+        own_watchers.clear()
+        _set_deps(_dinfo['dependencies'], _dinfo['kw'])
+        _watch_deps()
+
+    # Lets `.rx.replace()` find the function a watcher belongs to.
+    t.cast("t.Any", cb)._depends_fn = typed_depends
+    t.cast("t.Any", typed_depends)._rewatch = _rewatch
+    _watch_deps()
 
     return typed_depends

@@ -113,7 +113,7 @@ from types import FunctionType, MethodType, MappingProxyType
 from .depends import depends
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
-    Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
+    Comparator, Parameter, Parameterized, Parameters, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _watch_async_ref_settle_change,
@@ -1353,6 +1353,70 @@ class reactive_ops:
         t.cast('dict', new._operation)['named_inputs'] = True
         return new
 
+    def replace(self, new, *, dispose: builtins.bool = False) -> 'rx':
+        """
+        Replace what this node computes with ``new``, rewiring the graph in place.
+
+        The node keeps its identity, so everything that reads it follows the
+        new implementation: expressions built from it, :meth:`watch`
+        callbacks, ``Parameter(allow_refs=True)`` references and
+        :func:`bind` consumers. Unlike :attr:`overrides`, the node is cut
+        from its old inputs: their parameters are no longer watched, its
+        operation and overrides are dropped, and the node can be replaced
+        again any number of times. Every node downstream of it recomputes
+        the parameters it watches.
+
+        ``new`` may be an expression or any reference (a ``Parameter``, a
+        bound function, a widget), or a plain value. It may also be a
+        function, which is called with a copy of the current implementation
+        detached from the node and must return the replacement; this
+        inserts nodes around the existing computation without creating a
+        cycle:
+
+        >>> import param
+        >>> a, b = param.rx(1), param.rx(10)
+        >>> mid = a + 1
+        >>> out = mid * 2
+        >>> out.rx.value
+        4
+        >>> _ = mid.rx.replace(b - 3)
+        >>> out.rx.value
+        14
+        >>> _ = mid.rx.replace(lambda old: old.rx.pipe(lambda v: v * 100))
+        >>> out.rx.value
+        1400
+
+        A replaced root node no longer wraps a value, so set the value on
+        the expression that replaced it instead.
+
+        Parameters
+        ----------
+        new : rx, reference, value or callable
+            The replacement, or a function returning it from the detached
+            current implementation.
+        dispose : bool, optional
+            Whether to dispose of old inputs nothing else reads anymore, as
+            :meth:`dispose` would, instead of leaving them to be collected.
+
+        Returns
+        -------
+        rx
+            This node, now computing ``new``.
+
+        Raises
+        ------
+        ValueError
+            If ``new`` reads from this node, which would create a cycle.
+        """
+        rxi = self._reactive
+        if not isinstance(rxi, rx):
+            raise AttributeError(
+                "'.rx.replace' is only available on `rx` nodes, not on "
+                f"the `.rx` namespace of a {type(rxi).__name__!r} object."
+            )
+        rxi._replace(new, dispose=dispose)
+        return rxi
+
     def resolve(self, nested=True, recursive=False) -> 'rx':
         """
         Resolve references held by the reactive expression.
@@ -2261,6 +2325,46 @@ def _first_reactive_error(args, kwargs):
     return None
 
 
+def _bind_dependencies(fn_dep, args, kwargs) -> dict[str, t.Any]:
+    """Flatten the parameters a ``bind`` depends on out of its transformed references."""
+    dependencies = {}
+    if isinstance(fn_dep, Parameter) or hasattr(fn_dep, '_dinfo'):
+        dependencies['__fn'] = fn_dep
+    for i, p in enumerate(args):
+        if hasattr(p, '_dinfo'):
+            for j, arg in enumerate(p._dinfo['dependencies']):
+                dependencies[f'__arg{i}_arg{j}'] = arg
+            for kw, kwarg in p._dinfo['kw'].items():
+                dependencies[f'__arg{i}_arg_{kw}'] = kwarg
+        elif isinstance(p, Parameter):
+            dependencies[f'__arg{i}'] = p
+    for kw, v in kwargs.items():
+        if hasattr(v, '_dinfo'):
+            for j, arg in enumerate(v._dinfo['dependencies']):
+                dependencies[f'__kwarg_{kw}_arg{j}'] = arg
+            for pkw, kwarg in v._dinfo['kw'].items():
+                dependencies[f'__kwarg_{kw}_{pkw}'] = kwarg
+        elif isinstance(v, Parameter):
+            dependencies[kw] = v
+    return dependencies
+
+
+def _refresh_ref_deps(ref: t.Any) -> None:
+    """Recompute the dependencies of the bindings inside ``ref`` after a rewire."""
+    if isinstance(ref, rx):
+        ref = ref._ref_binding
+    refresh = getattr(ref, '_refresh_deps', None)
+    if refresh is not None:
+        refresh()
+    elif isinstance(ref, (list, tuple, set)):
+        for item in ref:
+            _refresh_ref_deps(item)
+    elif isinstance(ref, dict):
+        for key, value in ref.items():
+            _refresh_ref_deps(key)
+            _refresh_ref_deps(value)
+
+
 @t.overload
 def bind(
     function: Callable[_P, Generator[_Y, t.Any, t.Any]], *args: t.Any,
@@ -2378,30 +2482,8 @@ def bind(
         tuple(transform_reference(arg) for arg in args),
         {key: transform_reference(arg) for key, arg in kwargs.items()}
     )
-    dependencies = {}
-
-    # If the wrapped function has a dependency add it
     fn_dep = transform_reference(function)
-    if isinstance(fn_dep, Parameter) or hasattr(fn_dep, '_dinfo'):
-        dependencies['__fn'] = fn_dep
-
-    # Extract dependencies from args and kwargs
-    for i, p in enumerate(args):
-        if hasattr(p, '_dinfo'):
-            for j, arg in enumerate(p._dinfo['dependencies']):
-                dependencies[f'__arg{i}_arg{j}'] = arg
-            for kw, kwarg in p._dinfo['kw'].items():
-                dependencies[f'__arg{i}_arg_{kw}'] = kwarg
-        elif isinstance(p, Parameter):
-            dependencies[f'__arg{i}'] = p
-    for kw, v in kwargs.items():
-        if hasattr(v, '_dinfo'):
-            for j, arg in enumerate(v._dinfo['dependencies']):
-                dependencies[f'__kwarg_{kw}_arg{j}'] = arg
-            for pkw, kwarg in v._dinfo['kw'].items():
-                dependencies[f'__kwarg_{kw}_{pkw}'] = kwarg
-        elif isinstance(v, Parameter):
-            dependencies[kw] = v
+    dependencies = _bind_dependencies(fn_dep, args, kwargs)
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []
@@ -2452,6 +2534,7 @@ def bind(
         return fn
 
     wrapped: Callable[..., t.Any]
+    wrapper_fn: t.Any = None
     if inspect.isgeneratorfunction(function):
         def wrapped_gen(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(
@@ -2509,7 +2592,21 @@ def bind(
                     return err
             return eval_fn()(*combined_args, **combined_kwargs)
         wrapped = wrapped_sync
+    def refresh_deps() -> None:
+        # Nested bindings first, since the dependencies are copied out of them.
+        for ref in (fn_dep, *args, *kwargs.values()):
+            _refresh_ref_deps(ref)
+        dinfo = t.cast('t.Any', wrapped)._dinfo
+        dinfo['kw'] = _bind_dependencies(fn_dep, args, kwargs)
+
     t.cast('t.Any', wrapped).__bound_function__ = function
+    t.cast('t.Any', wrapped)._refresh_deps = refresh_deps
+    if wrapper_fn is not None:
+        # Generator functions are wrapped by `depends` separately, and its
+        # watchers point at that wrapper rather than at `wrapped`.
+        wrapper_fn._refresh_deps = refresh_deps
+        if watch:
+            t.cast('t.Any', wrapped)._rewatch = wrapper_fn._rewatch
     t.cast('t.Any', wrapped).rx = reactive_ops(wrapped)
     _reactive_display_objs.add(wrapped)
     for name, accessor in _display_accessors.items():
@@ -2737,6 +2834,39 @@ def _settle_state(node):
     return source._settle_count, source._skipped
 
 
+def _topological(roots: list[rx], skip: Mapping[int, rx]) -> list[rx]:
+    """
+    Return the nodes downstream of ``roots``, excluding ``skip``, inputs first,
+    since a node resolves the parameters it watches from those of its inputs.
+    """
+    nodes = {}
+    for root in roots:
+        for node in root._downstream():
+            if id(node) not in skip:
+                nodes[id(node)] = node
+    pending = dict.fromkeys(nodes, 0)
+    for node in nodes.values():
+        for inp in node._direct_inputs():
+            if id(inp) in nodes and inp is not node:
+                pending[id(node)] += 1
+    ready = [node for key, node in nodes.items() if not pending[key]]
+    ordered = []
+    while ready:
+        node = ready.pop()
+        ordered.append(node)
+        for ref in tuple(node._readers or ()):
+            reader = ref()
+            if reader is None or id(reader) not in pending or reader is node:
+                continue
+            pending[id(reader)] -= 1
+            if not pending[id(reader)]:
+                ready.append(reader)
+    ordered_ids = {id(node) for node in ordered}
+    # Unreachable unless readers form a cycle; rewire them anyway.
+    ordered.extend(node for key, node in nodes.items() if key not in ordered_ids)
+    return ordered
+
+
 class rx:
     """
     A class for creating reactive expressions by wrapping objects.
@@ -2835,6 +2965,21 @@ class rx:
 
     # This node's own invalidation watchers, run early by `_dispose()`.
     _finalizers: list[weakref.finalize] | None = None
+
+    # The subset of `_finalizers` installed by `_setup_invalidations`, which
+    # `_rewire()` tears down and rebuilds when the upstream graph changes.
+    _param_finalizers: list[weakref.finalize] | None = None
+
+    # Parameters every consumer bound through `_ref_binding` or `_callback`
+    # watches, which they keep doing after `.rx.replace()` rewires the node.
+    _consumer_params: set[tuple[int, str | None]] | None = None
+
+    # Batched watchers relaying parameters a rewired node gained to the
+    # consumers that only know the ones in `_consumer_params`.
+    _forward_finalizers: list[weakref.finalize] | None = None
+
+    # Whether `.rx.replace()` has changed the parameters this node watches.
+    _rewired: bool = False
 
     # Watchers registered through `.rx.watch()`; a reader like `_readers`.
     _watchers: list[Watcher] | None = None
@@ -3375,15 +3520,20 @@ class rx:
            is requested the value is resolved by re-executing the
            pipeline.
         """
+        finalizers = self._param_finalizers = []
         if self._fn is not None:
             for _, params in full_groupby(self._fn_params, lambda x: id(x.owner)):
                 fps = [p.name for p in params if p in self._root._fn_params]
                 if fps:
-                    self._watch_invalidation(params[0].owner, self._invalidate_obj, fps, unbatched=True)
+                    _, finalizer = self._watch_invalidation(
+                        params[0].owner, self._invalidate_obj, fps, unbatched=True
+                    )
+                    finalizers.append(finalizer)
         for _, params in full_groupby(self._internal_params, lambda x: id(x.owner)):
-            self._watch_invalidation(
+            _, finalizer = self._watch_invalidation(
                 params[0].owner, self._invalidate_current, [p.name for p in params], unbatched=True
             )
+            finalizers.append(finalizer)
 
     def _watch_invalidation(
         self, owner, method, names, unbatched: bool = False
@@ -3534,6 +3684,277 @@ class rx:
                 if not node._drop_reader(self):
                     node._dispose(cascade=cascade, _cascaded=True)
         self._notify_settle_change()
+
+    def _capture_consumer_params(self) -> None:
+        """
+        Record that a consumer now watches the parameters in ``_params``.
+
+        Kept as the intersection over all consumers: a parameter only needs no
+        relaying once every consumer watches it directly.
+        """
+        params = {(id(p.owner), p.name) for p in self._params}
+        captured = self._consumer_params
+        self._consumer_params = params if captured is None else captured & params
+
+    def _forward_to_consumers(self, *events) -> None:
+        channel = self._override_channel
+        if channel is not None:
+            channel.param.trigger('value')
+
+    def _rewire(self) -> None:
+        """
+        Recompute what this node watches after its upstream graph changed.
+
+        Every node watches the parameters of its whole input graph, resolved
+        once at construction, so ``.rx.replace()`` calls this on the replaced
+        node and on everything downstream of it, inputs first. The binding
+        handed to consumers is updated in place; rebuilding the consumers'
+        own watchers is left to ``_rebuild_consumers``.
+        """
+        finalizers = self._finalizers or []
+
+        def release(items):
+            for finalizer in items or ():
+                finalizer()
+                try:
+                    finalizers.remove(finalizer)
+                except ValueError:
+                    pass
+
+        release(self._param_finalizers)
+        release(self._forward_finalizers)
+        self._param_finalizers = self._forward_finalizers = None
+        operation = self._operation
+        if operation is not None:
+            _refresh_ref_deps((operation['fn'], operation.get('args'), operation.get('kwargs')))
+        self._root = self._compute_root()
+        self._fn_params = self._compute_fn_params()
+        self._ref_capable_params = self._compute_ref_capable_params()
+        self._internal_params = self._compute_params()
+        self._settle_ref_params = self._compute_settle_ref_params()
+        self._params = [
+            p for p in self._internal_params if (not isinstance(p.owner, Trigger) or p.owner.internal)
+            or (
+                p.owner is not None
+                and any(p not in self._internal_params for p in t.cast('t.Any', p.owner).parameters)
+            )
+        ]
+        self._setup_invalidations(self._depth)
+        overrides = (operation or {}).get('overrides')
+        if overrides:
+            # An override following a rewired reference watches its new parameters.
+            watchers = operation.setdefault('override_watchers', {})
+            for key, value in overrides.items():
+                release(watchers.pop(key, ()))
+                _refresh_ref_deps(value)
+                refs = resolve_ref(value, recursive=True)
+                if refs:
+                    watchers[key] = self._watch_override(refs)
+        self._live_params_cache = None
+        self._dirty = True
+        self._error_state = None
+        self._rewired = True
+        binding = self._ref_binding
+        if binding is not None:
+            t.cast('t.Any', binding)._refresh_deps()
+
+    def _scan_consumers(self) -> tuple[list[rx], list[t.Any], builtins.bool]:
+        """
+        Classify what watches this node's override channel.
+
+        Every consumer of the node watches the channel, since it is part of
+        the node's binding, so its watchers name the consumers exactly. Returns
+        the ``rx`` nodes, the ``Parameterized`` objects and ``bind`` functions
+        among them, and whether any other kind of consumer was found.
+        """
+        channel = self._override_channel
+        if channel is None:
+            return [], [], False
+        nodes, consumers, unknown = [], [], False
+        watchers = channel._param__private.watchers.get('value', {}).get('value', [])
+        for watcher in tuple(watchers):
+            fn = watcher.fn
+            if isinstance(fn, _WeakInvalidator):
+                method = fn._ref()
+                if method is not None:
+                    nodes.append(method.__self__)
+            elif getattr(fn, '__func__', None) is Parameters._sync_refs:
+                consumers.append(fn.__self__.self)
+            elif hasattr(fn, '_depends_fn'):
+                consumers.append(fn._depends_fn)
+            else:
+                unknown = True
+        return nodes, consumers, unknown
+
+    def _relay_to_consumers(self, unknown: builtins.bool) -> None:
+        """
+        Relay parameters this node gained to consumers that could not be rebuilt.
+
+        Consumers outside param read the node's dependencies once and keep
+        their own watchers, so they only hear about the parameters every
+        consumer was handed; the rest are relayed on the override channel.
+        """
+        params = {(id(p.owner), p.name) for p in self._params}
+        captured = self._consumer_params
+        if captured is None:
+            return
+        if not unknown:
+            self._consumer_params = params
+            return
+        missing = [p for p in self._params if (id(p.owner), p.name) not in captured]
+        forwards = []
+        for _, group in full_groupby(missing, lambda x: id(x.owner)):
+            owner = group[0].owner
+            if owner is None:
+                continue
+            _, finalizer = self._watch_invalidation(
+                owner, self._forward_to_consumers, [p.name for p in group]
+            )
+            forwards.append(finalizer)
+        self._forward_finalizers = forwards
+
+    def _detach(self, prev: rx, shared: rx | None, method: str | None) -> None:
+        """
+        Cut this node from its inputs and make it read ``prev`` unchanged.
+
+        The node keeps its identity, so whatever holds it follows the new
+        input, but its operation, overrides and watchers go away with the old
+        inputs. ``_rewire()`` must run afterwards to watch the new graph.
+        """
+        for node in tuple(self._direct_inputs()):
+            node._drop_reader(self)
+        operation = self._operation
+        if operation is not None:
+            # A copy shares the operation dict by identity, which is why only
+            # this node's own override watchers are released here.
+            finalizers = self._finalizers or []
+            for watchers in (operation.get('override_watchers') or {}).values():
+                for finalizer in watchers:
+                    if finalizer in finalizers:
+                        finalizer()
+                        finalizers.remove(finalizer)
+        task = self._current_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._current_task = None
+        # Supersedes a resolution scheduled but not started yet, so it closes
+        # its coroutine instead of finding no trigger to report to.
+        self._resolve_generation += 1
+        self._finished_generation = self._resolve_generation
+        self._trigger = None
+        self._operation = None
+        self._prev = prev
+        self._shared = shared
+        self._method = method
+        self._fn = prev._fn
+        self._shared_obj = prev._shared_obj
+        self._wrapper = prev._wrapper
+        self._input_generations = None
+        self._skipped = False
+        for node in self._direct_inputs():
+            node._register_reader(self)
+
+    def _detached_copy(self) -> rx:
+        """Return a new node computing what this node computes now, overrides included."""
+        shared = self._shared
+        operation = self._operation
+        if shared is not None and operation is shared._operation:
+            old = shared._clone(copy=True)
+            old._method = self._method
+            return old
+        if operation is not None:
+            operation = {
+                k: v for k, v in operation.items()
+                if k not in ('overrides', 'override_watchers', '_shared_nodes')
+            }
+        old = type(self)(
+            None, operation=operation, fn=self._fn, depth=self._depth, method=self._method,
+            prev=self._prev, lazy=self._lazy, _shared_obj=self._shared_obj,
+            _wrapper=self._wrapper, _shared=shared, error_mode=self._error_mode,
+            label=self._label, process_failures=self._process_failures,
+            **dict(self._display_opts, **self._kwargs)
+        )
+        overrides = (self._operation or {}).get('overrides') or {}
+        for key, value in overrides.items():
+            InputOverrides(old)._set(key, value)
+        return old
+
+    def _replace(self, new: t.Any, dispose: bool = False) -> None:
+        """See ``reactive_ops.replace``."""
+        self._check_disposed()
+        if callable(new) and not isinstance(new, rx) and not hasattr(new, '_dinfo'):
+            new = new(self._detached_copy())
+        if not isinstance(new, rx):
+            new = rx(new)
+        new._check_disposed()
+        if any(node is self for node in new._upstream()):
+            raise ValueError(
+                f"Cannot replace {self!r} with an expression that reads from it. "
+                "To build on the current implementation, pass a function, e.g. "
+                "node.rx.replace(lambda old: old.rx.pipe(f)), which receives a "
+                "copy of it detached from the node."
+            )
+        old_inputs = list(self._direct_inputs())
+
+        # Copies made by branching (`b = a + 1` clones `a`) mirror the node
+        # they were cloned from, so they follow it onto the new input.
+        detached = {id(self)}
+        queue = [(self, self._prev, self._operation)]
+        self._detach(new, None, None)
+        while queue:
+            source, prev, operation = queue.pop()
+            for ref in tuple(source._readers or ()):
+                copy = ref()
+                if (
+                    copy is None or id(copy) in detached or copy._shared is not source
+                    or copy._prev is not prev or copy._operation is not operation
+                ):
+                    continue
+                detached.add(id(copy))
+                queue.append((copy, copy._prev, copy._operation))
+                copy._detach(new, source, copy._method)
+
+        rewired: dict[int, rx] = {}
+        rerooted = set(detached)
+        roots: list[rx] = [self]
+        unknown: dict[int, builtins.bool] = {}
+        consumers: dict[int, t.Any] = {}
+        while roots:
+            for node in _topological(roots, rewired):
+                prev = node._prev
+                if id(node) not in detached and prev is not None and id(prev) in rerooted:
+                    # A chain shares the function and object of its root.
+                    node._fn = prev._fn
+                    node._shared_obj = prev._shared_obj
+                    node._wrapper = prev._wrapper
+                    rerooted.add(id(node))
+                node._rewire()
+                rewired[id(node)] = node
+            roots = []
+            for node in list(rewired.values()):
+                if id(node) in unknown:
+                    continue
+                # Nodes reading this one through a binding (e.g. a `bind` in
+                # an operation's arguments) are not among its readers.
+                nodes, found, unknown[id(node)] = node._scan_consumers()
+                roots.extend(n for n in nodes if id(n) not in rewired)
+                consumers.update((id(c), c) for c in found)
+
+        for consumer in consumers.values():
+            if isinstance(consumer, Parameterized):
+                _refresh_ref_deps(list(consumer._param__private.refs.values()))
+                consumer.param._refresh_ref_watchers()
+            else:
+                _refresh_ref_deps(consumer)
+                consumer._rewatch()
+        for node in rewired.values():
+            node._relay_to_consumers(unknown[id(node)])
+
+        if dispose:
+            for node in old_inputs:
+                if not node._readers and not node._watchers:
+                    node._dispose(cascade=True, _cascaded=True)
+        self._notify_overrides()
 
     def _ensure_override_channel(self) -> Trigger:
         """
@@ -3955,6 +4376,7 @@ class rx:
     @property
     def _callback(self) -> Callable[..., t.Any]:
         params = [*self._params, self._ensure_override_channel().param.value]
+        self._capture_consumer_params()
         gate = _EqualityGate()
         def evaluate(*args, **kwargs):
             if self._lazy:
@@ -4636,6 +5058,8 @@ def _rx_transform(obj):
         return obj
     binding = obj._ref_binding
     if binding is not None:
+        if obj._rewired:
+            obj._capture_consumer_params()
         return binding
     def resolve(*_):
         value = obj.rx.value
@@ -4643,12 +5067,18 @@ def _rx_transform(obj):
             raise Skip
         return value
     # Binding the override channel wakes a consumer created before an override
-    # exists. Caching is sound because a node's parameters are fixed at
-    # construction, and this runs on every resolve of the reference.
-    binding = bind(
-        resolve, *obj._params, obj._ensure_override_channel().param.value,
-        process_failures=True
-    )
+    # exists, and lets `.rx.replace()` find every consumer of the node. A
+    # node's parameters only change when it is rewired, which updates the
+    # dependencies of this cached binding in place.
+    channel = obj._ensure_override_channel().param.value
+    binding = bind(resolve, *obj._params, channel, process_failures=True)
+
+    def refresh_deps():
+        dinfo = t.cast('t.Any', binding)._dinfo
+        dinfo['kw'] = {f'__arg{i}': p for i, p in enumerate([*obj._params, channel])}
+
+    t.cast('t.Any', binding)._refresh_deps = refresh_deps
+    obj._capture_consumer_params()
     obj._ref_binding = binding
     return binding
 

@@ -95,6 +95,36 @@ class TestClassSelectorParameters(unittest.TestCase):
         self.assertIn('int', classes)
         self.assertIn('str', classes)
 
+    def test_get_range_keeps_classes_with_identical_names(self):
+        class Base:
+            pass
+
+        first = type("Plugin", (Base,), {"__module__": "first"})
+        second = type("Plugin", (Base,), {"__module__": "second"})
+        selector = param.ClassSelector(class_=(Base, first), allow_None=True)
+        choices = selector.get_range()
+
+        # The last occurrence (the second root here) keeps the old short key.
+        assert choices == {
+            "Base": Base, "Plugin": first, "second.Plugin": second, "None": None
+        }
+        assert list(choices)[-1] == "None"
+
+    def test_get_range_disambiguates_redefined_classes(self):
+        class Base:
+            pass
+
+        first, second, third = (
+            type("Plugin", (Base,), {"__module__": "example"}) for _ in range(3)
+        )
+        # Also reserve existing short labels, including labels from dynamic classes.
+        reserved = type("example.Plugin", (Base,), {})
+        choices = param.ClassSelector(class_=Base, default=Base()).get_range()
+        assert choices == {
+            "Base": Base, "Plugin": third, "example.Plugin": reserved,
+            "example.Plugin (2)": first, "example.Plugin (3)": second,
+        }
+
     def test_multiple_class_type_error(self):
         exception = r"ClassSelector parameter 'P.h' value must be a subclass of \(int, str\), not <class 'float'>."
         with self.assertRaisesRegex(ValueError, exception):

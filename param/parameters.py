@@ -3199,18 +3199,33 @@ class ClassSelector(SelectorBase[_T]):
 
         Only classes from modules that have been imported are added
         (see :func:`param.parameterized.descendents`).
+        For duplicate short names, the previously selected class keeps that
+        name; other classes use their module and qualified name. A numeric
+        suffix distinguishes repeated definitions at the same qualified name.
         """
         classes = self.class_ if isinstance(self.class_, tuple) else (self.class_,)
-        all_classes = {}
-        for cls in classes:
-            desc = _descendents(cls, concrete=True)
-            # This will clobber separate classes with identical names.
-            # Known historical issue, see https://github.com/holoviz/param/pull/1035
-            all_classes.update({c.__name__: c for c in desc})
-        d: dict[str, type | NoneType] = OrderedDict((name, class_) for name,class_ in all_classes.items())
+        descendants = [sub for cls in classes for sub in _descendents(cls, concrete=True)]
+        # Reserve every existing short label and its previous value first,
+        # including when the given roots have overlapping descendants.
+        choices: OrderedDict[str, type | NoneType] = OrderedDict(
+            (cls.__name__, cls) for cls in descendants
+        )
         if self.allow_None:
-            d['None'] = None
-        return d
+            choices['None'] = None
+
+        for cls in descendants:
+            if choices[cls.__name__] is cls:
+                continue
+            name = label = f"{cls.__module__}.{cls.__qualname__}"
+            suffix = 2
+            while label in choices and choices[label] is not cls:
+                label = f"{name} ({suffix})"
+                suffix += 1
+            choices[label] = cls
+
+        if self.allow_None:
+            choices.move_to_end('None')
+        return choices
 
 
 class Dict(ClassSelector[_T]):

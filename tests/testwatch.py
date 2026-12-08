@@ -1729,6 +1729,130 @@ class TestBatch:
             nodes[0].value = 1
         assert all(node.value == 1 for node in nodes)
 
+    @pytest.mark.parametrize('ref_first', [True, False])
+    def test_batch_folds_reference_relay_into_follower_dispatch(self, ref_first):
+        class Source(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=())
+
+        class Follower(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=(), allow_refs=True)
+            name_ = param.String(default='')
+
+        source = Source()
+        follower = Follower(rows=source.param.rows)
+        calls = []
+        follower.param.watch(
+            lambda *events: calls.append({e.name: (e.old, e.new) for e in events}),
+            ['rows', 'name_'],
+        )
+
+        with batch():
+            if ref_first:
+                source.rows = (1, 2)
+                follower.name_ = 'a'
+            else:
+                follower.name_ = 'a'
+                source.rows = (1, 2)
+
+        assert calls == [{'rows': ((), (1, 2)), 'name_': ('', 'a')}]
+
+    def test_batch_folds_reference_relay_into_depends_watch(self):
+        class Source(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=())
+
+        class Follower(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=(), allow_refs=True)
+            name_ = param.String(default='')
+
+            @param.depends('rows', 'name_', watch=True)
+            def _parse(self):
+                self.parses.append((self.rows, self.name_))
+
+        source = Source()
+        follower = Follower(rows=source.param.rows)
+        follower.parses = []
+
+        with batch():
+            follower.name_ = 'a'
+            source.rows = (1,)
+
+        assert follower.parses == [((1,), 'a')]
+
+    def test_batch_folds_watcher_set_into_pending_watcher(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        a, b = P(), P()
+        a.param.watch(lambda e: setattr(b, 'y', e.new * 10), 'x', precedence=0)
+        calls = []
+        b.param.watch(
+            lambda *events: calls.append({e.name: (e.old, e.new) for e in events}),
+            ['x', 'y'], precedence=1,
+        )
+
+        with batch():
+            b.x = 1
+            b.y = 5
+            a.x = 2
+
+        # The earlier write to y keeps its old value in the folded event.
+        assert calls == [{'x': (0, 1), 'y': (0, 20)}]
+
+    def test_batch_set_after_watcher_ran_dispatches_again(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        a, b = P(), P()
+        a.param.watch(lambda e: setattr(b, 'y', e.new * 10), 'x', precedence=1)
+        calls = []
+        b.param.watch(lambda *events: calls.append([e.name for e in events]), ['x', 'y'], precedence=0)
+
+        with batch():
+            b.x = 1
+            a.x = 2
+
+        assert calls == [['x'], ['y']]
+
+    def test_batch_keeps_precedence_order_when_folding(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        a, b = P(), P()
+        order = []
+        a.param.watch(lambda e: (order.append('a'), setattr(b, 'y', 1)), 'x', precedence=2)
+        b.param.watch(lambda *e: order.append('b-low'), ['x', 'y'], precedence=0)
+        b.param.watch(lambda *e: order.append('b-high'), ['x', 'y'], precedence=5)
+
+        with batch():
+            a.x = 1
+            b.x = 1
+
+        # b-low ran before the write to y, so it hears about it in the next pass.
+        assert order == ['b-low', 'a', 'b-high', 'b-low']
+
+    def test_batch_reference_chain_dispatches_each_follower_once(self):
+        class Node(param.Parameterized):
+            value = param.Parameter(default=0, allow_refs=True)
+            other = param.Parameter(default=0)
+
+        nodes = [Node()]
+        for _ in range(5):
+            nodes.append(Node(value=nodes[-1].param.value))
+        calls = {i: 0 for i in range(len(nodes))}
+        for i, node in enumerate(nodes):
+            node.param.watch(lambda *e, i=i: calls.__setitem__(i, calls[i] + 1), ['value', 'other'])
+
+        with batch():
+            for node in nodes:
+                node.other = 1
+            nodes[0].value = 1
+
+        assert all(node.value == 1 for node in nodes)
+        assert calls == dict.fromkeys(calls, 1)
+
     @pytest.mark.skipif(sys.implementation.name == 'pypy', reason='Relies on reference counting')
     @pytest.mark.parametrize('where', ['watcher', 'block', 'both'])
     def test_batch_error_freed_without_gc(self, where):

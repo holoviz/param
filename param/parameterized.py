@@ -14,6 +14,7 @@ import contextvars
 import copy
 import datetime as dt
 import enum
+import heapq
 import inspect
 import numbers
 import operator
@@ -571,14 +572,17 @@ class _Batch:
     """State for one `batch()` transaction: objects touched so far, in
     touch order, and whether it has already been flushed (so a task
     that outlives the block falls back to ordinary behavior instead of
-    queuing into a transaction that will never drain again).
+    queuing into a transaction that will never drain again). While a
+    pass is flushing, ``recent`` also records each touch, so the pass can
+    fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed')
+    __slots__ = ('touched', 'closed', 'recent')
 
     def __init__(self):
         self.touched: dict[t.Any, None] = {}
         self.closed = False
+        self.recent: list[t.Any] | None = None
 
 
 # The transaction active in this context, or None. A ContextVar rather
@@ -602,6 +606,8 @@ def _is_batched(obj) -> bool:
     current = _param_batch.get()
     if current is not None and not current.closed:
         current.touched[obj] = None
+        if current.recent is not None:
+            current.recent.append(obj)
         return True
     return bool(obj._param__private.parameters_state['BATCH_WATCH'])
 
@@ -627,29 +633,62 @@ class _WatcherGroup:
     the names contributed so far, to catch a keyword collision.
     """
 
-    __slots__ = ('watcher', 'owners', 'events', 'names')
+    __slots__ = ('watcher', 'owners', 'events', 'names', 'index')
 
     def __init__(self, watcher: Watcher):
         self.watcher = watcher
         self.owners: dict[t.Any, None] = {}
         self.events: list[Event] = []
-        self.names: set[t.Any] = set()
+        # Event name -> the owner that contributed it.
+        self.names: dict[t.Any, t.Any] = {}
+        # (id(event.obj), name, what) -> position in `events`.
+        self.index: dict[tuple[int, str, str], int] = {}
 
 
-def _flush_batch(objects):
-    """Execute every watcher queued on ``objects``, coalescing the same
-    callback registered on more than one of them into a single call.
-    Every object's events are gathered before any watcher runs, so one
-    raising does not stop the rest; the first exception is re-raised
-    once every group has been attempted.
+def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
     """
-    groups: dict[t.Any, _WatcherGroup] = {}
-    for obj in objects:
+    Order a watcher runs in within a `batch()` pass: lowest precedence
+    first, except that the ``_sync_refs`` relays keeping references in
+    step come before everything, as they run at write time outside a batch.
+    """
+    relay = getattr(watcher.fn, '__func__', None) is Parameters._sync_refs
+    return (not relay, watcher.precedence)
+
+
+class _BatchPass:
+    """
+    One pass of a `batch()` drain: the watcher groups of the objects it
+    flushes, run lowest precedence first.
+
+    The ``_sync_refs`` relays keeping references in step run first, as
+    they would at write time outside a batch. A watcher running in the
+    pass may set parameters on an object of the same pass, a relay in
+    particular. Those events are folded into that object's groups that
+    have not run yet, so its watchers are dispatched once with every
+    change rather than once now and again in the next pass. A change only
+    a watcher that already ran (or one of lower precedence than the
+    running group) listens to is left queued for the next pass.
+    """
+
+    def __init__(self, objects):
+        self.objects = dict.fromkeys(objects)
+        self.groups: dict[t.Any, _WatcherGroup] = {}
+        self.heap: list[tuple[t.Any, int, t.Any]] = []
+        self.ran: set[t.Any] = set()
+
+    def gather(self, obj, level=None) -> bool:
+        """
+        Move ``obj``'s queued events into groups that have not run yet,
+        returning whether any were left queued for the next pass. ``level``
+        is the rank of the running group, if any.
+        """
         self_ = obj.param
         if not self_._events:
-            continue
-        event_dict = {(event.name, event.what): event for event in self_._events}
+            return False
+        queued = self_._events
+        event_dict = {(event.name, event.what): event for event in queued}
         watchers, self_._events, self_._state_watchers = self_._state_watchers[:], [], []
+        kept = []
         for watcher in watchers:
             events = [
                 self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
@@ -659,41 +698,89 @@ def _flush_batch(objects):
             if not events:
                 continue
             key = _watcher_group_key(watcher)
-            group = groups.get(key)
+            group = self.groups.get(key)
             if group is not None and watcher.mode != 'args':
                 # A same-named kwarg would silently overwrite another
                 # owner's; keep this owner's call separate instead.
-                if group.names & {event.name for event in events}:
+                if any(group.names.get(event.name, obj) is not obj for event in events):
                     key = (key, id(obj))
-                    group = groups.get(key)
+                    group = self.groups.get(key)
+            if key in self.ran or (level is not None and _flush_rank(watcher) < level):
+                kept.append(watcher)
+                continue
             if group is None:
-                group = groups[key] = _WatcherGroup(watcher)
+                group = self.groups[key] = _WatcherGroup(watcher)
+                heapq.heappush(self.heap, (_flush_rank(watcher), len(self.groups), key))
             group.owners[obj] = None
-            group.events.extend(events)
-            if watcher.mode != 'args':
-                group.names.update(event.name for event in events)
+            for event in events:
+                self._merge(group, obj, event)
+        if kept:
+            self_._events, self_._state_watchers = queued, kept
+        return bool(kept)
 
-    # Lower precedence runs first; grouping already keys on precedence,
-    # so every watcher in a group shares one.
-    errors = []
-    for group in sorted(groups.values(), key=lambda g: g.watcher.precedence):
-        owners = list(group.owners)
+    @staticmethod
+    def _merge(group: _WatcherGroup, obj, event: Event) -> None:
+        """Add ``event``, replacing an earlier event of ``obj`` on the same
+        parameter while keeping its old value.
+        """
+        key = (id(event.obj), event.name, event.what)
+        i = group.index.get(key)
+        if i is not None:
+            group.events[i] = event._replace(old=group.events[i].old)
+            return
+        group.index[key] = len(group.events)
+        group.events.append(event)
+        if group.watcher.mode != 'args':
+            group.names[event.name] = obj
+
+    def run(self, current: _Batch | None) -> None:
+        errors = []
+        if current is not None:
+            current.recent = []
         try:
-            with ExitStack() as stack:
-                for owner in owners:
-                    stack.enter_context(_batch_call_watchers(owner, enable=group.watcher.queued, run=False))
-                owners[0].param._execute_watcher(group.watcher, group.events)
-        except Exception as e:
-            errors.append(e)
-    if errors:
-        # Clear the list on the way out: the raised exception's traceback
-        # holds this frame, so a list still referencing it would form a
-        # cycle keeping the frame and the event values alive until the
-        # cyclic garbage collector runs.
-        try:
-            raise errors[0]
+            while self.heap:
+                level, _, key = heapq.heappop(self.heap)
+                group = self.groups[key]
+                self.ran.add(key)
+                owners = list(group.owners)
+                try:
+                    with ExitStack() as stack:
+                        for owner in owners:
+                            stack.enter_context(_batch_call_watchers(owner, enable=group.watcher.queued, run=False))
+                        owners[0].param._execute_watcher(group.watcher, group.events)
+                except Exception as e:
+                    errors.append(e)
+                if current is None or not current.recent:
+                    continue
+                touched, current.recent = current.recent, []
+                for obj in dict.fromkeys(touched):
+                    if obj in self.objects and not self.gather(obj, level):
+                        current.touched.pop(obj, None)
         finally:
-            errors.clear()
+            if current is not None:
+                current.recent = None
+        if errors:
+            # Clear the list on the way out: the raised exception's traceback
+            # holds this frame, so a list still referencing it would form a
+            # cycle keeping the frame and the event values alive until the
+            # cyclic garbage collector runs.
+            try:
+                raise errors[0]
+            finally:
+                errors.clear()
+
+
+def _flush_batch(objects):
+    """Execute every watcher queued on ``objects``, coalescing the same
+    callback registered on more than one of them into a single call.
+    Every object's events are gathered before any watcher runs, so one
+    raising does not stop the rest; the first exception is re-raised
+    once every group has been attempted. See `_BatchPass`.
+    """
+    flush = _BatchPass(objects)
+    for obj in objects:
+        flush.gather(obj)
+    flush.run(_param_batch.get())
 
 
 @contextmanager
@@ -710,7 +797,12 @@ def batch() -> Generator[None, None, None]:
     overrides, a dynamic graph rebuild). Every watcher fires once, after
     everything inside the block has landed, including a cascading set
     made by another watcher while flushing, rather than once per object
-    and possibly on a mix of old and new values. The same callback
+    and possibly on a mix of old and new values. References
+    (``allow_refs=True``) are brought up to date before any watcher runs,
+    so a watcher on an object following another's parameter sees the
+    relayed value in the same call. Only a set that lands on a watcher
+    which already ran while flushing, e.g. made by a watcher of higher
+    precedence, calls it a second time. The same callback
     registered with the same settings on more than one touched object,
     as ``bind(fn, *refs, watch=True)`` does across every distinct owner
     among ``refs``, is called once rather than once per owner; one

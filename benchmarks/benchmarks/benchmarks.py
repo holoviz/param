@@ -737,3 +737,22 @@ class ParameterUnboundSlotSuite:
     def time_concrete_slot(self):
         # Explicitly passed to the constructor, so no fallback.
         self.p.default
+
+
+class RxChainSuite:
+    """Value write on the root of a chain of ``n`` ``rx`` nodes with a watcher on the tail."""
+
+    params = [100, 400, 800]
+    param_names = ['n']
+
+    def setup(self, n):
+        self.root = param.rx(0)
+        node = self.root
+        for _ in range(n):
+            node = node + 1
+        node.rx.watch(lambda value: None)
+        self.i = 0
+
+    def time_root_write(self, n):
+        self.i += 1
+        self.root.rx.value = self.i

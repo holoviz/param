@@ -116,7 +116,7 @@ from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
-    _register_weak_listener, _warn_bare_async_ref, _watch_async_ref_settle_change,
+    _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
     _watch_ref_change, _WeakInvalidator
 )
 from .parameters import Boolean, Event, String
@@ -2699,6 +2699,15 @@ def _unmirror(node):
     return node
 
 
+# Bumped whenever a node's `_awaiting` flips or the graph is rewired, so the
+# answers `_upstream_awaiting` memoises stay valid until then.
+_awaiting_epoch = [0]
+
+
+def _bump_awaiting_epoch() -> None:
+    _awaiting_epoch[0] += 1
+
+
 def _upstream_awaiting(node):
     """
     Whether ``node`` or anything it derives from awaits an async operation.
@@ -2710,21 +2719,40 @@ def _upstream_awaiting(node):
     The walk stops at ``collect`` nodes, which report partial results
     while their inputs are still pending.
     """
-    seen: set[int] = set()
-    stack = [_unmirror(node)]
+    epoch = (_awaiting_epoch[0], _ref_epoch[0])
+    node = _unmirror(node)
+    cached = node._upstream_awaiting_cache
+    if cached is not None and cached[0] == epoch:
+        return cached[1]
+    # Iterative post-order, memoising every node visited, so one resolve pass
+    # costs O(graph) in total instead of a walk per node.
+    stack: list[tuple[rx, list[rx] | None]] = [(node, None)]
     while stack:
-        upstream = stack.pop()
-        if (id_node := id(upstream)) in seen:
-            continue
-        if upstream._awaiting:
-            return True
-        seen.add(id_node)
-        operation = upstream._operation
-        if operation is not None and operation['fn'] is _collect_marker:
-            continue
-        stack.extend(upstream._direct_inputs())
-        stack.extend(upstream._ref_inputs())
-    return False
+        current, inputs = stack.pop()
+        if inputs is None:
+            cached = current._upstream_awaiting_cache
+            if cached is not None and cached[0] == epoch:
+                continue
+            if current._awaiting:
+                current._upstream_awaiting_cache = (epoch, True)
+                continue
+            operation = current._operation
+            if operation is not None and operation['fn'] is _collect_marker:
+                current._upstream_awaiting_cache = (epoch, False)
+                continue
+            inputs = [*current._direct_inputs(), *current._ref_inputs()]
+            # Guards against revisiting a node on a cycle while it is pending.
+            current._upstream_awaiting_cache = (epoch, False)
+            stack.append((current, inputs))
+            for inp in inputs:
+                cached = inp._upstream_awaiting_cache
+                if cached is None or cached[0] != epoch:
+                    stack.append((inp, None))
+        else:
+            current._upstream_awaiting_cache = (
+                epoch, any(t.cast('tuple', inp._upstream_awaiting_cache)[1] for inp in inputs)
+            )
+    return t.cast('tuple', node._upstream_awaiting_cache)[1]
 
 
 def _settle_state(node):
@@ -2969,8 +2997,9 @@ class rx:
         self._dirty = _current is None or _current is Undefined
         self._dirty_obj = False
         self._current_task = None
-        self._resolve_generation = 0
-        self._finished_generation = 0
+        self._resolve_generation_ = 0
+        self._finished_generation_ = 0
+        self._upstream_awaiting_cache: tuple[tuple[int, int], bool] | None = None
         self._skipped = False
         self._settle_count = 0
         self._input_generations: dict[t.Any, int] | None = None
@@ -3136,6 +3165,28 @@ class rx:
         return _is_async_operation(self._operation)
 
     @property
+    def _resolve_generation(self) -> int:
+        return self._resolve_generation_
+
+    @_resolve_generation.setter
+    def _resolve_generation(self, value: int) -> None:
+        was = self._resolve_generation_ != self._finished_generation_
+        self._resolve_generation_ = value
+        if was != (value != self._finished_generation_):
+            _bump_awaiting_epoch()
+
+    @property
+    def _finished_generation(self) -> int:
+        return self._finished_generation_
+
+    @_finished_generation.setter
+    def _finished_generation(self, value: int) -> None:
+        was = self._resolve_generation_ != self._finished_generation_
+        self._finished_generation_ = value
+        if was != (self._resolve_generation_ != value):
+            _bump_awaiting_epoch()
+
+    @property
     def _awaiting(self) -> bool:
         """
         Whether an asynchronous resolution is in flight that has not yet
@@ -3145,7 +3196,7 @@ class rx:
         from inputs that have since been superseded, so resolving the node
         skips instead of reporting the stale value as if it were current.
         """
-        return self._resolve_generation != self._finished_generation
+        return self._resolve_generation_ != self._finished_generation_
 
     @property
     def _awaiting_ref(self) -> bool:
@@ -3315,32 +3366,26 @@ class rx:
         ]
 
     def _compute_params(self) -> list[Parameter]:
-        ps = list(self._fn_params)
+        # Keyed by identity, matching the `in` checks this replaced, and
+        # insertion-ordered so the parameter order is unchanged.
+        ps: dict[int, Parameter] = {id(p): p for p in self._fn_params}
         if self._trigger:
-            ps.append(self._trigger.param.value)
+            ps.setdefault(id(self._trigger.param.value), self._trigger.param.value)
+        # `_prev._params` already holds every ancestor's parameters.
+        if self._prev is not None:
+            for p in self._prev._params:
+                ps.setdefault(id(p), p)
 
-        prev = self._prev
-        while prev is not None:
-            for p in prev._params:
-                if p not in ps:
-                    ps.append(p)
-            prev = prev._prev
-
-        if self._operation is None:
-            return ps
-
-        for ref in resolve_ref(self._operation['fn']):
-            if ref not in ps:
-                ps.append(ref)
-        for arg in chain(
-            self._operation.get("args", tuple()),
-            self._operation.get("kwargs", {}).values(),
-        ):
-            for ref in resolve_ref(arg, recursive=True):
-                if ref not in ps:
-                    ps.append(ref)
-
-        return ps
+        if self._operation is not None:
+            for ref in resolve_ref(self._operation['fn']):
+                ps.setdefault(id(ref), ref)
+            for arg in chain(
+                self._operation.get("args", tuple()),
+                self._operation.get("kwargs", {}).values(),
+            ):
+                for ref in resolve_ref(arg, recursive=True):
+                    ps.setdefault(id(ref), ref)
+        return list(ps.values())
 
     def _compute_settle_ref_params(self) -> list[tuple[Parameterized, str]]:
         """Return ``allow_refs=True`` entries in ``_internal_params``."""
@@ -3477,6 +3522,7 @@ class rx:
         ``_invalidate_overrides``, ``_downstream()``, and ``_dispose()``.
         Weak, so a node is not kept alive by the node it derives from.
         """
+        _bump_awaiting_epoch()
         readers = self._readers
         if readers is None:
             readers = self._readers = []
@@ -3488,6 +3534,7 @@ class rx:
 
         Mutate in place: weakref callbacks retain the original list.
         """
+        _bump_awaiting_epoch()
         readers = self._readers
         if readers is None:
             return False

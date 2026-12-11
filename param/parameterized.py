@@ -272,6 +272,10 @@ class _WeakInvalidator:
         if method is not None:
             return method(*events)
 
+# Bumped whenever an object's references change, so `rx` can memoise walks
+# over the graph those references are part of.
+_ref_epoch = [0]
+
 def _watch_ref_change(owner: 'Parameterized', name: str, callback: Callable[[], t.Any]) -> None:
     """Notify ``callback`` when a reference is replaced without a value change."""
     private = owner._param__private
@@ -3219,6 +3223,7 @@ class Parameters:
         deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
+        _ref_epoch[0] += 1
 
     def _sync_refs(self_, *events):
         if self_.self is None:
@@ -6586,6 +6591,8 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         param_ns._setup_refs(deps)
         param_ns._update_deps(init=True)
         self._param__private.refs = refs
+        if refs:
+            _ref_epoch[0] += 1
         for pname in scheduled:
             _notify_async_ref_settle_change(self, pname)
 

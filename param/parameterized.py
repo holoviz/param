@@ -3220,6 +3220,20 @@ class Parameters:
         self_._setup_refs(deps)
         param_private.refs = refs
 
+    def _refresh_ref_watchers(self_):
+        """Watch what the references resolve to now, e.g. after ``.rx.replace()``."""
+        if self_.self is None:
+            return
+        param_private = self_.self._param__private
+        for _, watcher in param_private.ref_watchers:
+            watcher.remove()
+        param_private.ref_watchers = []
+        deps = {
+            pname: resolve_ref(ref, self_[pname].nested_refs)
+            for pname, ref in param_private.refs.items()
+        }
+        self_._setup_refs(deps)
+
     def _sync_refs(self_, *events):
         if self_.self is None:
             return

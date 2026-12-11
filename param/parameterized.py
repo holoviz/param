@@ -4613,7 +4613,7 @@ class Parameters:
         return outputs
 
     def _spec_to_obj(
-        self_, spec: str, dynamic: bool = True, intermediate: bool = True
+        self_, spec: str | Parameter, dynamic: bool = True, intermediate: bool = True
     ) -> tuple[list[PInfo | MInfo], list[DInfo]]:
         """
         Resolve a dependency specification into lists of explicit
@@ -4643,8 +4643,8 @@ class Parameters:
             # A reference (rx expression, bound function) is watched through
             # the parameters it depends on.
             infos: list[PInfo | MInfo] = []
-            for p in resolve_ref(spec):
-                infos += self_._spec_to_obj(p, dynamic, intermediate)[0]
+            for ref_param in resolve_ref(spec):
+                infos += self_._spec_to_obj(ref_param, dynamic, intermediate)[0]
             return infos, []
         if isinstance(spec, Parameter):
             inst = spec.owner if isinstance(spec.owner, Parameterized) else None

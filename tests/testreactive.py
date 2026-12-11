@@ -210,6 +210,22 @@ class TestLazyDefault:
         assert times.rx.value == 20
         assert calls == [1]
 
+    def test_reactive_lazy_default_bound_root_changed_before_first_read(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        plus = param.bind(f, src).rx() + 1
+        src.rx.value = 2
+        assert calls == []
+        assert plus.rx.value == 21
+        n = len(calls)
+        assert plus.rx.value == 21
+        assert len(calls) == n
+
     def test_reactive_lazy_default_read_at_construction(self, lazy_default):
         a = rx(1)
         param.reactive.lazy_default = False

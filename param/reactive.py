@@ -3065,13 +3065,7 @@ class rx:
                 self._obj = eval_function_with_deps(self._fn)
             finally:
                 _current_node.reset(token)
-        elif self._shared_obj[0] is _UNEVALUATED:
-            token = _current_node.set(self)
-            try:
-                self._shared_obj[0] = eval_function_with_deps(self._fn)
-            finally:
-                _current_node.reset(token)
-        elif self._root._dirty_obj:
+        elif self._shared_obj[0] is _UNEVALUATED or self._root._dirty_obj:
             root = self._root
             token = _current_node.set(root)
             try:

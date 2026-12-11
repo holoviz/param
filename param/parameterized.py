@@ -20,6 +20,7 @@ import operator
 import os
 import re
 import sys
+import threading
 import types
 import typing as t
 import warnings
@@ -535,12 +536,14 @@ def _batch_call_watchers(parameterized, enable=True, run=True):
     None:
         This is a context manager that temporarily modifies watcher behavior.
     """
-    BATCH_WATCH = parameterized.param._BATCH_WATCH
-    parameterized.param._BATCH_WATCH = enable or parameterized.param._BATCH_WATCH
+    state = _get_watch_state(parameterized) if enable else None
+    if state is not None:
+        BATCH_WATCH = state.set_batch_watch(True)
     try:
         yield
     finally:
-        parameterized.param._BATCH_WATCH = BATCH_WATCH
+        if state is not None:
+            state.set_batch_watch(BATCH_WATCH)
         if run and not _is_batched(parameterized):
             parameterized.param._batch_call_watchers()
 
@@ -557,14 +560,114 @@ def batch_call_watchers(parameterized):
     deferred: an ``rx`` expression read inside the block already reflects the
     writes made so far.
     """
-    BATCH_WATCH = parameterized.param._BATCH_WATCH
-    parameterized.param._BATCH_WATCH = True
+    state = _get_watch_state(parameterized)
+    BATCH_WATCH = state.set_batch_watch(True)
     try:
         yield
     finally:
-        parameterized.param._BATCH_WATCH = BATCH_WATCH
+        state.set_batch_watch(BATCH_WATCH)
         if not _is_batched(parameterized):
             parameterized.param._batch_call_watchers()
+
+
+class _WatchState:
+    """Watcher notification state of one object in one thread: whether
+    its events are queued rather than dispatched (`batch_watch`), whether
+    it is being triggered, and the queued events and watchers.
+
+    Kept per thread (see `_watch_states`) rather than on the object, so
+    that batching, triggering or discarding events on an object in one
+    thread never defers, drops or runs another thread's notifications.
+    The flags are only changed through `set_batch_watch` and
+    `set_trigger`, which keep `_WatchStates.active` up to date.
+    """
+
+    __slots__ = ('batch_watch', 'trigger', 'events', 'watchers', 'states')
+
+    def __init__(self, states: _WatchStates | None = None):
+        self.batch_watch = False
+        self.trigger = False
+        self.events: list[Event] = []
+        self.watchers: list[Watcher] = []
+        self.states = states
+
+    def set_batch_watch(self, value: bool) -> bool:
+        old = self.batch_watch
+        if old is not value:
+            self.batch_watch = value
+            if self.states is not None:
+                self.states.active += 1 if value else -1
+        return old
+
+    def set_trigger(self, value: bool) -> bool:
+        old = self.trigger
+        if old is not value:
+            self.trigger = value
+            if self.states is not None:
+                self.states.active += 1 if value else -1
+        return old
+
+    @property
+    def idle(self) -> bool:
+        return not (self.batch_watch or self.trigger or self.events or self.watchers)
+
+
+class _WatchStates(dict):
+    """The `_WatchState` of each object that has one, by id, owned and
+    only ever accessed by the thread `owner`, and the number of flags set
+    across them (`active`), so that the common case of no batching or
+    triggering in progress is cheap to rule out.
+    """
+
+    __slots__ = ('owner', 'active')
+
+    def __init__(self, owner: int | None):
+        super().__init__()
+        self.owner = owner
+        self.active = 0
+
+
+# Mutated in place rather than replaced on every change, since setting a
+# ContextVar is comparatively slow and `.param.update()` and friends are
+# hot. The owner check keeps a thread that inherited the context (the
+# default on free-threaded builds) from seeing or mutating the states of
+# the thread that started it. Within one thread, a state is only active
+# while the code that activated it runs, so tasks interleaving on an
+# event loop can only see each other's from inside a
+# `batch_call_watchers` or `discard_events` block spanning an `await`.
+# An idle state behaves exactly like a missing one, so idle states are
+# kept for reuse (even by a new object that gets the same id) rather
+# than removed every time, and swept once there are
+# `_MAX_WATCH_STATES`.
+_watch_states: contextvars.ContextVar[_WatchStates] = contextvars.ContextVar(
+    'param_watch_states', default=_WatchStates(None)
+)
+
+_MAX_WATCH_STATES = 64
+
+
+def _local_watch_state(obj) -> _WatchState | None:
+    states = _watch_states.get()
+    if states and states.owner == threading.get_ident():
+        return states.get(id(obj))
+    return None
+
+
+def _get_watch_state(obj) -> _WatchState:
+    """Return ``obj``'s state in this thread, creating it if needed."""
+    states = _watch_states.get()
+    ident = threading.get_ident()
+    if states.owner != ident:
+        states = _WatchStates(ident)
+        _watch_states.set(states)
+    key = id(obj)
+    state = states.get(key)
+    if state is None:
+        if len(states) >= _MAX_WATCH_STATES:
+            for k in [k for k, v in states.items() if v.idle]:
+                del states[k]
+        state = states[key] = _WatchState(states)
+    return state
 
 
 class _Batch:
@@ -577,7 +680,8 @@ class _Batch:
     __slots__ = ('touched', 'closed')
 
     def __init__(self):
-        self.touched: dict[t.Any, None] = {}
+        # Each touched object's queued events and watchers.
+        self.touched: dict[t.Any, _WatchState] = {}
         self.closed = False
 
 
@@ -587,6 +691,24 @@ class _Batch:
 _param_batch: contextvars.ContextVar[_Batch | None] = contextvars.ContextVar(
     'param_batch', default=None
 )
+
+
+def _batch_queue(obj) -> _WatchState | None:
+    """The queue ``obj``'s events go to in this context, or None if they
+    are dispatched immediately (see `_is_batched`).
+    """
+    current = _param_batch.get()
+    if current is not None and not current.closed:
+        queue = current.touched.get(obj)
+        if queue is None:
+            queue = current.touched[obj] = _WatchState()
+        return queue
+    states = _watch_states.get()
+    if states.active and states.owner == threading.get_ident():
+        state = states.get(id(obj))
+        if state is not None and state.batch_watch:
+            return state
+    return None
 
 
 def _is_batched(obj) -> bool:
@@ -601,9 +723,23 @@ def _is_batched(obj) -> bool:
     """
     current = _param_batch.get()
     if current is not None and not current.closed:
-        current.touched[obj] = None
+        if obj not in current.touched:
+            current.touched[obj] = _WatchState()
         return True
-    return bool(obj._param__private.parameters_state['BATCH_WATCH'])
+    states = _watch_states.get()
+    if states.active and states.owner == threading.get_ident():
+        state = states.get(id(obj))
+        return state is not None and state.batch_watch
+    return False
+
+
+def _is_triggering(obj) -> bool:
+    """Whether ``obj`` is being triggered (`Parameters.trigger`) in this context."""
+    states = _watch_states.get()
+    if states.active and states.owner == threading.get_ident():
+        state = states.get(id(obj))
+        return state is not None and state.trigger
+    return False
 
 
 def _watcher_group_key(watcher: Watcher):
@@ -636,7 +772,7 @@ class _WatcherGroup:
         self.names: set[t.Any] = set()
 
 
-def _flush_batch(objects):
+def _flush_batch(objects: Iterable[tuple[t.Any, _WatchState]]):
     """Execute every watcher queued on ``objects``, coalescing the same
     callback registered on more than one of them into a single call.
     Every object's events are gathered before any watcher runs, so one
@@ -644,12 +780,12 @@ def _flush_batch(objects):
     once every group has been attempted.
     """
     groups: dict[t.Any, _WatcherGroup] = {}
-    for obj in objects:
-        self_ = obj.param
-        if not self_._events:
+    for obj, queue in objects:
+        if not queue.events:
             continue
-        event_dict = {(event.name, event.what): event for event in self_._events}
-        watchers, self_._events, self_._state_watchers = self_._state_watchers[:], [], []
+        self_ = obj.param
+        event_dict = {(event.name, event.what): event for event in queue.events}
+        watchers = queue.watchers
         for watcher in watchers:
             events = [
                 self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
@@ -766,10 +902,9 @@ def batch() -> Generator[None, None, None]:
             # `_is_batched` rather than firing live; keep draining until
             # a pass adds nothing new.
             while current.touched:
-                touched = list(current.touched)
-                current.touched.clear()
+                touched, current.touched = current.touched, {}
                 try:
-                    _flush_batch(touched)
+                    _flush_batch(touched.items())
                 except Exception as exc:
                     if flush_error is None:
                         flush_error = exc
@@ -912,16 +1047,16 @@ def discard_events(parameterized: 'Parameterized') -> Generator[None, None, None
     ...     p.a = 3
     # Nothing is printed
     """
-    batch_watch = parameterized.param._BATCH_WATCH
-    parameterized.param._BATCH_WATCH = True
-    watchers, events = (list(parameterized.param._state_watchers),
-                        list(parameterized.param._events))
+    state = _get_watch_state(parameterized)
+    batch_watch = state.set_batch_watch(True)
+    queue = _batch_queue(parameterized) or state
+    watchers, events = list(queue.watchers), list(queue.events)
     try:
         yield
     finally:
-        parameterized.param._BATCH_WATCH = batch_watch
-        parameterized.param._state_watchers = watchers
-        parameterized.param._events = events
+        state.set_batch_watch(batch_watch)
+        queue.watchers = watchers
+        queue.events = events
 
 
 def classlist(class_):
@@ -2383,7 +2518,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 obj.param._update_ref(name, ref)
                 ref_changed = True
                 settle_changed = True
-            elif name in refs and not syncing and not obj._param__private.parameters_state['TRIGGER']:
+            elif name in refs and not syncing and not _is_triggering(obj):
                 obj.param._remove_ref(name)
                 ref_changed = True
                 settle_changed = True
@@ -2934,37 +3069,61 @@ class Parameters:
         self_.self = self
         self_._depends: dict[str, list[t.Any]] = {"watch": []}
 
+    # The watcher notification state below is local to the current thread
+    # or task (see `_WatchState`).
+
     @property
     def _BATCH_WATCH(self_):
-        return self_.self_or_cls._param__private.parameters_state['BATCH_WATCH']
+        state = _local_watch_state(self_.self_or_cls)
+        return state is not None and state.batch_watch
 
     @_BATCH_WATCH.setter
     def _BATCH_WATCH(self_, value):
-        self_.self_or_cls._param__private.parameters_state['BATCH_WATCH'] = value
+        obj = self_.self_or_cls
+        state = _get_watch_state(obj) if value else _local_watch_state(obj)
+        if state is not None:
+            state.set_batch_watch(bool(value))
 
     @property
     def _TRIGGER(self_):
-        return self_.self_or_cls._param__private.parameters_state['TRIGGER']
+        return _is_triggering(self_.self_or_cls)
 
     @_TRIGGER.setter
     def _TRIGGER(self_, value):
-        self_.self_or_cls._param__private.parameters_state['TRIGGER'] = value
+        obj = self_.self_or_cls
+        state = _get_watch_state(obj) if value else _local_watch_state(obj)
+        if state is not None:
+            state.set_trigger(bool(value))
 
     @property
     def _events(self_):
-        return self_.self_or_cls._param__private.parameters_state['events']
+        queue = self_._queue
+        return [] if queue is None else queue.events
 
     @_events.setter
     def _events(self_, value):
-        self_.self_or_cls._param__private.parameters_state['events'] = value
+        self_._set_queue('events', value)
 
     @property
     def _state_watchers(self_):
-        return self_.self_or_cls._param__private.parameters_state['watchers']
+        queue = self_._queue
+        return [] if queue is None else queue.watchers
 
     @_state_watchers.setter
     def _state_watchers(self_, value):
-        self_.self_or_cls._param__private.parameters_state['watchers'] = value
+        self_._set_queue('watchers', value)
+
+    @property
+    def _queue(self_) -> _WatchState | None:
+        obj = self_.self_or_cls
+        queue = _batch_queue(obj)
+        return _local_watch_state(obj) if queue is None else queue
+
+    def _set_queue(self_, attr, value):
+        obj = self_.self_or_cls
+        queue = _batch_queue(obj) or (_get_watch_state(obj) if value else _local_watch_state(obj))
+        if queue is not None:
+            setattr(queue, attr, value)
 
     @property
     def watchers(self_):
@@ -3687,9 +3846,13 @@ class Parameters:
         /,
         **kwargs: t.Any
     ):
-        BATCH_WATCH = self_._BATCH_WATCH
-        self_._BATCH_WATCH = True
         self_or_cls = self_.self_or_cls
+        state = _get_watch_state(self_or_cls)
+        # Inlined state.set_batch_watch(True) and its reverse below.
+        BATCH_WATCH = state.batch_watch
+        if not BATCH_WATCH:
+            state.batch_watch = True
+            state.states.active += 1
 
         base: dict[str, t.Any] = {}
         if arg is not Undefined:
@@ -3712,17 +3875,15 @@ class Parameters:
             for k in base if k in param_objs
         }
 
-        for (k, v) in base.items():
-            if k not in self_:
-                self_._BATCH_WATCH = False
-                raise ValueError(f"{k!r} is not a parameter of {self_.cls.__name__}")
-            try:
+        try:
+            for (k, v) in base.items():
+                if k not in self_:
+                    raise ValueError(f"{k!r} is not a parameter of {self_.cls.__name__}")
                 setattr(self_or_cls, k, v)
-            except Exception:
-                self_._BATCH_WATCH = False
-                raise
-
-        self_._BATCH_WATCH = BATCH_WATCH
+        finally:
+            if state.batch_watch is not BATCH_WATCH:
+                state.batch_watch = BATCH_WATCH
+                state.states.active += 1 if BATCH_WATCH else -1
         if not _is_batched(self_or_cls):
             self_._batch_call_watchers()
 
@@ -3899,17 +4060,20 @@ class Parameters:
         triggers = {p:self_[p]._autotrigger_value
                     for p in trigger_params if p in param_names}
 
-        events = self_._events
-        watchers = self_._state_watchers
-        self_._events  = []
-        self_._state_watchers = []
+        obj = self_.self_or_cls
+        state = _get_watch_state(obj)
+        queue = _batch_queue(obj) or state
+        events, watchers = queue.events, queue.watchers
+        queue.events, queue.watchers = [], []
         param_values = self_.values()
         params = {name: param_values[name] for name in param_names}
-        self_._TRIGGER = True
-        self_.update({**params, **triggers})
-        self_._TRIGGER = False
-        self_._events += events
-        self_._state_watchers += watchers
+        trigger = state.set_trigger(True)
+        try:
+            self_.update({**params, **triggers})
+        finally:
+            state.set_trigger(trigger)
+            queue.events += events
+            queue.watchers += watchers
 
     @staticmethod
     def _update_event_type(watcher: Watcher, event: Event, triggered: bool) -> Event:
@@ -3953,8 +4117,9 @@ class Parameters:
         watchers unless the event is being triggered.
         """
         changed = None
+        triggering = _is_triggering(self_.self_or_cls)
         for watcher in watchers:
-            if watcher.onlychanged and not self_._TRIGGER:
+            if watcher.onlychanged and not triggering:
                 if changed is None:
                     changed = self_._changed(event)
                 if not changed:
@@ -3965,48 +4130,61 @@ class Parameters:
         """Invoke the given watcher appropriately given an Event object."""
         fn = watcher.fn
         self_or_cls = self_.self_or_cls
-        state = self_or_cls._param__private.parameters_state
-        if not (isinstance(fn, _WeakInvalidator) and fn._unbatched) and _is_batched(self_or_cls):
-            state['events'].append(event)
-            state_watchers = state['watchers']
-            if not any(watcher is w for w in state_watchers):
-                state_watchers.append(watcher)
+        queue = None
+        if not (isinstance(fn, _WeakInvalidator) and fn._unbatched):
+            queue = _batch_queue(self_or_cls)
+        if queue is not None:
+            queue.events.append(event)
+            queue_watchers = queue.watchers
+            if not any(watcher is w for w in queue_watchers):
+                queue_watchers.append(watcher)
         else:
-            event = self_._update_event_type(watcher, event, state['TRIGGER'])
-            # Inlined _batch_call_watchers(..., run=False), which only
-            # saves and restores the flag.
-            batch_watch = state['BATCH_WATCH']
-            state['BATCH_WATCH'] = watcher.queued or batch_watch
-            try:
+            event = self_._update_event_type(watcher, event, _is_triggering(self_or_cls))
+            if watcher.queued:
+                self_._execute_queued_watcher(watcher, (event,))
+            else:
                 self_._execute_watcher(watcher, (event,))
-            finally:
-                self_or_cls._param__private.parameters_state['BATCH_WATCH'] = batch_watch
+
+    def _execute_queued_watcher(self_, watcher: Watcher, events: Iterable[Event]):
+        """Execute a ``queued`` watcher, queuing the events it causes on
+        this object until it returns. Inlined `_batch_call_watchers(...,
+        run=False)`.
+        """
+        self_or_cls = self_.self_or_cls
+        state = _get_watch_state(self_or_cls)
+        batch_watch = state.set_batch_watch(True)
+        try:
+            self_._execute_watcher(watcher, events)
+        finally:
+            state.set_batch_watch(batch_watch)
 
     def _batch_call_watchers(self_):
         """
         Batch call a set of watchers based on the parameter value
         settings in kwargs using the queued Event and watcher objects.
         """
-        while self_._events:
+        self_or_cls = self_.self_or_cls
+        while True:
+            # Looked up on every pass: once idle, the state may be swept
+            # by a watcher (see `_watch_states`) and a new one created.
+            state = _local_watch_state(self_or_cls)
+            if state is None or not state.events:
+                break
             event_dict = OrderedDict([((event.name, event.what), event)
-                                      for event in self_._events])
-            watchers = self_._state_watchers[:]
-            self_._events = []
-            self_._state_watchers = []
+                                      for event in state.events])
+            watchers = state.watchers
+            state.events, state.watchers = [], []
 
-            self_or_cls = self_.self_or_cls
+            triggering = _is_triggering(self_or_cls)
             for watcher in sorted(watchers, key=_watcher_precedence):
-                state = self_or_cls._param__private.parameters_state
                 events = [self_._update_event_type(watcher, event_dict[(name, watcher.what)],
-                                                   state['TRIGGER'])
+                                                   triggering)
                           for name in watcher.parameter_names
                           if (name, watcher.what) in event_dict]
-                batch_watch = state['BATCH_WATCH']
-                state['BATCH_WATCH'] = watcher.queued or batch_watch
-                try:
+                if watcher.queued:
+                    self_._execute_queued_watcher(watcher, events)
+                else:
                     self_._execute_watcher(watcher, events)
-                finally:
-                    self_or_cls._param__private.parameters_state['BATCH_WATCH'] = batch_watch
 
     def set_dynamic_time_fn(self_, time_fn: Callable, sublistattr: str | None = None) -> None:
         """

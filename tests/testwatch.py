@@ -1853,6 +1853,30 @@ class TestBatch:
         assert all(node.value == 1 for node in nodes)
         assert calls == dict.fromkeys(calls, 1)
 
+    def test_batch_follower_reached_only_through_follower_dispatches_once(self):
+        class Table(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=())
+
+        class Editor(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=(), allow_refs=True)
+            analyst = param.String(default='')
+
+            @param.depends('rows', 'analyst', watch=True)
+            def _reparse(self):
+                self.parses.append((self.rows, self.analyst))
+
+        table = Table()
+        first = Editor(rows=table.param.rows)
+        second = Editor(rows=first.param.rows)
+        first.parses, second.parses = [], []
+
+        with batch():
+            second.analyst = 'a'
+            table.rows = (1,)
+
+        assert first.parses == [((1,), '')]
+        assert second.parses == [((1,), 'a')]
+
     @pytest.mark.skipif(sys.implementation.name == 'pypy', reason='Relies on reference counting')
     @pytest.mark.parametrize('where', ['watcher', 'block', 'both'])
     def test_batch_error_freed_without_gc(self, where):

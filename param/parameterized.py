@@ -715,7 +715,9 @@ class _BatchPass:
             for event in events:
                 self._merge(group, obj, event)
         if kept:
-            self_._events, self_._state_watchers = queued, kept
+            # Only the last event per parameter, as `event_dict` already
+            # resolves them, so repeated sets do not grow the queue.
+            self_._events, self_._state_watchers = list(event_dict.values()), kept
         return bool(kept)
 
     @staticmethod
@@ -753,6 +755,10 @@ class _BatchPass:
                 if current is None or not current.recent:
                     continue
                 touched, current.recent = current.recent, []
+                if not level[0]:
+                    # A relay's set reaches followers not written in the
+                    # block; pull them into this pass so their watchers see it.
+                    self.objects.update(dict.fromkeys(touched))
                 for obj in dict.fromkeys(touched):
                     if obj in self.objects and not self.gather(obj, level):
                         current.touched.pop(obj, None)

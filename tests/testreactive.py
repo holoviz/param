@@ -13,7 +13,7 @@ import param
 import pytest
 
 from param.parameterized import Comparator, Skip, batch
-from param.reactive import Collected, bind, collect, current_node, rx
+from param.reactive import Collected, bind, collect, current_node, rx, _upstream_awaiting
 from typing import Any, Callable
 
 from .utils import async_wait_until
@@ -1707,6 +1707,62 @@ class TestAwaiting:
         assert expr.rx.awaiting
         await async_wait_until(lambda: not expr.rx.awaiting)
         assert expr.rx.value == 2
+
+class TestUpstreamAwaitingCache:
+    """The memoised answer of ``_upstream_awaiting`` follows the graph."""
+
+    def test_follows_awaiting_flips(self):
+        root = rx(1)
+        mid = root + 1
+        tail = mid * 2
+        assert not _upstream_awaiting(tail)
+        root._resolve_generation += 1
+        assert _upstream_awaiting(tail)
+        root._finished_generation = root._resolve_generation
+        assert not _upstream_awaiting(tail)
+
+    def test_follows_reader_changes(self):
+        busy = rx(1)
+        busy._resolve_generation += 1
+        node = rx(2) + rx(3)
+        assert not _upstream_awaiting(node)
+        node.rx.overrides[0] = busy
+        assert _upstream_awaiting(node)
+        del node.rx.overrides[0]
+        assert not _upstream_awaiting(node)
+
+    def test_diamond_with_awaiting_shared_input(self):
+        a = rx(1)
+        shared = a + 1
+        left = shared * 2
+        right = shared - 1
+        joined = left + right
+        assert not any(_upstream_awaiting(n) for n in (a, shared, left, right, joined))
+        shared._resolve_generation += 1
+        assert [_upstream_awaiting(n) for n in (a, shared, left, right, joined)] == [
+            False, True, True, True, True
+        ]
+
+    def test_collect_stops_the_walk(self):
+        a = rx(1)
+        b = a + 1
+        collected = collect(a, b)
+        a._resolve_generation += 1
+        assert _upstream_awaiting(b)
+        assert not _upstream_awaiting(collected)
+
+    def test_follows_ref_changes(self):
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        busy = rx(1)
+        busy._resolve_generation += 1
+        p = P(x=rx(0))
+        node = p.param.x.rx() + 1
+        assert not _upstream_awaiting(node)
+        p.x = busy
+        assert _upstream_awaiting(node)
+
 
 class TestStale:
     """``.rx.stale``."""

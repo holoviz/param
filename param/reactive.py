@@ -106,7 +106,7 @@ from collections.abc import (
     AsyncGenerator, Callable, Coroutine, Generator, Iterable, Iterator,
     Mapping, MutableMapping, Sequence, Sized
 )
-from itertools import chain
+from itertools import chain, count
 from functools import partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
@@ -2699,13 +2699,16 @@ def _unmirror(node):
     return node
 
 
-# Bumped whenever a node's `_awaiting` flips or the graph is rewired, so the
-# answers `_upstream_awaiting` memoises stay valid until then.
+# Bumped whenever a node's `_awaiting` flips or a node gains or loses a reader,
+# since either can change the answer `_upstream_awaiting` memoises for every
+# node downstream. `next()` on a count is atomic, so concurrent bumps are
+# never lost.
+_awaiting_counter = count(1)
 _awaiting_epoch = [0]
 
 
 def _bump_awaiting_epoch() -> None:
-    _awaiting_epoch[0] += 1
+    _awaiting_epoch[0] = next(_awaiting_counter)
 
 
 def _upstream_awaiting(node):
@@ -2741,7 +2744,8 @@ def _upstream_awaiting(node):
                 current._upstream_awaiting_cache = (epoch, False)
                 continue
             inputs = [*current._direct_inputs(), *current._ref_inputs()]
-            # Guards against revisiting a node on a cycle while it is pending.
+            # Provisional, so a cycle terminates. Param cannot build cycles,
+            # so the value is always overwritten below before anything reads it.
             current._upstream_awaiting_cache = (epoch, False)
             stack.append((current, inputs))
             for inp in inputs:
@@ -3170,10 +3174,7 @@ class rx:
 
     @_resolve_generation.setter
     def _resolve_generation(self, value: int) -> None:
-        was = self._resolve_generation_ != self._finished_generation_
-        self._resolve_generation_ = value
-        if was != (value != self._finished_generation_):
-            _bump_awaiting_epoch()
+        self._set_generations(value, self._finished_generation_)
 
     @property
     def _finished_generation(self) -> int:
@@ -3181,9 +3182,13 @@ class rx:
 
     @_finished_generation.setter
     def _finished_generation(self, value: int) -> None:
-        was = self._resolve_generation_ != self._finished_generation_
-        self._finished_generation_ = value
-        if was != (self._resolve_generation_ != value):
+        self._set_generations(self._resolve_generation_, value)
+
+    def _set_generations(self, resolve: int, finished: int) -> None:
+        was_awaiting = self._awaiting
+        self._resolve_generation_ = resolve
+        self._finished_generation_ = finished
+        if self._awaiting != was_awaiting:
             _bump_awaiting_epoch()
 
     @property
@@ -3196,7 +3201,7 @@ class rx:
         from inputs that have since been superseded, so resolving the node
         skips instead of reporting the stale value as if it were current.
         """
-        return self._resolve_generation_ != self._finished_generation_
+        return self._resolve_generation != self._finished_generation
 
     @property
     def _awaiting_ref(self) -> bool:

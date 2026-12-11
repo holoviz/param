@@ -756,3 +756,21 @@ class RxChainSuite:
     def time_root_write(self, n):
         self.i += 1
         self.root.rx.value = self.i
+
+
+class RxFanOutSuite:
+    """Value write on a root read by ``n`` ``rx`` nodes, each with a watcher."""
+
+    params = [100, 1000]
+    param_names = ['n']
+
+    def setup(self, n):
+        self.root = param.rx(0)
+        self.children = [self.root + i for i in range(n)]
+        for child in self.children:
+            child.rx.watch(lambda value: None)
+        self.i = 0
+
+    def time_root_write(self, n):
+        self.i += 1
+        self.root.rx.value = self.i

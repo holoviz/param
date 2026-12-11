@@ -273,8 +273,9 @@ class _WeakInvalidator:
             return method(*events)
 
 # Bumped whenever an object's references change, so `rx` can memoise walks
-# over the graph those references are part of. `next()` on a count is
-# atomic, so concurrent bumps are never lost.
+# over the graph those references are part of. `next()` on a count does not
+# lose concurrent bumps the way `+= 1` can; this relies on the GIL or on
+# CPython's per-object locking.
 _ref_counter = count(1)
 _ref_epoch = [0]
 

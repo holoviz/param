@@ -138,14 +138,7 @@ logger = logging.getLogger(__name__)
 #: Global default for ``rx(..., lazy=)`` when it is not passed explicitly.
 lazy_default = False
 
-class _Unevaluated:
-    """Placeholder for a lazy root whose function has not been evaluated yet."""
-
-    def __repr__(self):
-        return '<unevaluated>'
-
-
-_UNEVALUATED = _Unevaluated()
+_UNEVALUATED = object()
 
 
 class ReactiveError:

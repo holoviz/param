@@ -29,7 +29,7 @@ from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
 from functools import cached_property, partial, wraps, reduce
-from itertools import chain
+from itertools import chain, count
 from operator import itemgetter, attrgetter
 from types import FunctionType, MethodType
 
@@ -271,6 +271,18 @@ class _WeakInvalidator:
         method = self._ref()
         if method is not None:
             return method(*events)
+
+# Bumped whenever an object's references change, so `rx` can memoise walks
+# over the graph those references are part of. `next()` on a count does not
+# lose concurrent bumps the way `+= 1` can; this relies on the GIL or on
+# CPython's per-object locking.
+_ref_counter = count(1)
+_ref_epoch = [0]
+
+
+def _bump_ref_epoch() -> None:
+    _ref_epoch[0] = next(_ref_counter)
+
 
 def _watch_ref_change(owner: 'Parameterized', name: str, callback: Callable[[], t.Any]) -> None:
     """Notify ``callback`` when a reference is replaced without a value change."""
@@ -3219,6 +3231,7 @@ class Parameters:
         deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
+        _bump_ref_epoch()
 
     def _sync_refs(self_, *events):
         if self_.self is None:
@@ -6586,6 +6599,8 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         param_ns._setup_refs(deps)
         param_ns._update_deps(init=True)
         self._param__private.refs = refs
+        if refs:
+            _bump_ref_epoch()
         for pname in scheduled:
             _notify_async_ref_settle_change(self, pname)
 

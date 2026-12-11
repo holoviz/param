@@ -106,7 +106,7 @@ from collections.abc import (
     AsyncGenerator, Callable, Coroutine, Generator, Iterable, Iterator,
     Mapping, MutableMapping, Sequence, Sized
 )
-from itertools import chain
+from itertools import chain, count
 from functools import partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
@@ -116,7 +116,7 @@ from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
-    _register_weak_listener, _warn_bare_async_ref, _watch_async_ref_settle_change,
+    _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
     _watch_ref_change, _WeakInvalidator
 )
 from .parameters import Boolean, Event, String
@@ -2699,6 +2699,18 @@ def _unmirror(node):
     return node
 
 
+# Bumped whenever a node's `_awaiting` flips or a node gains or loses a reader,
+# since either can change the answer `_upstream_awaiting` memoises for every
+# node downstream. `next()` on a count does not lose concurrent bumps the way
+# `+= 1` can; this relies on the GIL or on CPython's per-object locking.
+_awaiting_counter = count(1)
+_awaiting_epoch = [0]
+
+
+def _bump_awaiting_epoch() -> None:
+    _awaiting_epoch[0] = next(_awaiting_counter)
+
+
 def _upstream_awaiting(node):
     """
     Whether ``node`` or anything it derives from awaits an async operation.
@@ -2709,22 +2721,62 @@ def _upstream_awaiting(node):
     settle, so the update that delivers the value would be skipped.
     The walk stops at ``collect`` nodes, which report partial results
     while their inputs are still pending.
+
+    The answer is memoised until a node's awaiting state, readers or refs
+    change. Mutating a list or dict passed as an operation argument in place
+    to add an ``rx`` is not tracked.
     """
-    seen: set[int] = set()
-    stack = [_unmirror(node)]
+    epoch = (_awaiting_epoch[0], _ref_epoch[0])
+    node = _unmirror(node)
+    cached = node._upstream_awaiting_cache
+    if cached is not None and cached[0] == epoch:
+        return cached[1]
+    # Iterative post-order, memoising every node visited, so one resolve pass
+    # costs O(graph) in total instead of a walk per node. Only final answers
+    # are written to the shared cache, so another thread, or a walk that
+    # raises midway, never sees one that is still pending.
+    final: dict[int, bool] = {}
+    pending: set[int] = set()
+    stack: list[tuple[rx, list[rx] | None]] = [(node, None)]
+
+    def answer(inp):
+        result = final.get(id(inp))
+        if result is not None:
+            return result
+        cached = inp._upstream_awaiting_cache
+        if cached is not None and cached[0] == epoch:
+            return cached[1]
+        # Only reachable on a cycle, which param cannot build.
+        return False
+
     while stack:
-        upstream = stack.pop()
-        if (id_node := id(upstream)) in seen:
-            continue
-        if upstream._awaiting:
-            return True
-        seen.add(id_node)
-        operation = upstream._operation
-        if operation is not None and operation['fn'] is _collect_marker:
-            continue
-        stack.extend(upstream._direct_inputs())
-        stack.extend(upstream._ref_inputs())
-    return False
+        current, inputs = stack.pop()
+        key = id(current)
+        if inputs is None:
+            if key in final or key in pending:
+                continue
+            cached = current._upstream_awaiting_cache
+            if cached is not None and cached[0] == epoch:
+                continue
+            operation = current._operation
+            if current._awaiting:
+                result = True
+            elif operation is not None and operation['fn'] is _collect_marker:
+                result = False
+            else:
+                inputs = [*current._direct_inputs(), *current._ref_inputs()]
+                pending.add(key)
+                stack.append((current, inputs))
+                for inp in inputs:
+                    if id(inp) not in final and id(inp) not in pending:
+                        stack.append((inp, None))
+                continue
+        else:
+            pending.discard(key)
+            result = any(answer(inp) for inp in inputs)
+        final[key] = result
+        current._upstream_awaiting_cache = (epoch, result)
+    return answer(node)
 
 
 def _settle_state(node):
@@ -2969,8 +3021,10 @@ class rx:
         self._dirty = _current is None or _current is Undefined
         self._dirty_obj = False
         self._current_task = None
-        self._resolve_generation = 0
-        self._finished_generation = 0
+        self._resolve_generation_ = 0
+        self._finished_generation_ = 0
+        self._upstream_awaiting_cache: tuple[tuple[int, int], bool] | None = None
+        self._ancestor_params_cache: dict[Parameter, None] | None = None
         self._skipped = False
         self._settle_count = 0
         self._input_generations: dict[t.Any, int] | None = None
@@ -3134,6 +3188,28 @@ class rx:
         if not self._operation:
             return False
         return _is_async_operation(self._operation)
+
+    @property
+    def _resolve_generation(self) -> int:
+        return self._resolve_generation_
+
+    @_resolve_generation.setter
+    def _resolve_generation(self, value: int) -> None:
+        was_awaiting = self._resolve_generation_ != self._finished_generation_
+        self._resolve_generation_ = value
+        if (value != self._finished_generation_) != was_awaiting:
+            _bump_awaiting_epoch()
+
+    @property
+    def _finished_generation(self) -> int:
+        return self._finished_generation_
+
+    @_finished_generation.setter
+    def _finished_generation(self, value: int) -> None:
+        was_awaiting = self._resolve_generation_ != self._finished_generation_
+        self._finished_generation_ = value
+        if (self._resolve_generation_ != value) != was_awaiting:
+            _bump_awaiting_epoch()
 
     @property
     def _awaiting(self) -> bool:
@@ -3318,29 +3394,44 @@ class rx:
         ps = list(self._fn_params)
         if self._trigger:
             ps.append(self._trigger.param.value)
-
-        prev = self._prev
-        while prev is not None:
-            for p in prev._params:
-                if p not in ps:
-                    ps.append(p)
-            prev = prev._prev
-
-        if self._operation is None:
-            return ps
-
-        for ref in resolve_ref(self._operation['fn']):
-            if ref not in ps:
-                ps.append(ref)
-        for arg in chain(
-            self._operation.get("args", tuple()),
-            self._operation.get("kwargs", {}).values(),
-        ):
-            for ref in resolve_ref(arg, recursive=True):
-                if ref not in ps:
+        seen = {id(p) for p in ps}
+        for p in self._ancestor_params:
+            if id(p) not in seen:
+                seen.add(id(p))
+                ps.append(p)
+        if self._operation is not None:
+            refs = list(resolve_ref(self._operation['fn']))
+            for arg in chain(
+                self._operation.get("args", tuple()),
+                self._operation.get("kwargs", {}).values(),
+            ):
+                refs.extend(resolve_ref(arg, recursive=True))
+            for ref in refs:
+                if id(ref) not in seen:
+                    seen.add(id(ref))
                     ps.append(ref)
-
         return ps
+
+    @property
+    def _ancestor_params(self) -> dict[Parameter, None]:
+        """
+        The ``_params`` of every node along ``_prev``, nearest first.
+
+        Cached per node so each node merges only its parent's union rather
+        than walking the whole chain; ``_params`` is filtered per node, so
+        the parent's own list does not already hold its ancestors'.
+        """
+        cached = self._ancestor_params_cache
+        if cached is not None:
+            return cached
+        prev = self._prev
+        if prev is None:
+            union: dict[Parameter, None] = {}
+        else:
+            union = dict.fromkeys(prev._params)
+            union.update(prev._ancestor_params)
+        self._ancestor_params_cache = union
+        return union
 
     def _compute_settle_ref_params(self) -> list[tuple[Parameterized, str]]:
         """Return ``allow_refs=True`` entries in ``_internal_params``."""
@@ -3477,6 +3568,7 @@ class rx:
         ``_invalidate_overrides``, ``_downstream()``, and ``_dispose()``.
         Weak, so a node is not kept alive by the node it derives from.
         """
+        _bump_awaiting_epoch()
         readers = self._readers
         if readers is None:
             readers = self._readers = []
@@ -3488,6 +3580,7 @@ class rx:
 
         Mutate in place: weakref callbacks retain the original list.
         """
+        _bump_awaiting_epoch()
         readers = self._readers
         if readers is None:
             return False

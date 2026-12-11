@@ -2882,6 +2882,10 @@ class rx:
 
     _ref_binding: Callable[..., t.Any] | None = None
 
+    # Fired whenever this node's value may have changed; param's own consumers
+    # watch it instead of the flattened ``_params`` (see ``_rx_transform``).
+    _change_trigger: Trigger | None = None
+
     # Weak refs to targets notified when this node schedules async work.
     _settle_watchers: set[weakref.ref] | None = None
 
@@ -3559,6 +3563,38 @@ class rx:
             return
         self._dirty = True
         self._error_state = None
+
+    def _ensure_change_trigger(self) -> Trigger:
+        """
+        Return this node's change trigger, creating it on first use.
+
+        It is fired by a *batched* watcher on the node's inputs, so a consumer
+        watching it is deferred by the same batch as the input write instead
+        of seeing a partially applied ``.param.update()``.
+        """
+        trigger = self._change_trigger
+        if trigger is None:
+            trigger = self._change_trigger = Trigger(internal=True)
+            for _, params in full_groupby(self._internal_params, lambda x: id(x.owner)):
+                self._watch_invalidation(
+                    params[0].owner, self._fire_change, [p.name for p in params]
+                )
+            # Relay override notifications without touching the override path.
+            self._watch_invalidation(
+                self._ensure_override_channel(), self._fire_change, ['value']
+            )
+        return trigger
+
+    def _fire_change(self, *events):
+        trigger = self._change_trigger
+        if trigger is None:
+            return
+        own = self._trigger
+        if not all(event.obj is own for event in events):
+            live = self._live_params()
+            if not any((id(event.obj), event.name) in live for event in events):
+                return
+        trigger.param.trigger('value')
 
     def _invalidate_obj(self, *events):
         t.cast('t.Any', self._root)._dirty_obj = True
@@ -4756,6 +4792,9 @@ def _rx_transform(obj):
         resolve, *obj._params, obj._ensure_override_channel().param.value,
         process_failures=True
     )
+    # `_dinfo` keeps the flattened parameters other packages read; param's own
+    # consumers watch only the change trigger.
+    t.cast('t.Any', binding)._local_deps = [obj._ensure_change_trigger().param.value]
     obj._ref_binding = binding
     return binding
 

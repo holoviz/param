@@ -422,16 +422,24 @@ def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
         )
     warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
 
-def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
-    """Resolve all parameters a dynamic reference depends on."""
+def resolve_ref(reference: t.Any, recursive: bool = False, local: bool = False) -> list[Parameter]:
+    """
+    Resolve all parameters a dynamic reference depends on.
+
+    With ``local=True`` an object's private ``_local_deps`` (e.g. an ``rx``
+    node's change trigger) is used in place of its flattened ``_dinfo``, so
+    param's own consumers need not rewatch when what a node computes changes.
+    """
     if recursive:
         if isinstance(reference, (list, tuple, set)):
-            return [r for v in reference for r in resolve_ref(v, recursive)]
+            return [r for v in reference for r in resolve_ref(v, recursive, local)]
         elif isinstance(reference, dict):
-            return [r for kv in reference.items() for o in kv for r in resolve_ref(o, recursive)]
+            return [r for kv in reference.items() for o in kv for r in resolve_ref(o, recursive, local)]
         elif isinstance(reference, slice):
-            return [r for v in (reference.start, reference.stop, reference.step) for r in resolve_ref(v, recursive)]
+            return [r for v in (reference.start, reference.stop, reference.step) for r in resolve_ref(v, recursive, local)]
     reference = transform_reference(reference)
+    if local and (local_deps := getattr(reference, '_local_deps', None)) is not None:
+        return [r for dep in local_deps for r in resolve_ref(dep, local=True)]
     if hasattr(reference, '_dinfo'):
         dinfo = getattr(reference, '_dinfo', {})
         args = list(dinfo.get('dependencies', []))
@@ -453,7 +461,7 @@ def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
                     arg = arg.param[path[-1]]
                 else:
                     arg = getattr(owner, arg)
-            refs.extend(resolve_ref(arg))
+            refs.extend(resolve_ref(arg, local=local))
         return refs
     elif isinstance(reference, Parameter):
         return [reference]

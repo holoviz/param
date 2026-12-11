@@ -7,7 +7,8 @@ from collections import defaultdict
 from functools import wraps
 
 from .parameterized import (
-    Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, transform_reference,
+    Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, resolve_ref,
+    resolve_value, transform_reference,
 )
 from ._utils import iscoroutinefunction
 
@@ -80,7 +81,12 @@ def depends(
         by default ``False``.
 
     """
-    if dependencies and callable(dependencies[0]) and not isinstance(dependencies[0], (str, Parameter)):
+    if (
+        dependencies and callable(dependencies[0])
+        and not isinstance(dependencies[0], (str, Parameter))
+        # An rx expression is callable but is a dependency, not the function.
+        and transform_reference(dependencies[0]) is dependencies[0]
+    ):
         func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dependencies[0])
         deps = t.cast("tuple[Dependency, ...]", dependencies[1:])
         return t.cast("DependsFunc[_P, _R]", _depends_impl(func, *deps, watch=watch, on_init=on_init, **kw))
@@ -91,6 +97,10 @@ def depends(
         return t.cast("DependsFunc[_P, _R]", _depends_impl(func, *deps, watch=watch, on_init=on_init, **kw))
 
     return _decorator
+
+
+def _is_watchable(dep: t.Any) -> bool:
+    return isinstance(dep, Parameter) or hasattr(dep, '_dinfo')
 
 
 def _depends_impl(
@@ -168,35 +178,29 @@ def _depends_impl(
     if string_specs or not watch:
          # string_specs case handled elsewhere (later), in Parameterized.__init__
          return typed_depends
-    param_args = [dep for dep in dependencies if isinstance(dep, Parameter)]
-    param_kwargs = {n: dep for n, dep in kw.items() if isinstance(dep, Parameter)}
-    param_deps = list(param_args) + list(param_kwargs.values())
-
-    def _dep_owner_name(dep: Parameter) -> tuple[Parameterized, str] | None:
-        owner = dep.owner
-        name = dep.name
-        if owner is None or name is None:
-            return None
-        return owner, name
+    param_args = [dep for dep in dependencies if _is_watchable(dep)]
+    param_kwargs = {n: dep for n, dep in kw.items() if _is_watchable(dep)}
+    # A reference (an rx expression or a bound function) is watched through
+    # the parameters it depends on.
+    param_deps = [
+        p for dep in (*param_args, *param_kwargs.values())
+        for p in resolve_ref(dep)
+    ]
 
     def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []
         for dep in param_args:
-            owner_name = _dep_owner_name(dep)
-            if owner_name is None:
+            if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
                 continue
-            owner, name = owner_name
-            args.append(getattr(owner, name))
+            args.append(resolve_value(dep))
         return tuple(args)
 
     def _resolve_kwargs() -> dict[str, t.Any]:
         dep_kwargs: dict[str, t.Any] = {}
         for key, dep in param_kwargs.items():
-            owner_name = _dep_owner_name(dep)
-            if owner_name is None:
+            if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
                 continue
-            owner, name = owner_name
-            dep_kwargs[key] = getattr(owner, name)
+            dep_kwargs[key] = resolve_value(dep)
         return dep_kwargs
 
     if inspect.isgeneratorfunction(func):

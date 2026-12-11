@@ -4639,6 +4639,13 @@ class Parameters:
         does not yet have a sub-object "b" we must watch for changes
         to "b" on sub-object "a" in case such a subobject is put in "b".
         """
+        if not isinstance(spec, (str, Parameter)) and hasattr(transform_reference(spec), '_dinfo'):
+            # A reference (rx expression, bound function) is watched through
+            # the parameters it depends on.
+            infos: list[PInfo | MInfo] = []
+            for p in resolve_ref(spec):
+                infos += self_._spec_to_obj(p, dynamic, intermediate)[0]
+            return infos, []
         if isinstance(spec, Parameter):
             inst = spec.owner if isinstance(spec.owner, Parameterized) else None
             cls = spec.owner if inst is None else type(inst)

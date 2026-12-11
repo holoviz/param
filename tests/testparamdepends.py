@@ -1407,3 +1407,85 @@ def test_param_depends_on_undefined_attribute():
         P1()
 
     assert "Dependency 'p2' could not be resolved" in str(excinfo.value)
+
+
+class TestParamDependsReferences:
+    """``depends(watch=True)`` on an ``rx`` expression or a bound function."""
+
+    @pytest.fixture
+    def p(self):
+        class P(param.Parameterized):
+            a = param.Integer(1)
+            b = param.Integer(2)
+
+        return P()
+
+    def test_function_on_rx_positional(self, p):
+        expr = p.param.a.rx() + p.param.b
+        calls = []
+
+        @param.depends(expr, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        p.a = 4
+        assert calls == [6]
+
+    def test_function_on_rx_keyword(self, p):
+        expr = (p.param.a.rx() + 1) * 2
+        calls = []
+
+        @param.depends(x=expr, y=p.param.b, watch=True)
+        def fn(x, y):
+            calls.append((x, y))
+
+        p.a = 2
+        p.b = 5
+        assert calls == [(6, 2), (6, 5)]
+
+    def test_function_on_bind(self, p):
+        bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
+        calls = []
+
+        # Keyword, since a bound function passed first is taken as the
+        # function being decorated in `depends(func, *deps)`.
+        @param.depends(x=bound, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        p.a = 3
+        assert calls == [6]
+
+    def test_function_on_rx_batch_calls_once(self, p):
+        expr = p.param.a.rx() + p.param.b
+        calls = []
+
+        @param.depends(expr, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        with param.batch():
+            p.a = 10
+            p.b = 20
+        assert calls == [30]
+
+    def test_method_on_rx(self, p):
+        expr = p.param.a.rx() + p.param.b
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(expr, watch=True)
+            def record(self):
+                # As for a Parameter dependency, `depends` also registers a
+                # function-level watcher that passes the value as `self`.
+                if isinstance(self, Q):
+                    self.calls.append(expr.rx.value)
+
+        q = Q()
+        p.a = 3
+        assert q.calls == [5]
+        with param.batch():
+            p.a = 1
+            p.b = 1
+        assert q.calls == [5, 2]

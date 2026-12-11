@@ -1,0 +1,205 @@
+"""
+Tests for the private local dependencies param's own consumers watch on an
+``rx`` node (its change trigger) while ``resolve_ref``/``_dinfo`` keep
+returning the flattened parameters other packages read.
+"""
+import param
+import pytest
+
+from param.parameterized import resolve_ref, transform_reference
+from param.reactive import bind, rx
+
+
+class P(param.Parameterized):
+    a = param.Integer(1)
+    b = param.Integer(2)
+
+
+class Consumer(param.Parameterized):
+    value = param.Parameter(allow_refs=True)
+
+    calls = param.List()
+
+    @param.depends('value', watch=True)
+    def _record(self):
+        self.calls.append(self.value)
+
+
+def watched(watchers):
+    return {(w.inst, name) for w in watchers for name in w.parameter_names}
+
+
+def trigger_of(node):
+    return transform_reference(node)._local_deps[0]
+
+
+@pytest.fixture
+def p():
+    return P()
+
+
+def test_resolve_ref_default_is_flattened(p):
+    expr = p.param.a.rx() + p.param.b.rx()
+    deps = resolve_ref(expr)
+    channel = expr._override_channel.param.value
+    # Operand expressions contribute their own override channel to `_params`.
+    assert deps[:2] == [p.param.a, p.param.b]
+    assert deps == [*expr._params, channel]
+
+
+def test_resolve_ref_default_chain_is_flattened(p):
+    expr = (p.param.a.rx() + 1) * p.param.b
+    assert resolve_ref(expr) == [p.param.a, p.param.b, expr._override_channel.param.value]
+
+
+def test_binding_dinfo_is_flattened(p):
+    expr = p.param.a.rx() + 1
+    binding = transform_reference(expr)
+    assert list(binding._dinfo['kw'].values()) == [p.param.a, expr._override_channel.param.value]
+
+
+def test_bind_dinfo_is_flattened(p):
+    expr = p.param.a.rx() + 1
+    bound = bind(lambda x, y: x + y, expr, p.param.b)
+    binding = transform_reference(expr)
+    assert bound._dinfo['kw'] == {
+        '__arg0_arg___arg0': binding._dinfo['kw']['__arg0'],
+        '__arg0_arg___arg1': binding._dinfo['kw']['__arg1'],
+        '__arg1': p.param.b,
+    }
+    assert resolve_ref(bound) == [p.param.a, expr._override_channel.param.value, p.param.b]
+
+
+def test_resolve_ref_local_returns_trigger(p):
+    expr = p.param.a.rx() + 1
+    assert resolve_ref(expr, local=True) == [trigger_of(expr)]
+    assert trigger_of(expr) is expr._change_trigger.param.value
+
+
+def test_resolve_ref_local_through_bind(p):
+    expr = p.param.a.rx() + 1
+    bound = bind(lambda x, y: x + y, expr, p.param.b)
+    assert resolve_ref(bound, local=True) == [trigger_of(expr), p.param.b]
+
+
+def test_resolve_ref_local_recursive(p):
+    expr = p.param.a.rx() + 1
+    assert resolve_ref([expr, p.param.b], recursive=True, local=True) == [trigger_of(expr), p.param.b]
+
+
+def test_resolve_ref_local_plain_parameter(p):
+    assert resolve_ref(p.param.a, local=True) == [p.param.a]
+
+
+def test_bind_watch_watches_only_trigger(p):
+    expr = p.param.a.rx() * 10
+    calls = []
+    bound = bind(calls.append, expr, watch=True)
+    trigger = expr._change_trigger
+    assert watched(bound._watchers) == {(trigger, 'value')}
+    p.a = 2
+    assert calls == [20]
+
+
+def test_bind_watch_through_chain(p):
+    expr = ((p.param.a.rx() + 1) * 2) + p.param.b
+    calls = []
+    bound = bind(calls.append, expr, watch=True)
+    assert watched(bound._watchers) == {(expr._change_trigger, 'value')}
+    p.a = 3
+    p.b = 0
+    assert calls == [10, 8]
+
+
+def test_bind_watch_through_nested_bind(p):
+    expr = p.param.a.rx() + 1
+    inner = bind(lambda x: x * 2, expr)
+    calls = []
+    outer = bind(calls.append, inner, watch=True)
+    assert watched(outer._watchers) == {(expr._change_trigger, 'value')}
+    p.a = 4
+    assert calls == [10]
+
+
+def test_bind_watch_batch_calls_once(p):
+    expr = p.param.a.rx() + p.param.b
+    calls = []
+    bind(calls.append, expr, watch=True)
+    with param.batch():
+        p.a = 10
+        p.b = 20
+    assert calls == [30]
+
+
+def test_bind_watch_follows_overrides(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+    bind(calls.append, expr, watch=True)
+    expr.rx.overrides[0] = 10
+    assert calls[-1] == 11
+
+
+def test_depends_method_on_allow_refs_watches_only_trigger(p):
+    expr = (p.param.a.rx() + 1) * p.param.b
+    c = Consumer(value=expr)
+    refs = c._param__private.ref_watchers
+    assert watched(w for _, w in refs) == {(expr._change_trigger, 'value')}
+    p.a = 2
+    assert c.value == 6
+    assert c.calls == [6]
+
+
+def test_allow_refs_batch_updates_once(p):
+    expr = p.param.a.rx() + p.param.b
+    c = Consumer(value=expr)
+    with param.batch():
+        p.a = 5
+        p.b = 5
+    assert c.value == 10
+    assert c.calls == [10]
+
+
+def test_allow_refs_through_bind(p):
+    expr = p.param.a.rx() + 1
+    c = Consumer(value=bind(lambda x, y: x * y, expr, p.param.b))
+    refs = c._param__private.ref_watchers
+    assert watched(w for _, w in refs) == {(expr._change_trigger, 'value'), (p, 'b')}
+    p.a = 2
+    p.b = 3
+    assert c.calls == [6, 9]
+
+
+def test_allow_refs_reassigned(p):
+    first = p.param.a.rx() + 1
+    second = p.param.b.rx() + 1
+    c = Consumer(value=first)
+    c.value = second
+    refs = c._param__private.ref_watchers
+    assert watched(w for _, w in refs) == {(second._change_trigger, 'value')}
+    p.a = 10
+    p.b = 10
+    assert c.value == 11
+
+
+def test_rx_of_bind_watches_local_deps(p):
+    expr = p.param.a.rx() + 1
+    node = rx(bind(lambda x: x * 2, expr))
+    # `_params` is unchanged; only what the node watches differs.
+    assert node._params == [p.param.a, expr._override_channel.param.value]
+    assert node._fn_watch_params == [expr._change_trigger.param.value]
+    a_watchers = p._param__private.watchers.get('a', {}).get('value', [])
+    assert not any(getattr(w.fn, '_ref', lambda: None)() == node._invalidate_obj for w in a_watchers)
+    p.a = 3
+    assert node.rx.value == 8
+
+
+def test_rx_of_bind_value_in_batch(p):
+    expr = p.param.a.rx() + p.param.b
+    node = rx(bind(lambda x: x * 2, expr))
+    calls = []
+    bind(calls.append, node, watch=True)
+    with param.batch():
+        p.a = 1
+        p.b = 1
+    assert node.rx.value == 4
+    assert calls == [4]

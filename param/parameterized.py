@@ -3350,7 +3350,7 @@ class Parameters:
         for _, watcher in param_private.ref_watchers:
             watcher.remove()
         param_private.ref_watchers = []
-        deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
+        deps = {pname: resolve_ref(ref, self_[pname].nested_refs, local=True) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
         _bump_ref_epoch()
@@ -3363,7 +3363,7 @@ class Parameters:
         for pname, ref in self_.self._param__private.refs.items():
             # Skip updating value if dependency has not changed
             recursive = self_[pname].nested_refs
-            deps = resolve_ref(ref, recursive)
+            deps = resolve_ref(ref, recursive, local=True)
             is_async = _is_async_fn(ref)
             if not any((dep.owner is e.obj and dep.name == e.name) for dep in deps for e in events):
                 continue
@@ -3394,7 +3394,7 @@ class Parameters:
 
     def _resolve_ref(self_, pobj: Parameter, value: t.Any):
         is_async = _is_async_fn(value)
-        deps = resolve_ref(value, recursive=pobj.nested_refs)
+        deps = resolve_ref(value, recursive=pobj.nested_refs, local=True)
         if not (deps or is_async):
             return None, None, value, False, False
         ref = value

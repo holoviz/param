@@ -110,7 +110,7 @@ from itertools import chain, count
 from functools import partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
-from .depends import depends
+from .depends import _depends_impl, depends
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
@@ -2411,6 +2411,12 @@ def bind(
         d for v in ((fn_dep,) if '__fn' in dependencies else ()) + args + tuple(kwargs.values())
         for d in _local_entries(v)
     ]
+    watch_on = [
+        p for d in local_deps for p in resolve_ref(d, local=True)
+    ] if watch else None
+
+    def _depends(fn):
+        return _depends_impl(fn, **dependencies, watch=watch, _param_watch_on=watch_on)
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []
@@ -2474,7 +2480,7 @@ def bind(
             evaled: Iterable[t.Any] = eval_fn()(*combined_args, **combined_kwargs)
             for val in evaled:
                 yield val
-        wrapper_fn = t.cast('Callable', depends)(**dependencies, watch=watch)(wrapped_gen)
+        wrapper_fn = _depends(wrapped_gen)
         t.cast('t.Any', wrapped_gen)._dinfo = wrapper_fn._dinfo
         t.cast('t.Any', wrapped_gen)._watchers = wrapper_fn._watchers
         wrapped = wrapped_gen
@@ -2491,12 +2497,12 @@ def bind(
             evaled: t.Any = eval_fn()(*combined_args, **combined_kwargs)
             async for val in evaled:
                 yield val
-        wrapper_fn = t.cast('Callable', depends)(**dependencies, watch=watch)(wrapped_async_gen)
+        wrapper_fn = _depends(wrapped_async_gen)
         t.cast('t.Any', wrapped_async_gen)._dinfo = wrapper_fn._dinfo
         t.cast('t.Any', wrapped_async_gen)._watchers = wrapper_fn._watchers
         wrapped = wrapped_async_gen
     elif iscoroutinefunction(function):
-        @t.cast('Callable', depends)(**dependencies, watch=watch)
+        @_depends
         async def wrapped_coro(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(
                 wargs, wkwargs, asynchronous=True
@@ -2509,7 +2515,7 @@ def bind(
             return await evaled
         wrapped = wrapped_coro
     else:
-        @t.cast('t.Any', depends)(**dependencies, watch=watch)
+        @_depends
         def wrapped_sync(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(wargs, wkwargs)
             if not process_failures:
@@ -3082,6 +3088,7 @@ class rx:
             self._trigger = None
         self._root = self._compute_root()
         self._fn_params = self._compute_fn_params()
+        self._fn_watch_params = self._compute_fn_watch_params()
         self._ref_capable_params = self._compute_ref_capable_params()
         self._internal_params = self._compute_params()
         self._settle_ref_params = self._compute_settle_ref_params()
@@ -3375,6 +3382,16 @@ class rx:
             root = root._prev
         return root
 
+    def _compute_fn_watch_params(self) -> list[Parameter]:
+        """
+        Return what the root watches to re-evaluate its function: the
+        function's local dependencies when it has any (see
+        ``resolve_ref(local=True)``), else ``_fn_params``.
+        """
+        if self._fn is None or getattr(self._fn, '_local_deps', None) is None:
+            return self._fn_params
+        return resolve_ref(self._fn, local=True)
+
     def _compute_fn_params(self) -> list[Parameter]:
         if self._fn is None:
             return []
@@ -3490,14 +3507,22 @@ class rx:
            pipeline.
         """
         if self._fn is not None:
-            for _, params in full_groupby(self._fn_params, lambda x: id(x.owner)):
-                fps = [p.name for p in params if p in self._root._fn_params]
-                if fps:
-                    self._watch_invalidation(params[0].owner, self._invalidate_obj, fps, unbatched=True)
-        for _, params in full_groupby(self._internal_params, lambda x: id(x.owner)):
+            for _, params in full_groupby(self._fn_watch_params, lambda x: id(x.owner)):
+                self._watch_invalidation(
+                    params[0].owner, self._invalidate_obj, [p.name for p in params], unbatched=True
+                )
+        for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner)):
             self._watch_invalidation(
                 params[0].owner, self._invalidate_current, [p.name for p in params], unbatched=True
             )
+
+    def _watched_params(self) -> list[Parameter]:
+        """``_internal_params`` with the function's local dependencies standing in for its flattened ones."""
+        fn_watch = self._fn_watch_params
+        if fn_watch is self._fn_params:
+            return self._internal_params
+        fn_ids = {id(p) for p in self._fn_params}
+        return [p for p in self._internal_params if id(p) not in fn_ids] + fn_watch
 
     def _watch_invalidation(
         self, owner, method, names, unbatched: bool = False
@@ -3545,7 +3570,7 @@ class rx:
         if cache is not None:
             return cache
         if self._fn_params and not self._cut_from_root():
-            live = {(id(p.owner), p.name) for p in self._fn_params}
+            live = {(id(p.owner), p.name) for p in (*self._fn_params, *self._fn_watch_params)}
         else:
             live = set()
         for trigger in (self._trigger, self._override_channel):
@@ -3592,7 +3617,7 @@ class rx:
         trigger = self._change_trigger
         if trigger is None:
             trigger = self._change_trigger = Trigger(internal=True)
-            for _, params in full_groupby(self._internal_params, lambda x: id(x.owner)):
+            for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner)):
                 self._watch_invalidation(
                     params[0].owner, self._fire_change, [p.name for p in params]
                 )
@@ -3606,11 +3631,8 @@ class rx:
         trigger = self._change_trigger
         if trigger is None:
             return
-        own = self._trigger
-        if not all(event.obj is own for event in events):
-            live = self._live_params()
-            if not any((id(event.obj), event.name) in live for event in events):
-                return
+        # Unfiltered, like consumers watching ``_params`` on main: a tick of a
+        # masked input still notifies (``onlychanged=False`` watchers see it).
         trigger.param.trigger('value')
 
     def _invalidate_obj(self, *events):

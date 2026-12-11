@@ -386,7 +386,7 @@ class IPythonDisplay:
         cb: t.Callable[..., t.Any]
         if isinstance(self._reactive, rx):
             cb_rx_cb = self._reactive._callback
-            @depends(*resolve_ref(cb_rx_cb), watch=True)
+            @depends(*resolve_ref(cb_rx_cb, local=True), watch=True)
             def update_handle(*args, **kwargs):
                 if handle is None:
                     return
@@ -398,7 +398,7 @@ class IPythonDisplay:
             cb = cb_rx_cb
         else:
             cb_reactive_cb = self._reactive
-            @depends(*resolve_ref(cb_reactive_cb), watch=True)
+            @depends(*resolve_ref(cb_reactive_cb, local=True), watch=True)
             def update_handle(*args, **kwargs):
                 if handle is not None:
                     handle.update(cb_reactive_cb())

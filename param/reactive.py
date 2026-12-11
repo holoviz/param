@@ -2405,6 +2405,13 @@ def bind(
         elif isinstance(v, Parameter):
             dependencies[kw] = v
 
+    # Param's own consumers watch these instead of `_dinfo` (see `resolve_ref`
+    # with ``local=True``); `_dinfo` keeps the flattened dependencies.
+    local_deps = [
+        d for v in ((fn_dep,) if '__fn' in dependencies else ()) + args + tuple(kwargs.values())
+        for d in _local_entries(v)
+    ]
+
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []
         for arg in args:
@@ -2511,12 +2518,22 @@ def bind(
                     return err
             return eval_fn()(*combined_args, **combined_kwargs)
         wrapped = wrapped_sync
+    t.cast('t.Any', wrapped)._local_deps = local_deps
     t.cast('t.Any', wrapped).__bound_function__ = function
     t.cast('t.Any', wrapped).rx = reactive_ops(wrapped)
     _reactive_display_objs.add(wrapped)
     for name, accessor in _display_accessors.items():
         setattr(wrapped, name, t.cast('Callable', accessor)(wrapped))
     return wrapped
+
+def _local_entries(value: t.Any) -> list[t.Any]:
+    """Return the local dependencies ``bind`` records for one argument."""
+    local = getattr(value, '_local_deps', None)
+    if local is not None:
+        return list(local)
+    elif isinstance(value, Parameter) or hasattr(value, '_dinfo'):
+        return [value]
+    return []
 
 def _remove_watcher(
     owner_ref: weakref.ref[Parameterized | type[Parameterized]],

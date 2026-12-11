@@ -268,6 +268,31 @@ class TestParamDepends:
         a.a = True
         assert a.value == 2
 
+    def test_param_depends_on_init_without_watch(self):
+        class A(param.Parameterized):
+
+            a = param.Parameter()
+            value = param.Integer()
+            no_args_value = param.Integer()
+
+            @param.depends('a', on_init=True)
+            def callback(self):
+                self.value += 1
+
+            @param.depends(on_init=True)
+            def no_args_callback(self):
+                self.no_args_value += 1
+
+        assert len(A.param._depends['watch']) == 0
+
+        a = A()
+        assert a.value == 1
+        assert a.no_args_value == 1
+
+        a.a = True
+        assert a.value == 1
+        assert a.no_args_value == 1
+
     async def test_param_depends_async_on_init(self):
         class A(param.Parameterized):
 
@@ -286,6 +311,81 @@ class TestParamDepends:
         a.a = True
         await asyncio.sleep(0.01)
         assert a.value == 2
+
+    async def test_param_depends_async_on_init_without_watch(self):
+        class A(param.Parameterized):
+
+            a = param.Parameter()
+            value = param.Integer()
+
+            @param.depends('a', on_init=True)
+            async def callback(self):
+                self.value += 1
+
+        assert len(A.param._depends['watch']) == 0
+
+        a = A()
+        await asyncio.sleep(0.01)
+        assert a.value == 1
+
+        a.a = True
+        await asyncio.sleep(0.01)
+        assert a.value == 1
+
+    def test_param_depends_on_init_subclassing(self):
+        calls = []
+
+        class A(param.Parameterized):
+            a = param.Parameter()
+
+            @param.depends('a', on_init=True)
+            def init_only(self):
+                calls.append('A.init_only')
+
+            @param.depends('a', watch=True, on_init=True)
+            def watched_init(self):
+                calls.append('A.watched_init')
+
+        class B(A):
+            @param.depends(on_init=True)
+            def extra_init(self):
+                calls.append('B.extra_init')
+
+        b = B()
+        assert calls == ['A.init_only', 'A.watched_init', 'B.extra_init']
+        calls.clear()
+        b.a = 1
+        assert calls == ['A.watched_init']
+
+        class C(A):
+            @param.depends('a', watch=True, on_init=True)
+            def init_only(self):
+                calls.append('C.init_only')
+
+            @param.depends('a', on_init=True)
+            def watched_init(self):
+                calls.append('C.watched_init')
+
+        calls.clear()
+        c = C()
+        assert calls == ['C.init_only', 'C.watched_init']
+        calls.clear()
+        c.a = 1
+        assert calls == ['C.init_only']
+
+        class D(A):
+            @param.depends('a')
+            def init_only(self):
+                calls.append('D.init_only')
+
+            def watched_init(self):
+                calls.append('D.watched_init')
+
+        calls.clear()
+        d = D()
+        assert calls == []
+        d.a = 1
+        assert calls == []
 
     def test_param_nested_depends_value_unchanged(self):
         class A(param.Parameterized):

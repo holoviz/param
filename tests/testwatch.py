@@ -1814,3 +1814,37 @@ def test_changed_comparison_runs_once_per_event(count_changed, what):
     set_x([{'a': 1}] if what == 'value' else 3)
     assert len(count_changed) == 1
     assert acc.call_count() == 1
+
+
+class TestEventModeIsolation:
+
+    def test_update_does_not_stop_event_reset_in_other_thread(self):
+        class P(param.Parameterized):
+            e = param.Event(per_instance=False)
+
+        a, b = P(), P()
+        started, release = threading.Event(), threading.Event()
+
+        def block(event):
+            started.set()
+            release.wait(timeout=5)
+
+        a.param.watch(block, 'e')
+        thread = threading.Thread(target=a.param.update, kwargs=dict(e=True))
+        thread.start()
+        started.wait(timeout=5)
+        b.e = True
+        release.set()
+        thread.join(timeout=5)
+        assert b.e is False
+
+    def test_event_resets_after_update_raises(self):
+        class P(param.Parameterized):
+            e = param.Event()
+            x = param.Number(default=0)
+
+        p = P()
+        with pytest.raises(ValueError):
+            p.param.update(e=True, x='not a number')
+        p.e = True
+        assert p.e is False

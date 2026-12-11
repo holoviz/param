@@ -778,3 +778,63 @@ def test_resolve_ref_recursive_slice():
     refs = resolve_ref(nested, recursive=True)
     assert len(refs) == 1
     assert refs[0] is p.param.string
+
+
+def _in_other_thread(fn):
+    """Start ``fn`` in a new thread with a fresh context and return the thread."""
+    import contextvars
+    thread = threading.Thread(target=contextvars.Context().run, args=(fn,))
+    thread.start()
+    return thread
+
+
+def test_syncing_does_not_leak_to_other_thread():
+    from param.parameterized import _syncing
+
+    class Source(param.Parameterized):
+        x = param.Number(default=0)
+
+    class Target(param.Parameterized):
+        x = param.Number(default=0, allow_refs=True)
+
+    source = Source()
+    target = Target(x=source.param.x)
+    entered, release = threading.Event(), threading.Event()
+
+    def sync():
+        with _syncing(target, ['x']):
+            entered.set()
+            release.wait(timeout=5)
+
+    thread = _in_other_thread(sync)
+    entered.wait(timeout=5)
+    assert target._param__private.syncing == frozenset()
+    target.x = 5
+    release.set()
+    thread.join(timeout=5)
+    assert 'x' not in target._param__private.refs
+
+
+def test_syncing_overlapping_threads_restores_empty():
+    from param.parameterized import _syncing
+
+    class P(param.Parameterized):
+        x = param.Number(default=0)
+        y = param.Number(default=0)
+
+    p = P()
+    entered, release = threading.Event(), threading.Event()
+
+    def sync():
+        with _syncing(p, ['y']):
+            entered.set()
+            release.wait(timeout=5)
+
+    cm = _syncing(p, ['x'])
+    cm.__enter__()
+    thread = _in_other_thread(sync)
+    entered.wait(timeout=5)
+    cm.__exit__(None, None, None)
+    release.set()
+    thread.join(timeout=5)
+    assert p._param__private.syncing == frozenset()

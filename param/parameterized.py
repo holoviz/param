@@ -4776,9 +4776,9 @@ class Parameters:
         """
         if not isinstance(spec, (str, Parameter)) and hasattr(transform_reference(spec), '_dinfo'):
             # A reference (rx expression, bound function) is watched through
-            # the parameters it depends on.
+            # its local dependencies, see `resolve_ref(local=True)`.
             infos: list[PInfo | MInfo] = []
-            for ref_param in resolve_ref(spec):
+            for ref_param in resolve_ref(spec, local=True):
                 infos += self_._spec_to_obj(ref_param, dynamic, intermediate)[0]
             return infos, []
         if isinstance(spec, Parameter):

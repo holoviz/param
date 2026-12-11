@@ -183,12 +183,15 @@ def _depends_impl(
          return typed_depends
     param_args = [dep for dep in dependencies if _is_watchable(dep)]
     param_kwargs = {n: dep for n, dep in kw.items() if _is_watchable(dep)}
-    # A reference (an rx expression or a bound function) is watched through
-    # the parameters it depends on.
-    param_deps = [
-        p for dep in (*param_args, *param_kwargs.values())
-        for p in resolve_ref(dep)
-    ]
+    if _param_watch_on is None:
+        # A reference (an rx expression or a bound function) is watched
+        # through its local dependencies, see `resolve_ref(local=True)`.
+        param_deps = [
+            p for dep in (*param_args, *param_kwargs.values())
+            for p in resolve_ref(dep, local=True)
+        ]
+    else:
+        param_deps = _param_watch_on
 
     def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []
@@ -235,7 +238,7 @@ def _depends_impl(
         cb = cb_sync
 
     grouped = defaultdict(list)
-    for dep in (param_deps if _param_watch_on is None else _param_watch_on):
+    for dep in param_deps:
         grouped[id(dep.owner)].append(dep)
     for group in grouped.values():
         if group[0].owner is None:

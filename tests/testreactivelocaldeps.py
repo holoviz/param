@@ -203,3 +203,73 @@ def test_rx_of_bind_value_in_batch(p):
         p.b = 1
     assert node.rx.value == 4
     assert calls == [4]
+
+
+def test_depends_function_on_rx_positional(p):
+    expr = p.param.a.rx() + p.param.b
+    calls = []
+
+    @param.depends(expr, watch=True)
+    def fn(x):
+        calls.append(x)
+
+    assert watched(fn._watchers) == {(expr._change_trigger, 'value')}
+    assert fn._dinfo['dependencies'] == (transform_reference(expr),)
+    p.a = 4
+    assert calls == [6]
+
+
+def test_depends_function_on_rx_keyword(p):
+    expr = (p.param.a.rx() + 1) * 2
+    calls = []
+
+    @param.depends(x=expr, y=p.param.b, watch=True)
+    def fn(x, y):
+        calls.append((x, y))
+
+    assert watched(fn._watchers) == {(expr._change_trigger, 'value'), (p, 'b')}
+    p.a = 2
+    p.b = 5
+    assert calls == [(6, 2), (6, 5)]
+
+
+def test_depends_function_on_rx_batch_calls_once(p):
+    expr = p.param.a.rx() + p.param.b
+    calls = []
+
+    @param.depends(expr, watch=True)
+    def fn(x):
+        calls.append(x)
+
+    with param.batch():
+        p.a = 10
+        p.b = 20
+    assert calls == [30]
+
+
+def test_depends_method_on_rx(p):
+    expr = p.param.a.rx() + p.param.b
+
+    class Q(param.Parameterized):
+        calls = param.List()
+
+        @param.depends(expr, watch=True)
+        def record(self):
+            # As for a Parameter dependency, `depends` also registers a
+            # function-level watcher that passes the value as `self`.
+            if isinstance(self, Q):
+                self.calls.append(expr.rx.value)
+
+    q = Q()
+    assert q.param.method_dependencies('record') == [
+        param.parameterized.PInfo(
+            inst=expr._change_trigger, cls=type(expr._change_trigger), name='value',
+            pobj=expr._change_trigger.param.value, what='value',
+        )
+    ]
+    p.a = 3
+    assert q.calls == [5]
+    with param.batch():
+        p.a = 1
+        p.b = 1
+    assert q.calls == [5, 2]

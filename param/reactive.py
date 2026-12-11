@@ -138,7 +138,14 @@ logger = logging.getLogger(__name__)
 #: Global default for ``rx(..., lazy=)`` when it is not passed explicitly.
 lazy_default = False
 
-_UNEVALUATED = object()
+class _Unevaluated:
+    """Placeholder for a lazy root whose function has not been evaluated yet."""
+
+    def __repr__(self):
+        return '<unevaluated>'
+
+
+_UNEVALUATED = _Unevaluated()
 
 
 class ReactiveError:
@@ -4003,7 +4010,14 @@ class rx:
             # A function root has not evaluated yet. Leave it dirty so the
             # first read evaluates it instead of the clone doing so.
             self._shared_obj = [_UNEVALUATED]
-        obj = self._shared_obj[0] if self._lazy else self._obj
+        if not self._lazy:
+            obj = self._obj
+        elif self._shared_obj is not None:
+            obj = self._shared_obj[0]
+        else:
+            # A lazy rx wrapping another rx has no shared object; reading
+            # _obj here would evaluate the wrapped root, which may be a lazy fn.
+            obj = None
         new = type(self)(
             obj, operation=operation, depth=depth, fn=self._fn, lazy=self._lazy,
             _shared_obj=self._shared_obj, _wrapper=self._wrapper,

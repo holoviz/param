@@ -105,10 +105,12 @@ def _is_watchable(dep: t.Any) -> bool:
 
 def _depends_impl(
     func: Callable[_FullP, _R], /, *dependencies: Dependency, watch: bool = False, on_init: bool = False,
-    _param_watch_on: list[Parameter] | None = None, **kw: Dependency
+    **kw: Dependency
 ) -> _DepsFn[_FullP, _R]:
-    # `_param_watch_on` lets `bind` watch its local dependencies (see
-    # `resolve_ref(local=True)`) while `_dinfo` keeps the flattened ones.
+    # `bind` sets `_param_watch_on` on its wrapper so it watches its local
+    # dependencies (see `resolve_ref(local=True)`) while `_dinfo` keeps the
+    # flattened ones.
+    _param_watch_on: list[Parameter] | None = getattr(func, '_param_watch_on', None)
     dependencies, kw = (
         tuple(transform_reference(arg) for arg in dependencies),
         {key: transform_reference(arg) for key, arg in kw.items()}

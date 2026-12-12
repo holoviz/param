@@ -2416,7 +2416,8 @@ def bind(
     ] if watch else None
 
     def _depends(fn):
-        return _depends_impl(fn, **dependencies, watch=watch, _param_watch_on=watch_on)
+        fn._param_watch_on = watch_on
+        return _depends_impl(fn, **dependencies, watch=watch)
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []

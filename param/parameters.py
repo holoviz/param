@@ -593,6 +593,8 @@ class Dynamic(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -834,6 +836,8 @@ class Number(Dynamic[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -1078,6 +1082,8 @@ class Integer(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -1160,6 +1166,8 @@ class Magnitude(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1210,6 +1218,8 @@ class Date(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             bounds: tuple[t.Any | None, t.Any | None] | None = None,
             softbounds: tuple[t.Any | None, t.Any | None] | None = None,
             inclusive_bounds: tuple[bool, bool] = (True, True),
@@ -1311,6 +1321,8 @@ class CalendarDate(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             bounds: tuple[dt.date | None, dt.date | None] | None = None,
             softbounds: tuple[dt.date | None, dt.date | None] | None = None,
             inclusive_bounds: tuple[bool, bool] = (True, True),
@@ -1404,6 +1416,8 @@ class Boolean(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1563,6 +1577,8 @@ class Tuple(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1688,6 +1704,8 @@ class NumericTuple(Tuple[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1774,6 +1792,8 @@ class XYCoordinates(NumericTuple[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1855,6 +1875,8 @@ class Range(NumericTuple[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1996,6 +2018,8 @@ class DateRange(Range[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -2119,6 +2143,8 @@ class CalendarDateRange(Range[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -2215,6 +2241,8 @@ class Callable(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -2275,6 +2303,8 @@ class Action(Callable[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -2821,6 +2851,8 @@ class FileSelector(Selector[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3032,6 +3064,8 @@ class ClassSelector(SelectorBase[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3236,6 +3270,8 @@ class Dict(ClassSelector[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3294,6 +3330,8 @@ class Array(ClassSelector["AT"]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3410,6 +3448,8 @@ class DataFrame(ClassSelector["DF"]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3602,6 +3642,8 @@ class DataFrameLike(ClassSelector[t.Any]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3822,6 +3864,8 @@ class Series(ClassSelector["ST"]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3924,6 +3968,8 @@ class List(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4181,6 +4227,8 @@ class Path(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4302,6 +4350,8 @@ class Filename(Path[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4377,6 +4427,8 @@ class Foldername(Path[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4486,6 +4538,8 @@ class Color(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4589,6 +4643,8 @@ class Bytes(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 

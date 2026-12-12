@@ -138,6 +138,8 @@ logger = logging.getLogger(__name__)
 #: Global default for ``rx(..., lazy=)`` when it is not passed explicitly.
 lazy_default = False
 
+_UNEVALUATED = object()
+
 
 class ReactiveError:
     """A value representing an error raised while evaluating a reactive expression."""
@@ -3117,7 +3119,7 @@ class rx:
                 self._obj = eval_function_with_deps(self._fn)
             finally:
                 _current_node.reset(token)
-        elif self._root._dirty_obj:
+        elif self._shared_obj[0] is _UNEVALUATED or self._root._dirty_obj:
             root = self._root
             token = _current_node.set(root)
             try:
@@ -4090,8 +4092,20 @@ class rx:
             if any(isinstance(arg, rx) and arg._error_mode == 'propagate' for arg in inputs):
                 error_mode = 'propagate'
         label = kwargs.pop('label', self._label)
+        if self._lazy and self._root is self and self._shared_obj is None:
+            # A function root has not evaluated yet. Leave it dirty so the
+            # first read evaluates it instead of the clone doing so.
+            self._shared_obj = [_UNEVALUATED]
+        if not self._lazy:
+            obj = self._obj
+        elif self._shared_obj is not None:
+            obj = self._shared_obj[0]
+        else:
+            # A lazy rx wrapping another rx has no shared object; reading
+            # _obj here would evaluate the wrapped root, which may be a lazy fn.
+            obj = None
         new = type(self)(
-            self._obj, operation=operation, depth=depth, fn=self._fn, lazy=self._lazy,
+            obj, operation=operation, depth=depth, fn=self._fn, lazy=self._lazy,
             _shared_obj=self._shared_obj, _wrapper=self._wrapper,
             error_mode=error_mode, label=label,
             **kwargs

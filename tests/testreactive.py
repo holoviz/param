@@ -195,6 +195,74 @@ class TestLazyDefault:
             assert calls == []
             assert c.rx.value == 2
 
+    def test_reactive_lazy_default_bound_root_not_called_at_construction(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        bound = param.bind(f, src).rx()
+        plus = bound + 1
+        times = bound * 2
+        assert calls == []
+        assert plus.rx.value == 11
+        assert times.rx.value == 20
+        assert calls == [1]
+
+    def test_reactive_lazy_default_bound_root_changed_before_first_read(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        plus = param.bind(f, src).rx() + 1
+        src.rx.value = 2
+        assert calls == []
+        assert plus.rx.value == 21
+        n = len(calls)
+        assert plus.rx.value == 21
+        assert len(calls) == n
+
+    def test_reactive_lazy_nested_rx(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        assert (rx(rx(1), lazy=True) + 1).rx.value == 2
+        plus = rx(param.bind(f, src).rx(), lazy=True) + 1
+        assert calls == []
+        assert plus.rx.value == 11
+        src.rx.value = 2
+        assert plus.rx.value == 21
+
+    def test_reactive_lazy_parameter_and_method_roots(self, lazy_default):
+        calls = []
+
+        class P(param.Parameterized):
+            x = param.Integer(1)
+
+            @param.depends('x')
+            def m(self):
+                calls.append(self.x)
+                return self.x
+
+        p = P()
+        from_param = rx(p.param.x, lazy=True) + 1
+        from_method = rx(p.m, lazy=True) + 1
+        assert calls == []
+        assert from_param.rx.value == 2
+        assert from_method.rx.value == 2
+        p.x = 5
+        assert from_param.rx.value == 6
+        assert from_method.rx.value == 6
+
     def test_reactive_lazy_default_read_at_construction(self, lazy_default):
         a = rx(1)
         param.reactive.lazy_default = False

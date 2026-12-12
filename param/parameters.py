@@ -3199,24 +3199,39 @@ class ClassSelector(SelectorBase[_T]):
 
         Only classes from modules that have been imported are added
         (see :func:`param.parameterized.descendents`).
-        For duplicate short names, the previously selected class keeps that
-        name; other classes use their module and qualified name. A numeric
-        suffix distinguishes repeated definitions at the same qualified name.
+        When several classes have the same short name, the previously selected
+        class keeps it. Other classes use their module and qualified name.
+        Repeated definitions at the same module and qualified name share one
+        entry in the range.
         """
         classes = self.class_ if isinstance(self.class_, tuple) else (self.class_,)
-        descendants = [sub for cls in classes for sub in _descendents(cls, concrete=True)]
-        # Reserve every existing short label and its previous value first,
-        # including when the given roots have overlapping descendants.
+        branches = [_descendents(root, concrete=True) for root in classes]
+        short_names = {}
+        by_qualified_name = {}
+        seen_ids = set()
+        for branch in branches:
+            seen_in_branch = set()
+            for cls in branch:
+                key = (cls.__module__, cls.__qualname__)
+                short_names[cls.__name__] = key
+                # A later root may revisit an old definition. Its traversal
+                # can establish a new order only when it sees both versions.
+                if id(cls) not in seen_ids or id(by_qualified_name[key]) in seen_in_branch:
+                    by_qualified_name[key] = cls
+                seen_ids.add(id(cls))
+                seen_in_branch.add(id(cls))
+
         choices: OrderedDict[str, type | NoneType] = OrderedDict(
-            (cls.__name__, cls) for cls in descendants
+            (name, by_qualified_name[key]) for name, key in short_names.items()
         )
         if self.allow_None:
             choices['None'] = None
 
-        for cls in descendants:
+        for (module, qualname), cls in by_qualified_name.items():
             if choices[cls.__name__] is cls:
                 continue
-            name = label = f"{cls.__module__}.{cls.__qualname__}"
+            # A dynamically created class may already own the dotted short key.
+            name = label = f"{module}.{qualname}"
             suffix = 2
             while label in choices and choices[label] is not cls:
                 label = f"{name} ({suffix})"

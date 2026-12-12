@@ -117,7 +117,8 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator
+    _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence,
+    Event as _Event,
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
@@ -3634,7 +3635,20 @@ class rx:
             return
         # Unfiltered, like consumers watching ``_params`` on main: a tick of a
         # masked input still notifies (``onlychanged=False`` watchers see it).
-        trigger.param.trigger('value')
+        # Dispatched directly: `.param.trigger()` sets and resets the value
+        # through `update()`, which dominated writes on wide fan-outs.
+        watchers = trigger._param__private.watchers.get('value', {}).get('value')
+        if not watchers:
+            return
+        trigger_param = trigger.param
+        event = _Event('value', 'value', trigger, type(trigger), False, True, None)
+        trigger_param._TRIGGER = True
+        try:
+            trigger_param._dispatch_event(sorted(watchers, key=_watcher_precedence), event)
+        finally:
+            trigger_param._TRIGGER = False
+        if not _is_batched(trigger):
+            trigger_param._batch_call_watchers()
 
     def _invalidate_obj(self, *events):
         t.cast('t.Any', self._root)._dirty_obj = True

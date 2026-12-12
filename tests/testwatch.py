@@ -1799,6 +1799,35 @@ class TestBatch:
         # The earlier write to y keeps its old value in the folded event.
         assert calls == [{'x': (0, 1), 'y': (0, 20)}]
 
+    def test_batch_folded_set_restoring_value_skips_onlychanged_watcher(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+            trigger = param.Number(default=0)
+
+        p = P()
+        p.param.watch(lambda e: setattr(p, 'y', 0), 'trigger', precedence=0)
+        only_y, with_x, every_set = [], [], []
+        p.param.watch(lambda *es: only_y.append(es), 'y', precedence=1)
+        p.param.watch(
+            lambda *es: with_x.append({e.name: (e.old, e.new) for e in es}),
+            ['x', 'y'], precedence=1,
+        )
+        p.param.watch(
+            lambda *es: every_set.append({e.name: (e.old, e.new) for e in es}),
+            'y', onlychanged=False, precedence=1,
+        )
+
+        with batch():
+            p.y = 5
+            p.x = 1
+            p.trigger = 1
+
+        # y went 0 -> 5 -> 0, so onlychanged watchers only hear about x.
+        assert only_y == []
+        assert with_x == [{'x': (0, 1)}]
+        assert every_set == [{'y': (0, 0)}]
+
     def test_batch_set_after_watcher_ran_dispatches_again(self):
         class P(param.Parameterized):
             x = param.Number(default=0)

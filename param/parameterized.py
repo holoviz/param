@@ -633,7 +633,7 @@ class _WatcherGroup:
     the names contributed so far, to catch a keyword collision.
     """
 
-    __slots__ = ('watcher', 'owners', 'events', 'names', 'index')
+    __slots__ = ('watcher', 'owners', 'events', 'names', 'index', 'merged')
 
     def __init__(self, watcher: Watcher):
         self.watcher = watcher
@@ -643,13 +643,17 @@ class _WatcherGroup:
         self.names: dict[t.Any, t.Any] = {}
         # (id(event.obj), name, what) -> position in `events`.
         self.index: dict[tuple[int, str, str], int] = {}
+        # Positions in `events` that combine more than one set.
+        self.merged: set[int] = set()
 
 
 def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
     """
     Order a watcher runs in within a `batch()` pass: lowest precedence
     first, except that the ``_sync_refs`` relays keeping references in
-    step come before everything, as they run at write time outside a batch.
+    step come before every other watcher. Outside a batch a relay runs
+    at write time, before the user's watchers; inside a pass it also runs
+    before internal watchers with a precedence below its own.
     """
     relay = getattr(watcher.fn, '__func__', None) is Parameters._sync_refs
     return (not relay, watcher.precedence)
@@ -660,14 +664,18 @@ class _BatchPass:
     One pass of a `batch()` drain: the watcher groups of the objects it
     flushes, run lowest precedence first.
 
-    The ``_sync_refs`` relays keeping references in step run first, as
-    they would at write time outside a batch. A watcher running in the
-    pass may set parameters on an object of the same pass, a relay in
-    particular. Those events are folded into that object's groups that
+    The ``_sync_refs`` relays keeping references in step run first (see
+    `_flush_rank`). A watcher running in the pass may set parameters on
+    an object of the same pass, a relay in particular. Those events are folded into that object's groups that
     have not run yet, so its watchers are dispatched once with every
     change rather than once now and again in the next pass. A change only
     a watcher that already ran (or one of lower precedence than the
     running group) listens to is left queued for the next pass.
+
+    A folded event keeps the ``old`` value from before the block, so a
+    watcher sees the whole change. If the parameter ends up back at that
+    value, the event is dropped for ``onlychanged`` watchers, which are
+    not called at all when nothing else they watch changed.
     """
 
     def __init__(self, objects):
@@ -729,6 +737,7 @@ class _BatchPass:
         i = group.index.get(key)
         if i is not None:
             group.events[i] = event._replace(old=group.events[i].old)
+            group.merged.add(i)
             return
         group.index[key] = len(group.events)
         group.events.append(event)
@@ -746,10 +755,17 @@ class _BatchPass:
                 self.ran.add(key)
                 owners = list(group.owners)
                 try:
+                    events = group.events
+                    if group.merged and group.watcher.onlychanged:
+                        events = [
+                            event for i, event in enumerate(events)
+                            if i not in group.merged or Parameters._changed(event)
+                        ]
                     with ExitStack() as stack:
                         for owner in owners:
                             stack.enter_context(_batch_call_watchers(owner, enable=group.watcher.queued, run=False))
-                        owners[0].param._execute_watcher(group.watcher, group.events)
+                        if events:
+                            owners[0].param._execute_watcher(group.watcher, events)
                 except Exception as e:
                     errors.append(e)
                 if current is None or not current.recent:

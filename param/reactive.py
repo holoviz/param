@@ -3623,10 +3623,6 @@ class rx:
                 self._watch_invalidation(
                     params[0].owner, self._fire_change, [p.name for p in params]
                 )
-            # Relay override notifications without touching the override path.
-            self._watch_invalidation(
-                self._ensure_override_channel(), self._fire_change, ['value']
-            )
         return trigger
 
     def _fire_change(self, *events):
@@ -3780,6 +3776,8 @@ class rx:
             channel = node._override_channel
             if channel is not None:
                 channel.param.trigger('value')
+            # Param's own consumers watch the change trigger, not the channel.
+            node._fire_change()
 
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""

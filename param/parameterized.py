@@ -422,16 +422,24 @@ def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
         )
     warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
 
-def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
-    """Resolve all parameters a dynamic reference depends on."""
+def resolve_ref(reference: t.Any, recursive: bool = False, local: bool = False) -> list[Parameter]:
+    """
+    Resolve all parameters a dynamic reference depends on.
+
+    With ``local=True`` an object's private ``_local_deps`` (e.g. an ``rx``
+    node's change trigger) is used in place of its flattened ``_dinfo``, so
+    param's own consumers need not rewatch when what a node computes changes.
+    """
     if recursive:
         if isinstance(reference, (list, tuple, set)):
-            return [r for v in reference for r in resolve_ref(v, recursive)]
+            return [r for v in reference for r in resolve_ref(v, recursive, local)]
         elif isinstance(reference, dict):
-            return [r for kv in reference.items() for o in kv for r in resolve_ref(o, recursive)]
+            return [r for kv in reference.items() for o in kv for r in resolve_ref(o, recursive, local)]
         elif isinstance(reference, slice):
-            return [r for v in (reference.start, reference.stop, reference.step) for r in resolve_ref(v, recursive)]
+            return [r for v in (reference.start, reference.stop, reference.step) for r in resolve_ref(v, recursive, local)]
     reference = transform_reference(reference)
+    if local and (local_deps := getattr(reference, '_local_deps', None)) is not None:
+        return [r for dep in local_deps for r in resolve_ref(dep, local=True)]
     if hasattr(reference, '_dinfo'):
         dinfo = getattr(reference, '_dinfo', {})
         args = list(dinfo.get('dependencies', []))
@@ -453,7 +461,7 @@ def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
                     arg = arg.param[path[-1]]
                 else:
                     arg = getattr(owner, arg)
-            refs.extend(resolve_ref(arg))
+            refs.extend(resolve_ref(arg, local=local))
         return refs
     elif isinstance(reference, Parameter):
         return [reference]
@@ -589,12 +597,15 @@ class _Batch:
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'recent')
+    __slots__ = ('touched', 'closed', 'recent', 'deferred')
 
     def __init__(self):
         self.touched: dict[t.Any, None] = {}
         self.closed = False
         self.recent: list[t.Any] | None = None
+        # Callables keyed by identity so each runs once per transaction,
+        # after the watchers (used by `rx.on_redefine`).
+        self.deferred: dict[t.Any, Callable[[], None]] = {}
 
 
 # The transaction active in this context, or None. A ContextVar rather
@@ -891,7 +902,7 @@ def batch() -> Generator[None, None, None]:
             # watcher's own side effects are also captured by
             # `_is_batched` rather than firing live; keep draining until
             # a pass adds nothing new.
-            while current.touched:
+            while current.touched or current.deferred:
                 touched = list(current.touched)
                 current.touched.clear()
                 try:
@@ -899,6 +910,16 @@ def batch() -> Generator[None, None, None]:
                 except Exception as exc:
                     if flush_error is None:
                         flush_error = exc
+                if current.touched:
+                    continue
+                deferred = list(current.deferred.values())
+                current.deferred.clear()
+                for fn in deferred:
+                    try:
+                        fn()
+                    except Exception as exc:
+                        if flush_error is None:
+                            flush_error = exc
             current.closed = True
         _param_batch.reset(token)
         try:
@@ -3342,7 +3363,7 @@ class Parameters:
         for _, watcher in param_private.ref_watchers:
             watcher.remove()
         param_private.ref_watchers = []
-        deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
+        deps = {pname: resolve_ref(ref, self_[pname].nested_refs, local=True) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
         _bump_ref_epoch()
@@ -3355,7 +3376,7 @@ class Parameters:
         for pname, ref in self_.self._param__private.refs.items():
             # Skip updating value if dependency has not changed
             recursive = self_[pname].nested_refs
-            deps = resolve_ref(ref, recursive)
+            deps = resolve_ref(ref, recursive, local=True)
             is_async = _is_async_fn(ref)
             if not any((dep.owner is e.obj and dep.name == e.name) for dep in deps for e in events):
                 continue
@@ -3386,7 +3407,7 @@ class Parameters:
 
     def _resolve_ref(self_, pobj: Parameter, value: t.Any):
         is_async = _is_async_fn(value)
-        deps = resolve_ref(value, recursive=pobj.nested_refs)
+        deps = resolve_ref(value, recursive=pobj.nested_refs, local=True)
         if not (deps or is_async):
             return None, None, value, False, False
         ref = value
@@ -4768,9 +4789,9 @@ class Parameters:
         """
         if not isinstance(spec, (str, Parameter)) and hasattr(transform_reference(spec), '_dinfo'):
             # A reference (rx expression, bound function) is watched through
-            # the parameters it depends on.
+            # its local dependencies, see `resolve_ref(local=True)`.
             infos: list[PInfo | MInfo] = []
-            for ref_param in resolve_ref(spec):
+            for ref_param in resolve_ref(spec, local=True):
                 infos += self_._spec_to_obj(ref_param, dynamic, intermediate)[0]
             return infos, []
         if isinstance(spec, Parameter):

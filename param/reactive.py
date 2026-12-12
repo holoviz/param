@@ -110,14 +110,15 @@ from itertools import chain, count
 from functools import partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
-from .depends import depends
+from .depends import _depends_impl, depends
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator
+    _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence, _param_batch,
+    Event as _Event,
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
@@ -180,6 +181,37 @@ class GenWrapper(Parameterized):
     """Helper class to allow streaming from generator functions."""
 
     object: t.Any = Parameter(allow_refs=True)
+
+
+class RedefineHandle:
+    """
+    Registration returned by ``rx.on_redefine``; call `unregister()` to
+    stop receiving notifications. Idempotent.
+
+    .. versionadded:: 2.5.0
+    """
+
+    __slots__ = ('_callback', '_node', '__weakref__')
+
+    def __init__(self, node: 'rx', callback: Callable[['rx'], t.Any]):
+        self._node: weakref.ref | None = weakref.ref(node)
+        # A strong ref to a bound method would keep its owner (often a
+        # widget or plot holding the node) alive for the node's lifetime.
+        self._callback: Callable[[], Callable[['rx'], t.Any] | None]
+        if inspect.ismethod(callback):
+            self._callback = weakref.WeakMethod(callback)
+        else:
+            self._callback = lambda: callback
+
+    def unregister(self) -> None:
+        """Stop calling the callback on structure changes."""
+        node = self._node() if self._node is not None else None
+        self._node = None
+        if node is not None and node._redefine_handles:
+            try:
+                node._redefine_handles.remove(self)
+            except ValueError:
+                pass
 
 
 class _HeldValue:
@@ -659,6 +691,13 @@ class reactive_ops:
     >>> condition = p.param.a.rx.and_(True)
     >>> piped = p.param.a.rx.pipe(lambda x: x * 2)
 
+    Introspect the expression's upstream parameters, e.g. to find widgets
+    or owners driving it:
+
+    >>> expr = p.param.a.rx() + 1
+    >>> expr.rx.dependencies == (p.param.a,)
+    True
+
     """
 
     def __init__(self, reactive):
@@ -682,6 +721,41 @@ class reactive_ops:
                 return exc
             return value if isinstance(value, ReactiveError) else None
         return None
+
+    @property
+    def dependencies(self) -> tuple[Parameter, ...]:
+        """
+        The parameters this expression depends on, flattened across all
+        upstream nodes, references and bound functions, in the same order
+        as ``resolve_ref(expr)``. Read-only; a fresh tuple per access.
+
+        .. versionadded:: 2.5.0
+        """
+        return tuple(self._as_rx()._params)
+
+    def on_redefine(self, callback: Callable[['rx'], t.Any]) -> RedefineHandle:
+        """
+        Register ``callback(node)`` to run when the structure of this
+        expression, or of anything upstream of it, changes (e.g. through a
+        redefinition), not when a value changes. Inside a `param.batch()`
+        it runs once, at the end of the batch.
+
+        Bound methods are held weakly and dropped once their owner is
+        collected; other callables are held strongly.
+
+        Returns
+        -------
+        RedefineHandle
+            Call ``handle.unregister()`` to remove the callback.
+
+        .. versionadded:: 2.5.0
+        """
+        node = self._as_rx()
+        handle = RedefineHandle(node, callback)
+        if node._redefine_handles is None:
+            node._redefine_handles = []
+        node._redefine_handles.append(handle)
+        return handle
 
     @property
     def label(self) -> str | None:
@@ -2405,6 +2479,20 @@ def bind(
         elif isinstance(v, Parameter):
             dependencies[kw] = v
 
+    # Param's own consumers watch these instead of `_dinfo` (see `resolve_ref`
+    # with ``local=True``); `_dinfo` keeps the flattened dependencies.
+    local_deps = [
+        d for v in ((fn_dep,) if '__fn' in dependencies else ()) + args + tuple(kwargs.values())
+        for d in _local_entries(v)
+    ]
+    watch_on = [
+        p for d in local_deps for p in resolve_ref(d, local=True)
+    ] if watch else None
+
+    def _depends(fn):
+        fn._param_watch_on = watch_on
+        return _depends_impl(fn, **dependencies, watch=watch)
+
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []
         for arg in args:
@@ -2467,7 +2555,7 @@ def bind(
             evaled: Iterable[t.Any] = eval_fn()(*combined_args, **combined_kwargs)
             for val in evaled:
                 yield val
-        wrapper_fn = t.cast('Callable', depends)(**dependencies, watch=watch)(wrapped_gen)
+        wrapper_fn = _depends(wrapped_gen)
         t.cast('t.Any', wrapped_gen)._dinfo = wrapper_fn._dinfo
         t.cast('t.Any', wrapped_gen)._watchers = wrapper_fn._watchers
         wrapped = wrapped_gen
@@ -2484,12 +2572,12 @@ def bind(
             evaled: t.Any = eval_fn()(*combined_args, **combined_kwargs)
             async for val in evaled:
                 yield val
-        wrapper_fn = t.cast('Callable', depends)(**dependencies, watch=watch)(wrapped_async_gen)
+        wrapper_fn = _depends(wrapped_async_gen)
         t.cast('t.Any', wrapped_async_gen)._dinfo = wrapper_fn._dinfo
         t.cast('t.Any', wrapped_async_gen)._watchers = wrapper_fn._watchers
         wrapped = wrapped_async_gen
     elif iscoroutinefunction(function):
-        @t.cast('Callable', depends)(**dependencies, watch=watch)
+        @_depends
         async def wrapped_coro(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(
                 wargs, wkwargs, asynchronous=True
@@ -2502,7 +2590,7 @@ def bind(
             return await evaled
         wrapped = wrapped_coro
     else:
-        @t.cast('t.Any', depends)(**dependencies, watch=watch)
+        @_depends
         def wrapped_sync(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(wargs, wkwargs)
             if not process_failures:
@@ -2511,12 +2599,22 @@ def bind(
                     return err
             return eval_fn()(*combined_args, **combined_kwargs)
         wrapped = wrapped_sync
+    t.cast('t.Any', wrapped)._local_deps = local_deps
     t.cast('t.Any', wrapped).__bound_function__ = function
     t.cast('t.Any', wrapped).rx = reactive_ops(wrapped)
     _reactive_display_objs.add(wrapped)
     for name, accessor in _display_accessors.items():
         setattr(wrapped, name, t.cast('Callable', accessor)(wrapped))
     return wrapped
+
+def _local_entries(value: t.Any) -> list[t.Any]:
+    """Return the local dependencies ``bind`` records for one argument."""
+    local = getattr(value, '_local_deps', None)
+    if local is not None:
+        return list(local)
+    elif isinstance(value, Parameter) or hasattr(value, '_dinfo'):
+        return [value]
+    return []
 
 def _remove_watcher(
     owner_ref: weakref.ref[Parameterized | type[Parameterized]],
@@ -2882,6 +2980,10 @@ class rx:
 
     _ref_binding: Callable[..., t.Any] | None = None
 
+    # Fired whenever this node's value may have changed; param's own consumers
+    # watch it instead of the flattened ``_params`` (see ``_rx_transform``).
+    _change_trigger: Trigger | None = None
+
     # Weak refs to targets notified when this node schedules async work.
     _settle_watchers: set[weakref.ref] | None = None
 
@@ -2892,6 +2994,8 @@ class rx:
 
     # Watchers registered through `.rx.watch()`; a reader like `_readers`.
     _watchers: list[Watcher] | None = None
+
+    _redefine_handles: list[RedefineHandle] | None = None
 
     _disposed: bool = False
 
@@ -3061,6 +3165,7 @@ class rx:
             self._trigger = None
         self._root = self._compute_root()
         self._fn_params = self._compute_fn_params()
+        self._fn_watch_params = self._compute_fn_watch_params()
         self._ref_capable_params = self._compute_ref_capable_params()
         self._internal_params = self._compute_params()
         self._settle_ref_params = self._compute_settle_ref_params()
@@ -3354,6 +3459,16 @@ class rx:
             root = root._prev
         return root
 
+    def _compute_fn_watch_params(self) -> list[Parameter]:
+        """
+        Return what the root watches to re-evaluate its function: the
+        function's local dependencies when it has any (see
+        ``resolve_ref(local=True)``), else ``_fn_params``.
+        """
+        if self._fn is None or getattr(self._fn, '_local_deps', None) is None:
+            return self._fn_params
+        return resolve_ref(self._fn, local=True)
+
     def _compute_fn_params(self) -> list[Parameter]:
         if self._fn is None:
             return []
@@ -3469,14 +3584,22 @@ class rx:
            pipeline.
         """
         if self._fn is not None:
-            for _, params in full_groupby(self._fn_params, lambda x: id(x.owner)):
-                fps = [p.name for p in params if p in self._root._fn_params]
-                if fps:
-                    self._watch_invalidation(params[0].owner, self._invalidate_obj, fps, unbatched=True)
-        for _, params in full_groupby(self._internal_params, lambda x: id(x.owner)):
+            for _, params in full_groupby(self._fn_watch_params, lambda x: id(x.owner)):
+                self._watch_invalidation(
+                    params[0].owner, self._invalidate_obj, [p.name for p in params], unbatched=True
+                )
+        for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner)):
             self._watch_invalidation(
                 params[0].owner, self._invalidate_current, [p.name for p in params], unbatched=True
             )
+
+    def _watched_params(self) -> list[Parameter]:
+        """``_internal_params`` with the function's local dependencies standing in for its flattened ones."""
+        fn_watch = self._fn_watch_params
+        if fn_watch is self._fn_params:
+            return self._internal_params
+        fn_ids = {id(p) for p in self._fn_params}
+        return [p for p in self._internal_params if id(p) not in fn_ids] + fn_watch
 
     def _watch_invalidation(
         self, owner, method, names, unbatched: bool = False
@@ -3524,7 +3647,7 @@ class rx:
         if cache is not None:
             return cache
         if self._fn_params and not self._cut_from_root():
-            live = {(id(p.owner), p.name) for p in self._fn_params}
+            live = {(id(p.owner), p.name) for p in (*self._fn_params, *self._fn_watch_params)}
         else:
             live = set()
         for trigger in (self._trigger, self._override_channel):
@@ -3559,6 +3682,44 @@ class rx:
             return
         self._dirty = True
         self._error_state = None
+
+    def _ensure_change_trigger(self) -> Trigger:
+        """
+        Return this node's change trigger, creating it on first use.
+
+        It is fired by a *batched* watcher on the node's inputs, so a consumer
+        watching it is deferred by the same batch as the input write instead
+        of seeing a partially applied ``.param.update()``.
+        """
+        trigger = self._change_trigger
+        if trigger is None:
+            trigger = self._change_trigger = Trigger(internal=True)
+            for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner)):
+                self._watch_invalidation(
+                    params[0].owner, self._fire_change, [p.name for p in params]
+                )
+        return trigger
+
+    def _fire_change(self, *events):
+        trigger = self._change_trigger
+        if trigger is None:
+            return
+        # Unfiltered, like consumers watching ``_params`` on main: a tick of a
+        # masked input still notifies (``onlychanged=False`` watchers see it).
+        # Dispatched directly: `.param.trigger()` sets and resets the value
+        # through `update()`, which dominated writes on wide fan-outs.
+        watchers = trigger._param__private.watchers.get('value', {}).get('value')
+        if not watchers:
+            return
+        trigger_param = trigger.param
+        event = _Event('value', 'value', trigger, type(trigger), False, True, None)
+        trigger_param._TRIGGER = True
+        try:
+            trigger_param._dispatch_event(sorted(watchers, key=_watcher_precedence), event)
+        finally:
+            trigger_param._TRIGGER = False
+        if not _is_batched(trigger):
+            trigger_param._batch_call_watchers()
 
     def _invalidate_obj(self, *events):
         t.cast('t.Any', self._root)._dirty_obj = True
@@ -3690,6 +3851,8 @@ class rx:
             channel = node._override_channel
             if channel is not None:
                 channel.param.trigger('value')
+            # Param's own consumers watch the change trigger, not the channel.
+            node._fire_change()
 
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""
@@ -3752,6 +3915,30 @@ class rx:
             for owner, name in self._ref_capable_params:
                 _watch_ref_change(owner, name, self._notify_graph_change)
         _register_weak_listener(watchers, callback)
+
+    def _notify_structure_change(self) -> None:
+        """
+        Call the `on_redefine` callbacks of this node and everything
+        downstream of it, once per node; inside a `param.batch()` the calls
+        are deferred to its end and coalesced across notifications.
+        """
+        current = _param_batch.get()
+        for node in self._downstream():
+            if not node._redefine_handles:
+                continue
+            if current is not None and not current.closed:
+                # The closure keeps the node alive until the batch drains.
+                current.deferred[('rx.on_redefine', id(node))] = node._fire_redefine
+            else:
+                node._fire_redefine()
+
+    def _fire_redefine(self) -> None:
+        for handle in tuple(self._redefine_handles or ()):
+            callback = handle._callback()
+            if callback is None:
+                handle.unregister()
+            elif handle._node is not None:
+                callback(self)
 
     def _notify_graph_change(self) -> None:
         """Notify targets registered through `_watch_graph_change`."""
@@ -4756,6 +4943,9 @@ def _rx_transform(obj):
         resolve, *obj._params, obj._ensure_override_channel().param.value,
         process_failures=True
     )
+    # `_dinfo` keeps the flattened parameters other packages read; param's own
+    # consumers watch only the change trigger.
+    t.cast('t.Any', binding)._local_deps = [obj._ensure_change_trigger().param.value]
     obj._ref_binding = binding
     return binding
 

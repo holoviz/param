@@ -774,3 +774,26 @@ class RxFanOutSuite:
     def time_root_write(self, n):
         self.i += 1
         self.root.rx.value = self.i
+
+
+class RxAllowRefsFanOutSuite:
+    """Value write on a root read through ``allow_refs`` by ``n`` Parameterized objects."""
+
+    params = [100, 1000]
+    param_names = ['n']
+
+    def setup(self, n):
+        class Source(param.Parameterized):
+            a = param.Integer(0)
+
+        class Consumer(param.Parameterized):
+            value = param.Parameter(allow_refs=True)
+
+        self.source = Source()
+        root = self.source.param.a.rx() + 1
+        self.consumers = [Consumer(value=root + i) for i in range(n)]
+        self.i = 0
+
+    def time_root_write(self, n):
+        self.i += 1
+        self.source.a = self.i

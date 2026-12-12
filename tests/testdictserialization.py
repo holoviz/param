@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import pickle
+import re
 import tempfile
+import traceback
 from pathlib import Path
 
 import param
@@ -12,14 +16,16 @@ from param.serializer import (
     DRAFT_2020_12_SCHEMA,
     REDACTED,
     UnsafeserializableException,
+    UnserializableException,
 )
 
 try:
     import jsonschema
-    from jsonschema import Draft202012Validator
+    from jsonschema import Draft202012Validator, FormatChecker
 except ModuleNotFoundError:
     jsonschema = None
     Draft202012Validator = None
+    FormatChecker = None
 
 try:
     import numpy as np
@@ -879,11 +885,12 @@ class TestDraft202012Schema:
         assert props['span']['minItems'] == 2
         assert props['span']['maxItems'] == 2
 
-        # Date accepts both forms since a dt.date value serializes as YYYY-MM-DD
-        assert props['created']['anyOf'] == [
-            {'type': 'string', 'format': 'date-time'},
-            {'type': 'string', 'format': 'date'},
-        ]
+        # Date accepts aware RFC 3339 date-time, naive ISO datetime, and date-only strings
+        assert len(props['created']['anyOf']) == 3
+        assert props['created']['anyOf'][0] == {'type': 'string', 'format': 'date-time'}
+        assert props['created']['anyOf'][1]['type'] == 'string'
+        assert 'pattern' in props['created']['anyOf'][1]
+        assert props['created']['anyOf'][2] == {'type': 'string', 'format': 'date'}
         assert props['day']['format'] == 'date'
 
     def test_model_required_and_secret_in_schema(self):
@@ -1153,3 +1160,754 @@ class TestUnsafeMode:
         data = f.param.to_dict(safe=False)
         restored = Frame.param.from_dict(data, safe=False)
         assert list(restored.df['a']) == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# Hardening regression tests (preservation, selectors, secrets, schema, JSON)
+# ---------------------------------------------------------------------------
+
+
+def _make_active_rfc3339_checker():
+    """Return a FormatChecker that actively enforces RFC 3339 date-time and date."""
+    checker = FormatChecker()
+
+    @checker.checks('date-time', ValueError)
+    def _check_rfc3339_datetime(value):
+        if not isinstance(value, str):
+            return True
+        # RFC 3339 requires a timezone designator (Z or +/-HH:MM).
+        if not re.fullmatch(
+            r'\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})',
+            value,
+        ):
+            raise ValueError(f'Not an RFC 3339 date-time: {value!r}')
+        dt.datetime.fromisoformat(value.replace('Z', '+00:00').replace('z', '+00:00'))
+        return True
+
+    @checker.checks('date', ValueError)
+    def _check_rfc3339_date(value):
+        if not isinstance(value, str):
+            return True
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+            raise ValueError(f'Not an RFC 3339 date: {value!r}')
+        dt.date.fromisoformat(value)
+        return True
+
+    return checker
+
+
+class _PickleLegacyTarget(param.Parameterized):
+    a = param.Integer(default=1)
+    s = param.String(default='ok')
+
+
+class TestPreservationSecurity:
+    def test_unknown_preserve_does_not_store_non_serializable_or_subset_excluded_secrets(self):
+        class C(param.Parameterized):
+            public = param.String(default='ok')
+            hidden_secret = param.String(default='', secret=True, serializable=False)
+            normal_secret = param.String(default='default-val', secret=True)
+
+        # serializable=False + secret=True must never be preserved or echoed back
+        inst = C.param.from_dict(
+            {'public': 'x', 'hidden_secret': 'SUPER-SECRET-1', 'future': 1},
+            unknown='preserve',
+        )
+        exported = inst.param.to_dict()
+        assert 'hidden_secret' not in exported
+        assert 'SUPER-SECRET-1' not in str(exported)
+        assert exported['future'] == 1
+
+        # Secret excluded by subset must not be preserved even when its actual value equals default
+        inst2 = C.param.from_dict(
+            {'public': 'y', 'normal_secret': 'SUPER-SECRET-2', 'future': 2},
+            subset=['public'],
+            unknown='preserve',
+        )
+        exported_min = inst2.param.to_dict(exclude_defaults=True)
+        assert 'normal_secret' not in exported_min
+        assert 'SUPER-SECRET-2' not in str(exported_min)
+        assert exported_min == {'public': 'y', 'future': 2}
+
+    def test_preserved_type_cannot_override_registry_discriminator_when_nested(self):
+        class Base(param.Parameterized):
+            x = param.Integer(default=1)
+
+        class A(Base):
+            pass
+
+        class B(Base):
+            pass
+
+        class Holder(param.Parameterized):
+            item = param.ClassSelector(class_=Base, default=None, allow_None=True)
+
+        # Loaded without registry, so 'type' is preserved as an unknown key
+        a = A.param.from_dict({'x': 2, 'type': 'b'}, unknown='preserve')
+        assert a.param.to_dict(exclude_defaults=True) == {'x': 2, 'type': 'b'}
+
+        # Exporting with an active registry where 'type' is the discriminator must fail
+        reg = {'a': A, 'b': B}
+        with pytest.raises(UnsafeserializableException, match='discriminator'):
+            a.param.to_dict(registry=reg)
+
+        h = Holder(item=a)
+        with pytest.raises(UnsafeserializableException, match='discriminator'):
+            h.param.to_dict(registry=reg)
+
+        # Using a non-colliding type_key succeeds and reloads the right class
+        d = h.param.to_dict(registry=reg, type_key='kind')
+        assert d['item']['kind'] == 'a'
+        reloaded = Holder.param.from_dict(d, registry=reg, type_key='kind', unknown='preserve')
+        assert type(reloaded.item) is A
+
+        # Changing registry and type_key between load and save must also catch discriminator collisions
+        with pytest.raises(UnsafeserializableException, match='discriminator'):
+            reloaded.param.to_dict(registry=reg, type_key='type')
+
+    def test_export_rejects_preserved_collision_with_declared_field_and_revalidates_safe(self):
+        class C(param.Parameterized):
+            secret_tok = param.String(default='d', secret=True)
+            x = param.Integer(default=1)
+
+        c = C()
+        c._param__private.unknown_values = {'secret_tok': 'leaked'}
+        with pytest.raises(UnsafeserializableException, match='collides with declared'):
+            c.param.to_dict(exclude_defaults=True)
+
+        # Unsafe object preserved under safe=False must be rejected by to_dict(safe=True)
+        c2 = C.param.from_dict({'extra': CustomObject()}, safe=False, unknown='preserve')
+        with pytest.raises(UnsafeserializableException):
+            c2.param.to_dict(safe=True)
+
+        # Non-finite float preserved under safe=False must be rejected by to_dict(safe=True)
+        c3 = C.param.from_dict({'extra': float('nan')}, safe=False, unknown='preserve')
+        with pytest.raises(UnsafeserializableException):
+            c3.param.to_dict(safe=True)
+
+
+class TestSelectorMetadataAndSchema:
+    def test_failed_and_validate_only_calls_do_not_mutate_open_selectors(self):
+        class OpenSel(param.Parameterized):
+            tok = param.Selector(default='init', objects=['init'], check_on_set=False, secret=True)
+            tags = param.ListSelector(default=['a'], objects=['a'], check_on_set=False, secret=True)
+            num = param.Integer(default=1, bounds=(0, 10))
+
+        # Rejected class load must not append submitted secret to class objects
+        with pytest.raises(param.ValidationError):
+            OpenSel.param.from_dict({'tok': 'SECRET-OPT', 'tags': ['SECRET-TAG'], 'num': 999})
+        assert list(OpenSel.param.tok.objects) == ['init']
+        assert list(OpenSel.param.tags.objects) == ['a']
+
+        # Rejected instance load must not mutate class or instance objects
+        inst = OpenSel()
+        with pytest.raises(param.ValidationError):
+            inst.param.from_dict({'tok': 'SECRET-OPT-2', 'tags': ['SECRET-TAG-2'], 'num': 999})
+        assert list(OpenSel.param.tok.objects) == ['init']
+        assert list(inst.param.tok.objects) == ['init']
+        assert list(OpenSel.param.tags.objects) == ['a']
+        assert list(inst.param.tags.objects) == ['a']
+
+        # Validate-only deserialize_parameters and deserialize_value must not mutate objects
+        res = inst.param.deserialize_parameters({'tok': 'SECRET-OPT-3', 'tags': ['SECRET-TAG-3']}, mode='dict')
+        assert res == {'tok': 'SECRET-OPT-3', 'tags': ['SECRET-TAG-3']}
+        assert list(OpenSel.param.tok.objects) == ['init']
+        assert list(inst.param.tok.objects) == ['init']
+        assert list(OpenSel.param.tags.objects) == ['a']
+        assert list(inst.param.tags.objects) == ['a']
+
+        val = inst.param.deserialize_value('tok', 'SECRET-OPT-4', mode='dict')
+        assert val == 'SECRET-OPT-4'
+        assert list(OpenSel.param.tok.objects) == ['init']
+        assert list(inst.param.tok.objects) == ['init']
+
+    def test_secret_and_open_selector_schemas_never_leak_options_or_constrain_open(self):
+        class SelSchema(param.Parameterized):
+            closed_pub = param.Selector(default='a', objects=['a', 'b'])
+            open_pub = param.Selector(default='a', objects=['a', 'b'], check_on_set=False)
+            closed_secret = param.Selector(default='s1', objects=['s1', 's2'], secret=True)
+            open_secret = param.Selector(default='s1', objects=['s1'], check_on_set=False, secret=True)
+            obj_secret = param.ObjectSelector(default='o1', objects=['o1', 'o2'], secret=True)
+            list_open = param.ListSelector(default=['x'], objects=['x', 'y'], check_on_set=False)
+            list_secret = param.ListSelector(default=['k1'], objects=['k1', 'k2'], secret=True)
+
+        # Even after successful assignment adds a value to open_secret.objects,
+        # neither safe nor legacy schemas may export it.
+        _ = SelSchema(open_secret='LIVE-CRED')
+
+        safe_schema = SelSchema.param.schema(safe=True)
+        props = safe_schema['properties']
+        assert props['closed_pub']['enum'] == ['a', 'b']
+        assert 'enum' not in props['open_pub']
+        assert 'enum' not in props['closed_secret']
+        assert 'enum' not in props['open_secret']
+        assert 'enum' not in props['obj_secret']
+        assert 'items' not in props['list_open']
+        assert 'items' not in props['list_secret']
+        assert 'LIVE-CRED' not in json.dumps(safe_schema)
+        assert 's1' not in json.dumps(safe_schema)
+        assert 'o1' not in json.dumps(safe_schema)
+        assert 'k1' not in json.dumps(safe_schema)
+
+        legacy_schema = SelSchema.param.schema(mode='json')
+        assert legacy_schema['closed_pub']['enum'] == ['a', 'b']
+        assert 'enum' not in legacy_schema['open_pub']
+        assert 'enum' not in legacy_schema['closed_secret']
+        assert 'enum' not in legacy_schema['open_secret']
+        assert 'enum' not in legacy_schema['obj_secret']
+        assert 'items' not in legacy_schema['list_open']
+        assert 'items' not in legacy_schema['list_secret']
+        assert 'LIVE-CRED' not in json.dumps(legacy_schema)
+        assert 's1' not in json.dumps(legacy_schema)
+        assert 'o1' not in json.dumps(legacy_schema)
+        assert 'k1' not in json.dumps(legacy_schema)
+
+
+class TestSecretDiagnostics:
+    def test_secret_dict_collapses_nested_error_loc(self):
+        class WithSecretDict(param.Parameterized):
+            creds = param.Dict(default={}, secret=True)
+
+        with pytest.raises(param.ValidationError) as excinfo:
+            WithSecretDict.param.from_dict({'creds': {'fixture_secret_key': CustomObject()}})
+
+        err = excinfo.value
+        assert len(err.errors) == 1
+        assert err.errors[0]['loc'] == ('creds',)
+        assert err.errors[0]['path'] == 'creds'
+        assert 'fixture_secret_key' not in str(err)
+        assert 'fixture_secret_key' not in repr(err.errors)
+
+    def test_constructor_error_with_secret_is_generic_and_unchained(self):
+        class RaisingCtor(param.Parameterized):
+            token = param.String(default='', secret=True)
+            host = param.String(default='localhost')
+
+            def __init__(self, **params):
+                super().__init__(**params)
+                raise ValueError(f'rejecting kwargs: {params}')
+
+        synthetic = 'SYNTHETIC-RESOLVED-TOKEN-999'
+        formatted_tb = ''
+        caught = None
+        try:
+            RaisingCtor.param.from_dict(
+                {'token': '${TOKEN}', 'host': 'db'},
+                secret_resolver=lambda name, val, p: synthetic,
+            )
+        except param.ValidationError as exc:
+            caught = exc
+            formatted_tb = traceback.format_exc()
+
+        assert caught is not None
+        assert caught.__cause__ is None
+        assert caught.__suppress_context__ is True
+        assert synthetic not in str(caught)
+        assert synthetic not in repr(caught.errors)
+        assert synthetic not in formatted_tb
+
+    def test_instance_update_watcher_error_with_secret_is_generic_and_unchained(self):
+        class RaisingWatch(param.Parameterized):
+            token = param.String(default='', secret=True)
+
+            @param.depends('token', watch=True)
+            def _on_token(self):
+                raise ValueError(f'watcher failed for {self.token}')
+
+        obj = RaisingWatch()
+        synthetic = 'SYNTHETIC-WATCH-TOKEN-888'
+        formatted_tb = ''
+        caught = None
+        try:
+            obj.param.from_dict({'token': synthetic})
+        except param.ValidationError as exc:
+            caught = exc
+            formatted_tb = traceback.format_exc()
+
+        assert caught is not None
+        assert caught.__cause__ is None
+        assert caught.__suppress_context__ is True
+        assert synthetic not in str(caught)
+        assert synthetic not in repr(caught.errors)
+        assert synthetic not in formatted_tb
+
+    def test_nested_grandchild_secret_constructor_error_is_generic_and_unchained(self):
+        class GrandChild(param.Parameterized):
+            token = param.String(default='', secret=True)
+
+        class Child(param.Parameterized):
+            gc = param.ClassSelector(class_=GrandChild, default=None, allow_None=True)
+
+        class Parent(param.Parameterized):
+            child = param.ClassSelector(class_=Child, default=None, allow_None=True)
+
+            def __init__(self, **params):
+                super().__init__(**params)
+                raise ValueError(f'parent failed with {self.child.gc.token}')
+
+        reg = {'child': Child, 'gc': GrandChild}
+        synthetic = 'SYNTHETIC-GRANDCHILD-TOKEN-777'
+        formatted_tb = ''
+        caught = None
+        try:
+            Parent.param.from_dict(
+                {'child': {'type': 'child', 'gc': {'type': 'gc', 'token': '${GC_TOK}'}}},
+                registry=reg,
+                secret_resolver=lambda name, val, p: synthetic,
+            )
+        except param.ValidationError as exc:
+            caught = exc
+            formatted_tb = traceback.format_exc()
+
+        assert caught is not None
+        assert caught.__cause__ is None
+        assert caught.__suppress_context__ is True
+        assert synthetic not in str(caught)
+        assert synthetic not in repr(caught.errors)
+        assert synthetic not in formatted_tb
+
+
+class TestMinimalExportsAndNestedPreservation:
+    @needs_jsonschema
+    def test_model_required_fields_kept_even_when_equal_to_default(self):
+        class M(param.Model):
+            n: int
+            message: str
+            opt: int = 5
+
+        m = M(n=0, message='')
+        d = m.param.to_dict(exclude_defaults=True)
+        assert d == {'n': 0, 'message': ''}
+        Draft202012Validator(M.param.schema(safe=True)).validate(d)
+        reloaded = M.param.from_dict(d)
+        assert reloaded.n == 0
+        assert reloaded.message == ''
+        assert reloaded.opt == 5
+
+    def test_nested_preserved_fields_respect_include_preserved_and_exclude_defaults(self):
+        class Child(param.Parameterized):
+            x = param.Integer(default=1)
+
+        class Parent(param.Parameterized):
+            child = param.ClassSelector(class_=Child, default=Child())
+
+        reg = {'c': Child}
+        child_with_extra = Child.param.from_dict({'x': 1, 'future': 'v2'}, unknown='preserve')
+        parent = Parent(child=child_with_extra)
+
+        # include_preserved=True: child differs because of 'future', so it is NOT dropped
+        exported = parent.param.to_dict(exclude_defaults=True, include_preserved=True, registry=reg)
+        assert exported == {'child': {'type': 'c', 'future': 'v2'}}
+
+        # include_preserved=False: child's preserved field is excluded and child equals default -> dropped
+        assert parent.param.to_dict(exclude_defaults=True, include_preserved=False, registry=reg) == {}
+
+        # Non-default child with include_preserved=False must also omit child's preserved field
+        child_changed = Child.param.from_dict({'x': 2, 'future': 'v2'}, unknown='preserve')
+        parent2 = Parent(child=child_changed)
+        assert parent2.param.to_dict(include_preserved=False, registry=reg) == {
+            'child': {'type': 'c', 'x': 2}
+        }
+        assert parent2.param.to_dict(include_preserved=True, registry=reg) == {
+            'child': {'type': 'c', 'x': 2, 'future': 'v2'}
+        }
+
+
+class TestNestedRedactedUpdates:
+    def test_nested_child_redacted_update_preserves_live_secret(self):
+        class CredChild(param.Parameterized):
+            host = param.String(default='localhost')
+            token = param.String(default='default-tok', secret=True)
+
+        class Parent(param.Parameterized):
+            title = param.String(default='v1')
+            child = param.ClassSelector(class_=CredChild, default=None, allow_None=True)
+            children = param.List(default=[], item_type=CredChild)
+
+        reg = {'cred': CredChild}
+        p = Parent(
+            title='v1',
+            child=CredChild(host='prod', token='live-token-1'),
+            children=[
+                CredChild(host='eu', token='live-eu'),
+                CredChild(host='us', token='live-us'),
+            ],
+        )
+
+        # Updating sibling fields on parent and single child preserves live secrets
+        d = p.param.to_dict(registry=reg)
+        assert d['child']['token'] == REDACTED
+        d['title'] = 'v2'
+        d['child']['host'] = 'staging'
+        p.param.from_dict(d, registry=reg)
+        assert p.title == 'v2'
+        assert p.child.host == 'staging'
+        assert p.child.token == 'live-token-1'
+        assert [c.token for c in p.children] == ['live-eu', 'live-us']
+
+        # Reordering a multi-item list with redacted secrets must be rejected (no credential swap or default reset)
+        d_reordered = p.param.to_dict(registry=reg)
+        d_reordered['children'] = list(reversed(d_reordered['children']))
+        with pytest.raises(param.ValidationError) as excinfo:
+            p.param.from_dict(d_reordered, registry=reg)
+        assert any(e['code'] == 'secret_error' for e in excinfo.value.errors)
+        assert [(c.host, c.token) for c in p.children] == [('eu', 'live-eu'), ('us', 'live-us')]
+
+        # Resizing a list with redacted secrets must be rejected
+        d_resized = p.param.to_dict(registry=reg)
+        d_resized['children'] = d_resized['children'][:1]
+        with pytest.raises(param.ValidationError) as excinfo:
+            p.param.from_dict(d_resized, registry=reg)
+        assert any(e['code'] == 'secret_error' for e in excinfo.value.errors)
+        assert len(p.children) == 2
+
+        # Replacing child=None with a redacted payload must be rejected
+        empty_p = Parent(child=None)
+        with pytest.raises(param.ValidationError) as excinfo:
+            empty_p.param.from_dict(
+                {'child': {'type': 'cred', 'host': 'x', 'token': REDACTED}},
+                registry=reg,
+            )
+        assert excinfo.value.errors[0]['code'] == 'secret_error'
+        assert empty_p.child is None
+
+        # Replacing an existing child with a different subclass carrying REDACTED must be rejected
+        class OtherCredChild(CredChild):
+            pass
+
+        reg_multi = {'cred': CredChild, 'other': OtherCredChild}
+        with pytest.raises(param.ValidationError) as excinfo:
+            p.param.from_dict(
+                {'child': {'type': 'other', 'host': 'other', 'token': REDACTED}},
+                registry=reg_multi,
+            )
+        assert excinfo.value.errors[0]['code'] == 'secret_error'
+        assert type(p.child) is CredChild
+        assert p.child.token == 'live-token-1'
+
+        # Reordering with explicit non-redacted secrets succeeds
+        p.param.from_dict(
+            {
+                'children': [
+                    {'type': 'cred', 'host': 'us', 'token': 'new-us'},
+                    {'type': 'cred', 'host': 'eu', 'token': 'new-eu'},
+                ]
+            },
+            registry=reg,
+        )
+        assert [(c.host, c.token) for c in p.children] == [('us', 'new-us'), ('eu', 'new-eu')]
+
+
+class TestLegacyPickleMigration:
+    def test_pre_change_parameter_pickle_state_migrates_cleanly(self):
+        obj = _PickleLegacyTarget(a=7, s='hi')
+        # Force an instance-specific parameter copy so it is pickled on the instance
+        obj.param.name.doc = 'custom instance doc'
+
+        # Simulate a Parameter pickled before 'serializable' and 'secret' slots existed
+        inst_name_param = obj.param.name
+        legacy_param_state = inst_name_param.__getstate__()
+        legacy_param_state.pop('serializable')
+        legacy_param_state.pop('secret')
+        restored_param = type(inst_name_param).__new__(type(inst_name_param))
+        restored_param.__setstate__(legacy_param_state)
+        assert restored_param.serializable is True
+        assert restored_param.secret is False
+
+        # Also simulate legacy _InstancePrivate state without 'unknown_values'
+        legacy_priv_state = obj._param__private.__getstate__()
+        legacy_priv_state.pop('unknown_values')
+        restored_priv = type(obj._param__private).__new__(type(obj._param__private))
+        restored_priv.__setstate__(legacy_priv_state)
+        assert restored_priv.unknown_values is None
+
+        # Attach migrated state onto a fresh object and verify JSON, to_dict, and re-pickle
+        obj._param__private = restored_priv
+        obj._param__private.params['name'] = restored_param
+        json_out = obj.param.serialize_parameters()
+        assert '"a": 7' in json_out
+        dict_out = obj.param.to_dict()
+        assert dict_out['a'] == 7
+        repickled = pickle.loads(pickle.dumps(obj))
+        assert repickled.a == 7
+        assert repickled.param.name.serializable is True
+        assert repickled.param.name.secret is False
+
+
+class TestSchemaDatesAndRedactions:
+    @needs_jsonschema
+    def test_date_and_daterange_validate_naive_aware_and_date_only_with_active_checker(self):
+        class Dates(param.Parameterized):
+            when = param.Date(default=dt.datetime(2025, 1, 15, 10, 30, 0))
+            span = param.DateRange(
+                default=(dt.datetime(2025, 1, 1, 0, 0), dt.datetime(2025, 1, 2, 12, 30))
+            )
+
+        schema = Dates.param.schema(safe=True)
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema, format_checker=_make_active_rfc3339_checker())
+
+        # Naive datetimes (default)
+        validator.validate(Dates().param.to_dict())
+
+        # Aware datetimes (RFC 3339 with offset)
+        aware = Dates(
+            when=dt.datetime(2025, 6, 1, 8, 15, 30, tzinfo=dt.timezone.utc),
+            span=(
+                dt.datetime(2025, 6, 1, 0, 0, tzinfo=dt.timezone.utc),
+                dt.datetime(2025, 6, 2, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=2))),
+            ),
+        )
+        validator.validate(aware.param.to_dict())
+
+        # Date-only values
+        date_only = Dates(
+            when=dt.date(2025, 6, 1),
+            span=(dt.date(2025, 6, 1), dt.date(2025, 6, 2)),
+        )
+        validator.validate(date_only.param.to_dict())
+
+        # Invalid strings still fail
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({'when': 'not-a-date', 'span': ['2025-01-01', '2025-01-02']})
+
+    @needs_jsonschema
+    def test_secret_config_export_validates_against_schema(self):
+        schema = SecretConfig.param.schema(safe=True)
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+
+        cfg = SecretConfig(host='api.example.com', api_key='sk-live')
+        exported = cfg.param.to_dict()
+        assert exported['api_key'] == REDACTED
+        assert exported['mode'] == REDACTED
+        validator.validate(exported)
+
+        # Valid explicit secret still passes, invalid non-redacted secret still fails regex
+        validator.validate({'host': 'api.example.com', 'api_key': 'sk-valid', 'mode': 'a'})
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate({'host': 'api.example.com', 'api_key': 'invalid-key', 'mode': 'a'})
+
+
+class TestMixedDictAndRegistered:
+    @needs_jsonschema
+    def test_mixed_dict_and_registered_round_trip_and_schema(self):
+        reg_single = {'range': RangeFilter}
+        reg_multi = {'range': RangeFilter, 'values': ValuesFilter}
+
+        class Mixed(param.Parameterized):
+            scalar = param.ClassSelector(class_=(dict, BaseFilter), default=None, allow_None=True)
+            items = param.List(default=[], item_type=(dict, BaseFilter))
+
+        for reg in (reg_single, reg_multi):
+            schema = Mixed.param.schema(safe=True, registry=reg)
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+
+            # Plain dict + registered object round-trip cleanly
+            m = Mixed(
+                scalar={'plain': 1, 'nested': {'ok': True}},
+                items=[{'k': 'v'}, RangeFilter(field='x', low=1.0, high=2.0)],
+            )
+            d = m.param.to_dict(registry=reg)
+            validator.validate(d)
+            restored = Mixed.param.from_dict(d, registry=reg)
+            assert restored.scalar == {'plain': 1, 'nested': {'ok': True}}
+            assert restored.items[0] == {'k': 'v'}
+            assert isinstance(restored.items[1], RangeFilter)
+            assert restored.items[1].field == 'x'
+
+            # Registered scalar also round-trips cleanly
+            m2 = Mixed(scalar=RangeFilter(field='y', low=0.0, high=5.0))
+            d2 = m2.param.to_dict(registry=reg)
+            validator.validate(d2)
+            assert isinstance(Mixed.param.from_dict(d2, registry=reg).scalar, RangeFilter)
+
+            # Ambiguous / unknown tagged mapping is rejected by BOTH from_dict and schema
+            bad_payload = {'scalar': {'type': 'unknown_tag', 'k': 1}, 'items': []}
+            with pytest.raises(param.ValidationError) as excinfo:
+                Mixed.param.from_dict(bad_payload, registry=reg)
+            assert excinfo.value.errors[0]['code'] == 'unknown_registry_type'
+            with pytest.raises(jsonschema.ValidationError):
+                validator.validate(bad_payload)
+
+            bad_list = {'scalar': None, 'items': [{'type': 'unknown_tag', 'k': 1}]}
+            with pytest.raises(param.ValidationError):
+                Mixed.param.from_dict(bad_list, registry=reg)
+            with pytest.raises(jsonschema.ValidationError):
+                validator.validate(bad_list)
+
+            # Plain dict containing active type_key is refused on safe to_dict
+            m_ambig = Mixed(scalar={'type': 'not-a-filter'})
+            with pytest.raises(UnsafeserializableException, match='discriminator'):
+                m_ambig.param.to_dict(registry=reg)
+
+
+class TestRecursiveSchemaSpecialTags:
+    @needs_jsonschema
+    def test_recursive_schema_validates_payloads_with_slash_and_tilde_tags(self):
+        for reg in (
+            {'foo/bar': TreeNode},
+            {'a~b': TreeNode},
+            {'foo/bar': TreeNode, 'foo~bar': TreeNode},
+        ):
+            schema = TreeNode.param.schema(safe=True, registry=reg)
+            Draft202012Validator.check_schema(schema)
+            assert '$defs' in schema
+            validator = Draft202012Validator(schema)
+
+            tree = TreeNode(
+                label='root',
+                children=[TreeNode(label='mid', children=[TreeNode(label='leaf')])],
+            )
+            payload = tree.param.to_dict(registry=reg)
+            validator.validate(payload)
+
+            # Also ensure invalid nested payload is caught through $ref
+            bad = {'label': 'root', 'children': [{'type': next(iter(reg)), 'label': 123}]}
+            with pytest.raises(jsonschema.ValidationError):
+                validator.validate(bad)
+
+
+class TestJsonCompatibility:
+    @pytest.mark.parametrize('unknown_policy', ['error', 'ignore', 'preserve'])
+    def test_non_string_keys_rejected_cleanly(self, unknown_policy):
+        class C(param.Parameterized):
+            x = param.Integer(default=1)
+
+        with pytest.raises(param.ValidationError) as excinfo:
+            C.param.from_dict({None: 'null_key', 123: 'int_key'}, unknown=unknown_policy)  # type: ignore[dict-item]
+        by_path = {e['path']: e['code'] for e in excinfo.value.errors}
+        assert by_path == {'None': 'type_error', '123': 'type_error'}
+
+    @pytest.mark.parametrize('bad_float', [float('nan'), float('inf'), float('-inf')])
+    def test_non_finite_floats_rejected_on_input_and_output(self, bad_float):
+        class NumCfg(param.Parameterized):
+            n = param.Number(default=1.0)
+            r = param.Range(default=(0.0, 1.0))
+            t = param.NumericTuple(default=(1.0, 2.0), length=2)
+            d = param.Dict(default={})
+            items = param.List(default=[])
+
+        # Input rejection under safe=True
+        with pytest.raises(param.ValidationError) as excinfo:
+            NumCfg.param.from_dict(
+                {
+                    'n': bad_float,
+                    'r': [0.0, bad_float],
+                    't': [bad_float, 1.0],
+                    'd': {'v': bad_float},
+                    'items': [bad_float],
+                }
+            )
+        paths = {e['path'] for e in excinfo.value.errors}
+        assert paths == {'n', 'r[1]', 't[0]', 'd.v', 'items[0]'}
+
+        # Output rejection under safe=True
+        with pytest.raises(UnsafeserializableException):
+            NumCfg(n=bad_float).param.to_dict()
+        with pytest.raises(UnsafeserializableException):
+            NumCfg(d={'v': bad_float}).param.to_dict()
+        with pytest.raises(UnsafeserializableException):
+            NumCfg(items=[bad_float]).param.to_dict()
+
+        # Valid export is strictly JSON-serializable with allow_nan=False
+        dumped = json.dumps(NumCfg().param.to_dict(), allow_nan=False)
+        assert '"n": 1.0' in dumped
+
+
+class TestEntryPointConsistency:
+    def test_json_bulk_deserialize_skips_redacted_secrets_and_non_serializable(self):
+        class C(param.Parameterized):
+            host = param.String(default='localhost')
+            api_key = param.String(default='sk-default', secret=True)
+            cache = param.Integer(default=1, serializable=False)
+
+        c = C(host='prod', api_key='sk-live', cache=99)
+        raw_json = c.param.serialize_parameters()
+        assert 'sk-live' not in raw_json
+        assert 'cache' not in raw_json
+
+        # Deserializing skips redacted secret so applying does not overwrite live credential
+        parsed = c.param.deserialize_parameters(raw_json)
+        assert 'api_key' not in parsed
+        assert parsed['host'] == 'prod'
+        c.param.update({k: v for k, v in parsed.items() if k != 'name'})
+        assert c.api_key == 'sk-live'
+
+        # Subset-based JSON bulk deserialization also skips redacted secret
+        parsed_sub = c.param.deserialize_parameters(raw_json, subset=['host', 'api_key'])
+        assert parsed_sub == {'host': 'prod'}
+        c.param.update(parsed_sub)
+        assert c.api_key == 'sk-live'
+
+        # Dict-mode bulk deserialization skips redacted secret too
+        raw_dict = c.param.serialize_parameters(mode='dict')
+        parsed_dict = c.param.deserialize_parameters(raw_dict, mode='dict')
+        assert parsed_dict == {'host': 'prod'}
+        c.param.update(parsed_dict)
+        assert c.api_key == 'sk-live'
+
+        # Non-redacted secret value still deserializes normally
+        parsed_new = c.param.deserialize_parameters(json.dumps({'host': 'dev', 'api_key': 'sk-new'}))
+        assert parsed_new == {'host': 'dev', 'api_key': 'sk-new'}
+
+        # serializable=False in incoming JSON is skipped when subset is None
+        parsed_with_cache = c.param.deserialize_parameters(json.dumps({'host': 'dev', 'cache': 5}))
+        assert parsed_with_cache == {'host': 'dev'}
+
+    def test_single_value_entry_points_handle_redactions_exclusions_and_auto_names(self):
+        class C(param.Parameterized):
+            host = param.String(default='localhost')
+            api_key = param.String(default='sk-default', secret=True)
+            cache = param.Integer(default=1, serializable=False)
+
+        c = C(host='prod', api_key='sk-live')
+
+        # Dict mode serialize_value('name') succeeds on auto-named instance (no KeyError)
+        assert c.param.serialize_value('name', mode='dict') == c.name
+
+        # Both modes reject serializable=False on single-value serialize and deserialize
+        with pytest.raises(UnserializableException):
+            c.param.serialize_value('cache', mode='dict')
+        with pytest.raises(UnserializableException):
+            c.param.serialize_value('cache', mode='json')
+
+        with pytest.raises(param.ValidationError):
+            c.param.deserialize_value('cache', 5, mode='dict')
+        with pytest.raises(ValueError, match='not serializable'):
+            c.param.deserialize_value('cache', '5', mode='json')
+
+        # Both modes reject redacted '***' on single-value deserialize
+        with pytest.raises(param.ValidationError) as excinfo:
+            c.param.deserialize_value('api_key', REDACTED, mode='dict')
+        assert excinfo.value.errors[0]['code'] == 'secret_error'
+        with pytest.raises(ValueError, match='redacted'):
+            c.param.deserialize_value('api_key', json.dumps(REDACTED), mode='json')
+
+
+class TestCustomParameterPolicy:
+    def test_custom_parameter_subclass_validator_never_runs_in_safe_mode(self):
+        calls: list[object] = []
+
+        class RecordingNumber(param.Number):
+            def _validate(self, val):
+                calls.append(val)
+                super()._validate(val)
+
+        class WithCustom(param.Parameterized):
+            val = RecordingNumber(default=1.0)
+
+        calls.clear()
+        with pytest.raises(UnsafeserializableException):
+            WithCustom.param.from_dict({'val': 2.5})
+        with pytest.raises(UnsafeserializableException):
+            WithCustom().param.to_dict()
+        with pytest.raises(UnsafeserializableException):
+            WithCustom.param.schema(safe=True)
+        assert calls == []
+
+        # Explicit safe=False allows custom descriptors for trusted data
+        inst = WithCustom.param.from_dict({'val': 2.5}, safe=False)
+        assert inst.val == 2.5
+        assert 2.5 in calls

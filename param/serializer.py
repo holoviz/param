@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
+import math
 import re
 import textwrap
 import typing as t
@@ -29,17 +30,17 @@ class UnsafeserializableException(Exception):
     pass
 
 
-def _format_error_path(loc: tuple[str | int, ...]) -> str:
+def _format_error_path(loc: tuple[t.Any, ...]) -> str:
     """Format a structured field location tuple into a human-readable path."""
     parts: list[str] = []
     for seg in loc:
-        if isinstance(seg, int):
+        if isinstance(seg, int) and not isinstance(seg, bool):
             if parts:
                 parts[-1] = f'{parts[-1]}[{seg}]'
             else:
                 parts.append(f'[{seg}]')
         else:
-            parts.append(seg)
+            parts.append(str(seg))
     return '.'.join(parts)
 
 
@@ -101,9 +102,19 @@ def _add_error(
 def _redact_secret_errors(
     errors: list[dict[str, t.Any]], start: int, name: str
 ) -> None:
-    """Replace the reasons of errors raised for a secret parameter so its value is never echoed."""
-    for err in errors[start:]:
-        err['reason'] = f'Invalid value for secret parameter {name!r}.'
+    """
+    Collapse and redact all errors recorded from ``start`` onward to the secret
+    parameter's own field path so neither secret values nor nested secret keys
+    can leak into diagnostics.
+    """
+    if start >= len(errors):
+        return
+    code = str(errors[start].get('code', 'value_error'))
+    errors[start:] = [{
+        'loc': (name,),
+        'reason': f'Invalid value for secret parameter {name!r}.',
+        'code': code,
+    }]
 
 
 def JSONNullable(json_type):
@@ -246,8 +257,12 @@ class JSONSerialization(Serialization):
         for name, value in deserialized.items():
             if subset is not None and name not in subset:
                 continue
-            deserialized = params[name].deserialize(value)
-            components[name] = deserialized
+            p = params[name]
+            if subset is None and not p.serializable:
+                continue
+            if p.secret and type(value) is str and value == REDACTED:
+                continue
+            components[name] = p.deserialize(value)
         return components
 
     # Parameter level methods
@@ -274,16 +289,24 @@ class JSONSerialization(Serialization):
     @classmethod
     def serialize_parameter_value(cls, pobj: Parameterized | type[Parameterized], pname: str) -> str:
         params = t.cast('t.Any', pobj).param
+        p = params[pname]
+        if not p.serializable:
+            raise UnserializableException(f'Parameter {pname!r} is marked serializable=False.')
         value = params.get_value_generator(pname)
-        return cls.dumps(cls._serialize_value(params[pname], value))
+        return cls.dumps(cls._serialize_value(p, value))
 
     @classmethod
     def deserialize_parameter_value(
         cls, pobj: Parameterized | type[Parameterized], pname: str, value: str
     ) -> t.Any:
-        value = cls.loads(value)
+        loaded = cls.loads(value)
         params = t.cast('t.Any', pobj).param
-        return params[pname].deserialize(value)
+        p = params[pname]
+        if not p.serializable:
+            raise ValueError(f'Parameter {pname!r} is not serializable.')
+        if p.secret and type(loaded) is str and loaded == REDACTED:
+            raise ValueError(f'Cannot deserialize redacted value for secret parameter {pname!r}.')
+        return p.deserialize(loaded)
 
     # Custom Schemas
 
@@ -396,30 +419,31 @@ class JSONSerialization(Serialization):
         try:
             allowed_types = [{'type': cls.json_schema_literal_types[type(obj)]}
                              for obj in p.objects]
-            schema = {'anyOf': allowed_types}
-            schema['enum'] = p.objects
-            return schema
         except Exception:
             if safe is True:
                 msg = ('ObjectSelector cannot be guaranteed to be safe for '
                        'serialization due to unserializable type in objects')
                 raise UnsafeserializableException(msg)
             return {}
+        if p.secret or not p.check_on_set:
+            return {}
+        return {'anyOf': allowed_types, 'enum': list(p.objects)}
 
     @classmethod
     def selector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
         try:
+            objs = p.objects.values() if isinstance(p.objects, Mapping) else p.objects
             allowed_types = [{'type': cls.json_schema_literal_types[type(obj)]}
-                             for obj in p.objects.values()]
-            schema = {'anyOf': allowed_types}
-            schema['enum'] = p.objects
-            return schema
+                             for obj in objs]
         except Exception:
             if safe is True:
                 msg = ('Selector cannot be guaranteed to be safe for '
                        'serialization due to unserializable type in objects')
                 raise UnsafeserializableException(msg)
             return {}
+        if p.secret or not p.check_on_set:
+            return {}
+        return {'anyOf': allowed_types, 'enum': list(objs)}
 
     @classmethod
     def listselector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
@@ -427,12 +451,15 @@ class JSONSerialization(Serialization):
             if safe is True:
                 msg = ('ListSelector cannot be guaranteed to be safe for '
                        'serialization as allowed objects unspecified')
+                raise UnsafeserializableException(msg)
             return {'type': 'array'}
         for obj in p.objects:
             if type(obj) not in cls.json_schema_literal_types:
                 msg = 'ListSelector cannot serialize type %s' % type(obj)
                 raise UnserializableException(msg)
-        return {'type': 'array', 'items': {'enum': p.objects}}
+        if p.secret or not p.check_on_set:
+            return {'type': 'array'}
+        return {'type': 'array', 'items': {'enum': list(p.objects)}}
 
     @classmethod
     def dataframe_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
@@ -490,9 +517,18 @@ _SAFE_PRIMITIVE_TYPE_OBJECTS = (bool, int, float, str, list, dict, type(None))
 
 DRAFT_2020_12_SCHEMA = 'https://json-schema.org/draft/2020-12/schema'
 
+# Naive ISO-8601 datetimes (without a timezone offset) are emitted by
+# datetime.isoformat() for naive Python datetimes, which RFC 3339 ``date-time``
+# rejects because RFC 3339 requires an offset or ``Z``.
+_NAIVE_ISO_DATETIME_PATTERN = (
+    r'^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])'
+    r'[T ]([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d+)?)?$'
+)
+
 _DATE_OR_DATETIME_SCHEMA: dict[str, t.Any] = {
     'anyOf': [
         {'type': 'string', 'format': 'date-time'},
+        {'type': 'string', 'pattern': _NAIVE_ISO_DATETIME_PATTERN},
         {'type': 'string', 'format': 'date'},
     ]
 }
@@ -502,8 +538,14 @@ def _is_strict_int(val: t.Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def _is_strict_number(val: t.Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+def _is_strict_number(val: t.Any, *, allow_nonfinite: bool = False) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return allow_nonfinite or math.isfinite(val)
+    return False
 
 
 def _is_rx(val: t.Any) -> bool:
@@ -526,17 +568,25 @@ def _coerce_numpy_scalar(val: t.Any) -> t.Any:
 def _is_safe_scalar(val: t.Any) -> bool:
     if _is_rx(val):
         return False
-    return type(val) in _SAFE_SCALAR_TYPES
+    if type(val) not in _SAFE_SCALAR_TYPES:
+        return False
+    if isinstance(val, float) and not math.isfinite(val):
+        return False
+    return True
 
 
 def _sanitize_primitive_to_dict(val: t.Any, path: str) -> t.Any:
-    """Recursively validate and copy a value as plain JSON/YAML primitives."""
+    """Recursively validate and copy a value as plain JSON-compatible primitives."""
     if _is_rx(val):
         raise UnsafeserializableException(
             f"Reactive expression (rx) at {path!r} cannot be safely serialized."
         )
     val = _coerce_numpy_scalar(val)
     if type(val) in _SAFE_SCALAR_TYPES:
+        if isinstance(val, float) and not math.isfinite(val):
+            raise UnsafeserializableException(
+                f"Non-finite float value {val!r} at {path!r} is not JSON-compatible."
+            )
         return val
     if isinstance(val, list):
         return [_sanitize_primitive_to_dict(item, f'{path}[{i}]') for i, item in enumerate(val)]
@@ -558,11 +608,18 @@ def _sanitize_primitive_to_dict(val: t.Any, path: str) -> t.Any:
 def _validate_primitive_from_dict(
     val: t.Any, loc: tuple[str | int, ...], errors: list[dict[str, t.Any]]
 ) -> t.Any:
-    """Recursively validate a value from untrusted dict data as plain primitives."""
+    """Recursively validate a value from untrusted dict data as plain JSON-compatible primitives."""
     if _is_rx(val):
         _add_error(errors, loc, 'Reactive expression (rx) is not allowed in safe deserialization.', 'unsafe_value')
         return None
     if type(val) in _SAFE_SCALAR_TYPES:
+        if isinstance(val, float) and not math.isfinite(val):
+            _add_error(
+                errors, loc,
+                'Non-finite float values (NaN, Infinity) are not allowed in safe deserialization.',
+                'value_error',
+            )
+            return None
         return val
     if isinstance(val, list):
         out_list: list[t.Any] = []
@@ -606,7 +663,7 @@ def _matches_primitive_type(val: t.Any, expected: type | tuple[type, ...]) -> bo
             if _is_strict_int(val):
                 return True
         elif tp is float:
-            if _is_strict_number(val):
+            if _is_strict_number(val, allow_nonfinite=True):
                 return True
         elif tp is str:
             if type(val) is str:
@@ -781,117 +838,149 @@ def _check_safe_type_spec(
         )
 
 
+def _make_reverse_registry(
+    reg: Mapping[str, type[Parameterized]],
+) -> dict[type[Parameterized], str]:
+    reverse_reg: dict[type[Parameterized], str] = {}
+    for tag, subcls in reg.items():
+        reverse_reg.setdefault(subcls, tag)
+    return reverse_reg
+
+
+_DEF_NAME_UNSAFE_RE = re.compile(r'[^A-Za-z0-9_-]+')
+
+
+def _make_def_name(
+    subcls: type[Parameterized],
+    tag: str,
+    require_tag: bool,
+    def_names: dict[tuple[type[Parameterized], str, bool], str],
+) -> str:
+    """Return a unique, stable JSON-Pointer-safe ``$defs`` key for ``(subcls, tag, require_tag)``."""
+    key = (subcls, tag, require_tag)
+    existing = def_names.get(key)
+    if existing is not None:
+        return existing
+    safe_cls = _DEF_NAME_UNSAFE_RE.sub('_', subcls.__name__).strip('_') or 'Parameterized'
+    safe_tag = _DEF_NAME_UNSAFE_RE.sub('_', tag).strip('_') or 'tag'
+    base = f'{safe_cls}__{safe_tag}'
+    used = set(def_names.values())
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        candidate = f'{base}_{suffix}'
+        suffix += 1
+    def_names[key] = candidate
+    return candidate
+
+
+def _contains_secret_parameter(
+    pobj: Parameterized | type[Parameterized],
+    target_cls: type[Parameterized],
+    deserialized: Mapping[str, t.Any],
+) -> bool:
+    """Return True if ``target_cls``, ``pobj``, or any nested Parameterized declares a secret."""
+    from .parameterized import Parameterized
+    if any(p.secret for p in target_cls.param.objects('existing').values()):
+        return True
+
+    seen: set[int] = set()
+
+    def _walk(obj: t.Any) -> bool:
+        if isinstance(obj, Parameterized):
+            obj_id = id(obj)
+            if obj_id in seen:
+                return False
+            seen.add(obj_id)
+            params = obj.param.objects('existing')
+            if any(p.secret for p in params.values()):
+                return True
+            for pname in params:
+                if _walk(getattr(obj, pname)):
+                    return True
+        elif isinstance(obj, list):
+            return any(_walk(item) for item in obj)
+        return False
+
+    if not isinstance(pobj, type) and _walk(pobj):
+        return True
+    return any(_walk(val) for val in deserialized.values())
+
+
 def _check_safe_parameter(
     p: Parameter,
     registry: Mapping[str, type[Parameterized]],
 ) -> None:
-    """Fail fast if a serializable parameter is not safe under safe=True."""
+    """
+    Fail fast if a serializable parameter is not in the explicit trusted
+    built-in safe parameter allowlist under ``safe=True``.
+
+    Uses exact-type matching so custom ``Parameter`` subclasses (which may run
+    arbitrary validation or coercion logic) are refused unless opted out with
+    ``serializable=False`` or loaded with ``safe=False``.
+    """
     from .parameterized import String
     from .parameters import (
-        Action,
-        Array,
         Boolean,
-        Bytes,
         CalendarDate,
         CalendarDateRange,
-        Callable as ParamCallable,
         ClassSelector,
         Color,
-        Composite,
-        DataFrame,
-        DataFrameLike,
         Date,
         DateRange,
         Dict as ParamDict,
-        Event,
-        Filename,
-        FileSelector,
-        Foldername,
-        HookList,
         Integer,
         List as ParamList,
         ListSelector,
         Magnitude,
-        MultiFileSelector,
         Number,
         NumericTuple,
-        Path,
+        ObjectSelector,
         Range,
         Selector,
-        Series,
         Tuple as ParamTuple,
         XYCoordinates,
     )
 
-    # 1. Explicitly unsafe subclasses (checked before their safe superclasses).
-    if isinstance(
-        p,
-        (
-            Event,
-            FileSelector,
-            MultiFileSelector,
-            HookList,
-            Action,
-            ParamCallable,
-            DataFrame,
-            DataFrameLike,
-            Series,
-            Array,
-            Path,
-            Filename,
-            Foldername,
-            Bytes,
-            Composite,
-        ),
-    ):
-        raise UnsafeserializableException(
-            f"Parameter {p.name!r} of type {type(p).__name__} is not allowed under safe=True. "
-            "Mark runtime/non-config parameters with serializable=False to exclude them."
-        )
+    ptype = type(p)
 
-    # 2. Dict (subclass of ClassSelector; checked before ClassSelector).
-    if isinstance(p, ParamDict):
-        return
-
-    # 3. Safe scalar & tuple/range types.
-    if isinstance(
-        p,
-        (
-            String,
-            Boolean,
-            Integer,
-            CalendarDate,
-            Date,
-            Magnitude,
-            Number,
-            Color,
-            CalendarDateRange,
-            DateRange,
-            Range,
-            XYCoordinates,
-            NumericTuple,
-            ParamTuple,
-        ),
+    # 1. Exact built-in safe scalar, tuple/range, and dict parameter types.
+    if ptype in (
+        ParamDict,
+        String,
+        Boolean,
+        Integer,
+        CalendarDate,
+        Date,
+        Magnitude,
+        Number,
+        Color,
+        CalendarDateRange,
+        DateRange,
+        Range,
+        XYCoordinates,
+        NumericTuple,
+        ParamTuple,
     ):
         return
 
-    # 4. ListSelector / Selector (including ObjectSelector): objects must all be safe primitives.
-    if isinstance(p, (ListSelector, Selector)):
+    # 2. Built-in Selector / ObjectSelector / ListSelector: objects must all be safe primitives.
+    if ptype in (ListSelector, Selector, ObjectSelector):
         objs = p.objects
         if objs is None:
             raise UnsafeserializableException(
-                f"Parameter {p.name!r} ({type(p).__name__}) has unspecified objects."
+                f"Parameter {p.name!r} ({ptype.__name__}) has unspecified objects."
             )
         for obj in objs:
             if not _is_safe_scalar(obj):
                 raise UnsafeserializableException(
-                    f"Parameter {p.name!r} ({type(p).__name__}) contains non-primitive "
-                    f"option of type {type(obj).__name__!r}."
+                    f"Parameter {p.name!r} ({ptype.__name__}) contains non-primitive "
+                    f"or non-finite option of type {type(obj).__name__!r}."
                 )
         return
 
-    # 5. List: untyped (recursive primitives) or safe primitive / registered Parameterized item_type.
-    if isinstance(p, ParamList):
+    # 3. Built-in List: untyped (recursive primitives) or safe primitive / registered Parameterized item_type.
+    if ptype is ParamList:
         if not p.is_instance:
             raise UnsafeserializableException(
                 f"Parameter {p.name!r} (List) with is_instance=False cannot be safely serialized."
@@ -900,14 +989,15 @@ def _check_safe_parameter(
             _check_safe_type_spec(p, p.item_type, registry, is_instance=p.is_instance)
         return
 
-    # 6. ClassSelector: safe primitive class_ or registered Parameterized subclass(es).
-    if isinstance(p, ClassSelector):
+    # 4. Built-in ClassSelector: safe primitive class_ or registered Parameterized subclass(es).
+    if ptype is ClassSelector:
         _check_safe_type_spec(p, p.class_, registry, is_instance=p.is_instance)
         return
 
-    # 7. Everything else (raw Parameter, Dynamic, unknown custom subclasses) is refused.
+    # 5. Everything else (DataFrame, Array, Path, Callable, Event, raw Parameter,
+    #    Dynamic, custom subclasses) is refused under safe=True.
     raise UnsafeserializableException(
-        f"Parameter {p.name!r} of type {type(p).__name__} is not safe for serialization. "
+        f"Parameter {p.name!r} of type {ptype.__name__} is not allowed under safe=True. "
         "Mark runtime/non-config parameters with serializable=False to exclude them."
     )
 
@@ -923,15 +1013,38 @@ def _make_nullable_schema(schema: dict[str, t.Any]) -> dict[str, t.Any]:
     return {'anyOf': [schema, null_schema]}
 
 
-def _primitive_types_schema(types: tuple[type, ...]) -> dict[str, t.Any]:
+def _allow_redacted_schema(schema: dict[str, t.Any]) -> dict[str, t.Any]:
+    """Allow the redaction marker (``'***'``) in a secret parameter's wire schema."""
+    if not schema or schema == {'type': 'string'}:
+        return schema
+    redacted_schema: dict[str, t.Any] = {'const': REDACTED}
+    if 'anyOf' in schema and len(schema) == 1:
+        options = list(schema['anyOf'])
+        if redacted_schema not in options:
+            options.append(redacted_schema)
+        return {'anyOf': options}
+    return {'anyOf': [schema, redacted_schema]}
+
+
+def _primitive_types_schema(
+    types: tuple[type, ...],
+    *,
+    exclude_key: str | None = None,
+) -> dict[str, t.Any]:
     seen: list[str] = []
     for tp in types:
         jtype = _PRIMITIVE_SCHEMA_TYPES[tp]
         if jtype not in seen:
             seen.append(jtype)
+
+    def _branch(jtype: str) -> dict[str, t.Any]:
+        if jtype == 'object' and exclude_key is not None:
+            return {'type': 'object', 'not': {'required': [exclude_key]}}
+        return {'type': jtype}
+
     if len(seen) == 1:
-        return {'type': seen[0]}
-    return {'anyOf': [{'type': jt} for jt in seen]}
+        return _branch(seen[0])
+    return {'anyOf': [_branch(jt) for jt in seen]}
 
 
 class DictSerialization(Serialization):
@@ -941,25 +1054,32 @@ class DictSerialization(Serialization):
 
     Unlike :class:`JSONSerialization`, :class:`DictSerialization` operates
     directly on native Python dicts/lists/primitives, defaults to ``safe=True``
-    (no filesystem or network I/O, no arbitrary imports or class instantiation),
-    honors ``serializable=False`` and ``secret=True`` Parameter traits, supports
-    closed-registry nested :class:`Parameterized` polymorphism, ``exclude_defaults``,
-    configurable ``unknown`` field policies, and aggregated :class:`ValidationError`
+    (preventing Param's built-in path/URL coercions, arbitrary imports, and
+    custom or unsafe parameter descriptors), honors ``serializable=False`` and
+    ``secret=True`` Parameter traits, supports closed-registry nested
+    :class:`Parameterized` polymorphism, ``exclude_defaults``, configurable
+    ``unknown`` field policies, and aggregated :class:`ValidationError`
     reporting.
+
+    Target classes, registered implementations, constructors,
+    ``default_factory`` callables, watchers, and ``secret_handler`` /
+    ``secret_resolver`` hooks are application code and must be trusted and
+    audited by the caller.
     """
 
     @classmethod
     def _is_default_value(
         cls,
         pobj: Parameterized | type[Parameterized],
-        name: str,
         p: Parameter,
         value: t.Any,
         *,
         safe: bool,
-        registry: Mapping[str, type[Parameterized]],
+        registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None,
+        include_preserved: bool,
     ) -> bool:
         from .parameterized import Comparator, Parameterized
 
@@ -982,7 +1102,9 @@ class DictSerialization(Serialization):
                 registry=registry,
                 type_key=type_key,
                 secret_handler=secret_handler,
-                include_preserved=False,
+                include_preserved=include_preserved,
+                _validated_registry=registry,
+                _reverse_registry=reverse_registry,
             ) == cls.to_dict(
                 default,
                 safe=safe,
@@ -990,7 +1112,9 @@ class DictSerialization(Serialization):
                 registry=registry,
                 type_key=type_key,
                 secret_handler=secret_handler,
-                include_preserved=False,
+                include_preserved=include_preserved,
+                _validated_registry=registry,
+                _reverse_registry=reverse_registry,
             )
         return Comparator.is_equal(value, default)
 
@@ -1005,6 +1129,7 @@ class DictSerialization(Serialization):
         reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None,
+        include_preserved: bool,
         path: str,
     ) -> dict[str, t.Any]:
         val_cls = type(val)
@@ -1022,8 +1147,17 @@ class DictSerialization(Serialization):
             registry=registry,
             type_key=type_key,
             secret_handler=secret_handler,
+            include_preserved=include_preserved,
+            _validated_registry=registry,
+            _reverse_registry=reverse_registry,
+            _active_type_key=type_key if tag is not None else None,
         )
         if tag is not None:
+            if type_key in nested:
+                raise UnsafeserializableException(
+                    f"Serialized nested object at {path!r} contains key {type_key!r}, "
+                    "which collides with the active type discriminator."
+                )
             return {type_key: tag, **nested}
         return nested
 
@@ -1039,6 +1173,7 @@ class DictSerialization(Serialization):
         reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None,
+        include_preserved: bool,
         path: str,
     ) -> t.Any:
         from .parameterized import Parameterized
@@ -1087,7 +1222,7 @@ class DictSerialization(Serialization):
                 item = _coerce_numpy_scalar(item)
                 if safe and not _is_strict_number(item):
                     raise UnsafeserializableException(
-                        f"Element {i} of {path!r} must be a number, got {type(item).__name__!r}."
+                        f"Element {i} of {path!r} must be a finite number, got {item!r}."
                     )
                 out_nums.append(item)
             return out_nums
@@ -1113,6 +1248,13 @@ class DictSerialization(Serialization):
             return value
 
         if isinstance(p, ParamList):
+            has_mixed_dict = False
+            if p.item_type is not None:
+                item_types = _normalize_type_tuple(p.item_type)
+                has_mixed_dict = (
+                    dict in item_types
+                    and bool(_matching_registry_entries(item_types, registry))
+                )
             result_list: list[t.Any] = []
             for i, item in enumerate(value):
                 item_path = f'{path}[{i}]'
@@ -1126,10 +1268,16 @@ class DictSerialization(Serialization):
                             reverse_registry=reverse_registry,
                             type_key=type_key,
                             secret_handler=secret_handler,
+                            include_preserved=include_preserved,
                             path=item_path,
                         )
                     )
                 elif safe:
+                    if has_mixed_dict and isinstance(item, dict) and type_key in item:
+                        raise UnsafeserializableException(
+                            f"Plain dict at {item_path!r} cannot contain discriminator key "
+                            f"{type_key!r} when mixed with registered Parameterized types."
+                        )
                     result_list.append(_sanitize_primitive_to_dict(item, item_path))
                 else:
                     result_list.append(item)
@@ -1145,9 +1293,20 @@ class DictSerialization(Serialization):
                     reverse_registry=reverse_registry,
                     type_key=type_key,
                     secret_handler=secret_handler,
+                    include_preserved=include_preserved,
                     path=path,
                 )
             if safe:
+                target_types = _normalize_type_tuple(p.class_)
+                has_mixed_dict = (
+                    dict in target_types
+                    and bool(_matching_registry_entries(target_types, registry))
+                )
+                if has_mixed_dict and isinstance(value, dict) and type_key in value:
+                    raise UnsafeserializableException(
+                        f"Plain dict at {path!r} cannot contain discriminator key "
+                        f"{type_key!r} when mixed with registered Parameterized types."
+                    )
                 return _sanitize_primitive_to_dict(value, path)
             return p.serialize(value)
 
@@ -1167,6 +1326,9 @@ class DictSerialization(Serialization):
         type_key: str = 'type',
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None = None,
         include_preserved: bool = True,
+        _validated_registry: dict[str, type[Parameterized]] | None = None,
+        _reverse_registry: dict[type[Parameterized], str] | None = None,
+        _active_type_key: str | None = None,
     ) -> dict[str, t.Any]:
         """
         Serialize a Parameterized instance or class to a plain Python dict.
@@ -1175,16 +1337,25 @@ class DictSerialization(Serialization):
         """
         from ._utils import Skip, _is_auto_name
 
-        reg = _validate_registry(registry, type_key)
-        reverse_reg: dict[type[Parameterized], str] = {}
-        for tag, subcls in reg.items():
-            reverse_reg.setdefault(subcls, tag)
+        if _validated_registry is not None:
+            reg = _validated_registry
+            reverse_reg = (
+                _reverse_registry
+                if _reverse_registry is not None
+                else _make_reverse_registry(reg)
+            )
+        else:
+            reg = _validate_registry(registry, type_key)
+            reverse_reg = _make_reverse_registry(reg)
 
+        target_cls = pobj if isinstance(pobj, type) else type(pobj)
+        model_required: frozenset[str] = getattr(target_cls, '_model_required', frozenset())
         params = t.cast('t.Any', pobj).param
+        all_params = params.objects('existing')
         subset_set = set(subset) if subset is not None else None
         out: dict[str, t.Any] = {}
 
-        for name, p in params.objects('existing').items():
+        for name, p in all_params.items():
             if subset_set is not None and name not in subset_set:
                 continue
             if not p.serializable:
@@ -1200,15 +1371,20 @@ class DictSerialization(Serialization):
             ):
                 continue
 
-            if exclude_defaults and cls._is_default_value(
-                pobj,
-                name,
-                p,
-                value,
-                safe=safe,
-                registry=reg,
-                type_key=type_key,
-                secret_handler=secret_handler,
+            if (
+                exclude_defaults
+                and name not in model_required
+                and cls._is_default_value(
+                    pobj,
+                    p,
+                    value,
+                    safe=safe,
+                    registry=reg,
+                    reverse_registry=reverse_reg,
+                    type_key=type_key,
+                    secret_handler=secret_handler,
+                    include_preserved=include_preserved,
+                )
             ):
                 continue
 
@@ -1235,6 +1411,7 @@ class DictSerialization(Serialization):
                 reverse_registry=reverse_reg,
                 type_key=type_key,
                 secret_handler=secret_handler,
+                include_preserved=include_preserved,
                 path=name,
             )
 
@@ -1242,10 +1419,191 @@ class DictSerialization(Serialization):
             unknown_vals = getattr(pobj._param__private, 'unknown_values', None)
             if unknown_vals:
                 for k, v in unknown_vals.items():
-                    if k not in out:
-                        out[k] = copy.deepcopy(v)
+                    if type(k) is not str:
+                        raise UnsafeserializableException(
+                            f"Preserved key {k!r} on {target_cls.__name__} must be a str, "
+                            f"got {type(k).__name__}."
+                        )
+                    if k in all_params:
+                        raise UnsafeserializableException(
+                            f"Preserved unknown key {k!r} collides with declared parameter "
+                            f"{k!r} on {target_cls.__name__}."
+                        )
+                    if k == _active_type_key or (reg and k == type_key):
+                        raise UnsafeserializableException(
+                            f"Preserved unknown key {k!r} collides with active type "
+                            f"discriminator {type_key!r} on {target_cls.__name__}."
+                        )
+                    out[k] = _sanitize_primitive_to_dict(v, k) if safe else copy.deepcopy(v)
 
         return out
+
+    @classmethod
+    def _peek_nested_target_class(
+        cls,
+        raw_val: Mapping[t.Any, t.Any],
+        target_types: tuple[type, ...],
+        registry: dict[str, type[Parameterized]],
+        type_key: str,
+        *,
+        has_plain_dict: bool,
+        safe: bool,
+    ) -> type[Parameterized] | None:
+        from .parameterized import Parameterized
+        if has_plain_dict and type_key not in raw_val:
+            return None
+        matching = _matching_registry_entries(target_types, registry)
+        if not matching:
+            if not safe and not has_plain_dict:
+                param_targets = [
+                    tp for tp in target_types if isinstance(tp, type) and issubclass(tp, Parameterized)
+                ]
+                if len(param_targets) == 1:
+                    return param_targets[0]
+            return None
+        if type_key in raw_val:
+            tag = raw_val[type_key]
+            if type(tag) is str and tag in registry:
+                candidate = registry[tag]
+                if any(issubclass(candidate, tp) for tp in target_types):
+                    return candidate
+            return None
+        if not has_plain_dict and len(matching) == 1:
+            return matching[0][1]
+        return None
+
+    @classmethod
+    def _matches_existing_item_serialized(
+        cls,
+        existing_item: Parameterized,
+        raw_mapping: Mapping[t.Any, t.Any],
+        *,
+        safe: bool,
+        registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
+        type_key: str,
+    ) -> bool:
+        from ._utils import _is_auto_name
+        try:
+            full = cls.to_dict(
+                existing_item,
+                safe=safe,
+                exclude_defaults=False,
+                registry=registry,
+                type_key=type_key,
+                secret_handler=None,
+                include_preserved=True,
+                _validated_registry=registry,
+                _reverse_registry=reverse_registry,
+            )
+            minimal = cls.to_dict(
+                existing_item,
+                safe=safe,
+                exclude_defaults=True,
+                registry=registry,
+                type_key=type_key,
+                secret_handler=None,
+                include_preserved=True,
+                _validated_registry=registry,
+                _reverse_registry=reverse_registry,
+            )
+        except Exception:
+            return False
+
+        item_cls_name = type(existing_item).__name__
+        incoming: dict[t.Any, t.Any] = {}
+        for k, v in raw_mapping.items():
+            if k == type_key:
+                continue
+            if k == 'name' and isinstance(v, str) and _is_auto_name(item_cls_name, v):
+                continue
+            incoming[k] = v
+
+        for k, v in incoming.items():
+            if k not in full or full[k] != v:
+                return False
+        for k in minimal:
+            if k not in incoming:
+                return False
+        return True
+
+    @classmethod
+    def _resolve_list_existing_candidates(
+        cls,
+        existing_list: t.Any,
+        raw_list: list[t.Any],
+        param_types: tuple[type, ...],
+        *,
+        has_plain_dict: bool,
+        safe: bool,
+        registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
+        type_key: str,
+    ) -> list[Parameterized | None]:
+        from .parameterized import Parameterized
+        n = len(raw_list)
+        if not isinstance(existing_list, list) or len(existing_list) != n:
+            return [None] * n
+
+        target_classes: list[type[Parameterized] | None] = [
+            cls._peek_nested_target_class(
+                elem, param_types, registry, type_key,
+                has_plain_dict=has_plain_dict, safe=safe,
+            )
+            if isinstance(elem, Mapping)
+            else None
+            for elem in raw_list
+        ]
+
+        # If every position matches its existing element's serialized state,
+        # the list is unchanged (e.g. a sibling field on the parent changed).
+        all_match = True
+        for i, elem in enumerate(raw_list):
+            ex = existing_list[i]
+            if isinstance(elem, Mapping) and isinstance(ex, Parameterized):
+                if target_classes[i] is not type(ex) or not cls._matches_existing_item_serialized(
+                    ex,
+                    elem,
+                    safe=safe,
+                    registry=registry,
+                    reverse_registry=reverse_registry,
+                    type_key=type_key,
+                ):
+                    all_match = False
+                    break
+            elif isinstance(ex, Parameterized):
+                all_match = False
+                break
+            elif elem != ex:
+                all_match = False
+                break
+
+        if all_match:
+            return [ex if isinstance(ex, Parameterized) else None for ex in existing_list]
+
+        # Otherwise only allow positional matching for a class that appears
+        # uniquely in both the existing and incoming lists at the same index.
+        existing_counts: dict[type[Parameterized], int] = {}
+        for ex in existing_list:
+            if isinstance(ex, Parameterized):
+                existing_counts[type(ex)] = existing_counts.get(type(ex), 0) + 1
+        incoming_counts: dict[type[Parameterized], int] = {}
+        for tcls in target_classes:
+            if tcls is not None:
+                incoming_counts[tcls] = incoming_counts.get(tcls, 0) + 1
+
+        candidates: list[Parameterized | None] = [None] * n
+        for i in range(n):
+            ex = existing_list[i]
+            tcls = target_classes[i]
+            if (
+                isinstance(ex, Parameterized)
+                and tcls is type(ex)
+                and existing_counts.get(tcls, 0) == 1
+                and incoming_counts.get(tcls, 0) == 1
+            ):
+                candidates[i] = ex
+        return candidates
 
     @classmethod
     def _resolve_nested_parameterized(
@@ -1256,10 +1614,14 @@ class DictSerialization(Serialization):
         loc: tuple[str | int, ...],
         safe: bool,
         registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         unknown: t.Literal['error', 'ignore', 'preserve'],
         secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None,
         errors: list[dict[str, t.Any]],
+        require_tag: bool = False,
+        existing_for_secrets: Parameterized | None = None,
+        require_existing_for_redacted: bool = False,
     ) -> Parameterized | None:
         if not isinstance(raw_val, Mapping):
             _add_error(errors, loc, f'Expected a mapping for nested object, got {type(raw_val).__name__}.', 'type_error')
@@ -1267,10 +1629,8 @@ class DictSerialization(Serialization):
 
         matching = _matching_registry_entries(target_types, registry)
         if not matching:
-            if safe:
-                _add_error(errors, loc, 'No registered Parameterized class matches this parameter.', 'unregistered_type')
-                return None
-            # Unsafe mode fallback: if a single Parameterized target class is given, use it directly.
+            # In safe=True, _check_safe_type_spec already refused unregistered
+            # Parameterized targets; this branch handles safe=False fallback.
             from .parameterized import Parameterized
             param_targets = [tp for tp in target_types if isinstance(tp, type) and issubclass(tp, Parameterized)]
             if len(param_targets) == 1:
@@ -1306,7 +1666,7 @@ class DictSerialization(Serialization):
                 target_cls = candidate
                 nested_data = dict(raw_val)
                 nested_data.pop(type_key, None)
-            elif len(matching) == 1:
+            elif not require_tag and len(matching) == 1:
                 target_cls = matching[0][1]
                 nested_data = dict(raw_val)
             else:
@@ -1320,20 +1680,84 @@ class DictSerialization(Serialization):
                 )
                 return None
 
+        matched_existing = (
+            existing_for_secrets
+            if existing_for_secrets is not None and type(existing_for_secrets) is target_cls
+            else None
+        )
+
         try:
-            return cls.from_dict(
+            return cls._from_dict_internal(
                 target_cls,
                 nested_data,
                 safe=safe,
+                subset=None,
                 registry=registry,
+                reverse_registry=reverse_registry,
                 type_key=type_key,
                 unknown=unknown,
                 secret_resolver=secret_resolver,
+                existing_for_secrets=matched_existing,
+                require_existing_for_redacted=require_existing_for_redacted,
             )
         except ValidationError as exc:
             for sub_err in exc.errors:
                 _add_error(errors, (*loc, *sub_err['loc']), sub_err['reason'], sub_err['code'])
             return None
+
+    @classmethod
+    def _deserialize_mapping_or_nested(
+        cls,
+        raw_mapping: Mapping[t.Any, t.Any],
+        param_types: tuple[type, ...],
+        prim_types: tuple[type, ...],
+        *,
+        loc: tuple[str | int, ...],
+        safe: bool,
+        registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
+        type_key: str,
+        unknown: t.Literal['error', 'ignore', 'preserve'],
+        secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None,
+        errors: list[dict[str, t.Any]],
+        existing_for_secrets: Parameterized | None = None,
+        require_existing_for_redacted: bool = False,
+    ) -> tuple[bool, t.Any]:
+        """
+        Shared rule for mappings in ``ClassSelector`` and ``List(item_type=...)``.
+
+        When a plain ``dict`` branch coexists with registered ``Parameterized``
+        types, tagged mappings (containing ``type_key``) are reserved for
+        registered objects and untagged mappings deserialize as plain dicts.
+        """
+        err_before = len(errors)
+        has_plain_dict = dict in prim_types
+        if has_plain_dict:
+            has_registry_entries = bool(_matching_registry_entries(param_types, registry))
+            if type_key not in raw_mapping or (not safe and not has_registry_entries):
+                if safe:
+                    cleaned = _validate_primitive_from_dict(dict(raw_mapping), loc, errors)
+                    return (len(errors) == err_before), cleaned
+                return True, copy.deepcopy(dict(raw_mapping))
+
+        resolved = cls._resolve_nested_parameterized(
+            raw_mapping,
+            param_types,
+            loc=loc,
+            safe=safe,
+            registry=registry,
+            reverse_registry=reverse_registry,
+            type_key=type_key,
+            unknown=unknown,
+            secret_resolver=secret_resolver,
+            errors=errors,
+            require_tag=has_plain_dict,
+            existing_for_secrets=existing_for_secrets,
+            require_existing_for_redacted=require_existing_for_redacted,
+        )
+        if len(errors) > err_before:
+            return False, None
+        return True, resolved
 
     @classmethod
     def _deserialize_value_for_param(
@@ -1344,13 +1768,17 @@ class DictSerialization(Serialization):
         loc: tuple[str | int, ...],
         safe: bool,
         registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         unknown: t.Literal['error', 'ignore', 'preserve'],
         secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None,
         errors: list[dict[str, t.Any]],
+        existing_value: t.Any = None,
+        has_existing_context: bool = False,
     ) -> tuple[bool, t.Any]:
         """
-        Deserialize and validate a single parameter value.
+        Deserialize and validate a single parameter value without mutating
+        live Parameter descriptors.
 
         Returns ``(ok, value)``. On failure appends one or more entries to
         ``errors`` and returns ``(False, None)``.
@@ -1415,8 +1843,15 @@ class DictSerialization(Serialization):
                 return False, None
 
         elif isinstance(p, (Magnitude, Number)):
-            if not _is_strict_number(raw_val):
+            if not _is_strict_number(raw_val, allow_nonfinite=True):
                 _add_error(errors, loc, f'Expected a number, got {type(raw_val).__name__}.', 'type_error')
+                return False, None
+            if safe and isinstance(raw_val, float) and not math.isfinite(raw_val):
+                _add_error(
+                    errors, loc,
+                    'Non-finite float values (NaN, Infinity) are not allowed in safe deserialization.',
+                    'value_error',
+                )
                 return False, None
             parsed = raw_val
 
@@ -1459,8 +1894,14 @@ class DictSerialization(Serialization):
                 _add_error(errors, loc, f'Expected a list of numbers, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             for i, elem in enumerate(raw_val):
-                if not _is_strict_number(elem):
+                if not _is_strict_number(elem, allow_nonfinite=True):
                     _add_error(errors, (*loc, i), f'Expected a number, got {type(elem).__name__}.', 'type_error')
+                elif safe and isinstance(elem, float) and not math.isfinite(elem):
+                    _add_error(
+                        errors, (*loc, i),
+                        'Non-finite float values (NaN, Infinity) are not allowed in safe deserialization.',
+                        'value_error',
+                    )
             if len(errors) > err_start:
                 return False, None
             parsed = tuple(raw_val)
@@ -1498,7 +1939,18 @@ class DictSerialization(Serialization):
             cleaned_ls: list[t.Any] = []
             for i, elem in enumerate(raw_val):
                 if safe and not _is_safe_scalar(elem):
-                    _add_error(errors, (*loc, i), f'Expected a primitive value, got {type(elem).__name__}.', 'unsafe_value')
+                    if isinstance(elem, float) and not math.isfinite(elem):
+                        _add_error(
+                            errors, (*loc, i),
+                            'Non-finite float values (NaN, Infinity) are not allowed in safe deserialization.',
+                            'value_error',
+                        )
+                    else:
+                        _add_error(
+                            errors, (*loc, i),
+                            f'Expected a primitive value, got {type(elem).__name__}.',
+                            'unsafe_value',
+                        )
                     continue
                 if p.check_on_set and not _strict_in_objects(elem, p.objects):
                     _add_error(
@@ -1514,7 +1966,18 @@ class DictSerialization(Serialization):
 
         elif isinstance(p, Selector):
             if safe and not _is_safe_scalar(raw_val):
-                _add_error(errors, loc, f'Expected a primitive value, got {type(raw_val).__name__}.', 'unsafe_value')
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    _add_error(
+                        errors, loc,
+                        'Non-finite float values (NaN, Infinity) are not allowed in safe deserialization.',
+                        'value_error',
+                    )
+                else:
+                    _add_error(
+                        errors, loc,
+                        f'Expected a primitive value, got {type(raw_val).__name__}.',
+                        'unsafe_value',
+                    )
                 return False, None
             if p.check_on_set and not _strict_in_objects(raw_val, p.objects):
                 _add_error(errors, loc, f'Value {raw_val!r} is not in allowed options {list(p.objects)!r}.', 'value_error')
@@ -1538,30 +2001,41 @@ class DictSerialization(Serialization):
                     tp for tp in item_types if isinstance(tp, type) and issubclass(tp, Parameterized)
                 )
                 prim_types = tuple(tp for tp in item_types if tp in _SAFE_PRIMITIVE_TYPE_OBJECTS)
+                existing_candidates: list[Parameterized | None] = (
+                    cls._resolve_list_existing_candidates(
+                        existing_value,
+                        raw_val,
+                        param_types,
+                        has_plain_dict=(dict in prim_types),
+                        safe=safe,
+                        registry=registry,
+                        reverse_registry=reverse_registry,
+                        type_key=type_key,
+                    )
+                    if (has_existing_context and param_types)
+                    else [None] * len(raw_val)
+                )
                 parsed_items: list[t.Any] = []
                 for i, elem in enumerate(raw_val):
                     item_loc = (*loc, i)
                     if param_types and isinstance(elem, Mapping):
-                        if dict in prim_types and type_key not in elem and not _matching_registry_entries(param_types, registry):
-                            parsed_items.append(
-                                _validate_primitive_from_dict(elem, item_loc, errors)
-                                if safe
-                                else elem
-                            )
-                        else:
-                            resolved = cls._resolve_nested_parameterized(
-                                elem,
-                                param_types,
-                                loc=item_loc,
-                                safe=safe,
-                                registry=registry,
-                                type_key=type_key,
-                                unknown=unknown,
-                                secret_resolver=secret_resolver,
-                                errors=errors,
-                            )
-                            if resolved is not None:
-                                parsed_items.append(resolved)
+                        ok_item, resolved_item = cls._deserialize_mapping_or_nested(
+                            elem,
+                            param_types,
+                            prim_types,
+                            loc=item_loc,
+                            safe=safe,
+                            registry=registry,
+                            reverse_registry=reverse_registry,
+                            type_key=type_key,
+                            unknown=unknown,
+                            secret_resolver=secret_resolver,
+                            errors=errors,
+                            existing_for_secrets=existing_candidates[i],
+                            require_existing_for_redacted=has_existing_context,
+                        )
+                        if ok_item:
+                            parsed_items.append(resolved_item)
                     elif prim_types:
                         if not _matches_primitive_type(elem, prim_types):
                             _add_error(
@@ -1595,18 +2069,26 @@ class DictSerialization(Serialization):
             )
             prim_types = tuple(tp for tp in target_types if tp in _SAFE_PRIMITIVE_TYPE_OBJECTS)
             if param_types and isinstance(raw_val, Mapping):
-                resolved = cls._resolve_nested_parameterized(
+                ok_nested, resolved = cls._deserialize_mapping_or_nested(
                     raw_val,
                     param_types,
+                    prim_types,
                     loc=loc,
                     safe=safe,
                     registry=registry,
+                    reverse_registry=reverse_registry,
                     type_key=type_key,
                     unknown=unknown,
                     secret_resolver=secret_resolver,
                     errors=errors,
+                    existing_for_secrets=(
+                        existing_value
+                        if has_existing_context and isinstance(existing_value, Parameterized)
+                        else None
+                    ),
+                    require_existing_for_redacted=has_existing_context,
                 )
-                if len(errors) > err_start:
+                if not ok_nested or len(errors) > err_start:
                     return False, None
                 parsed = resolved
             elif prim_types and _matches_primitive_type(raw_val, prim_types):
@@ -1639,8 +2121,18 @@ class DictSerialization(Serialization):
                 _add_error(errors, loc, str(exc), 'value_error')
                 return False, None
 
+        # Validate without invoking mutating Selector._ensure_value_is_in_objects
+        # on live descriptors; any option insertion is deferred to assignment.
         try:
-            p._validate(parsed)
+            if isinstance(p, ListSelector):
+                p._validate_type(parsed)
+                if p.check_on_set:
+                    p._validate_value(parsed)
+            elif isinstance(p, Selector):
+                if p.check_on_set:
+                    p._validate_value(parsed)
+            else:
+                p._validate(parsed)
         except (ValueError, TypeError) as exc:
             _add_error(errors, loc, str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
             return False, None
@@ -1659,6 +2151,10 @@ class DictSerialization(Serialization):
         type_key: str,
         unknown: t.Literal['error', 'ignore', 'preserve'],
         secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None,
+        _validated_registry: dict[str, type[Parameterized]] | None = None,
+        _reverse_registry: dict[type[Parameterized], str] | None = None,
+        _existing_for_secrets: Parameterized | None = None,
+        _require_existing_for_redacted: bool = False,
     ) -> tuple[type[Parameterized], dict[str, t.Any], dict[str, t.Any]]:
         """
         Validate ``data`` against ``pobj`` without modifying it.
@@ -1674,7 +2170,17 @@ class DictSerialization(Serialization):
                 f"unknown must be one of 'error', 'ignore', or 'preserve', got {unknown!r}."
             )
 
-        reg = _validate_registry(registry, type_key)
+        if _validated_registry is not None:
+            reg = _validated_registry
+            reverse_reg = (
+                _reverse_registry
+                if _reverse_registry is not None
+                else _make_reverse_registry(reg)
+            )
+        else:
+            reg = _validate_registry(registry, type_key)
+            reverse_reg = _make_reverse_registry(reg)
+
         if isinstance(pobj, type) and issubclass(pobj, Parameterized):
             is_instance = False
             base_cls: type[Parameterized] = pobj
@@ -1745,16 +2251,40 @@ class DictSerialization(Serialization):
 
         deserialized: dict[str, t.Any] = {}
         preserved: dict[str, t.Any] = {}
+        existing_source = (
+            pobj if is_instance else _existing_for_secrets
+        )
+        has_existing_context = is_instance or _existing_for_secrets is not None or _require_existing_for_redacted
 
         for key, raw_val in working_data.items():
+            # Validate object keys before unknown handling so non-string keys
+            # (e.g. YAML null/int keys) never raise raw TypeError or get preserved.
+            if type(key) is not str:
+                _add_error(
+                    errors, (str(key),),
+                    f'Object key must be a string, got {type(key).__name__}.',
+                    'type_error',
+                )
+                continue
+
             if key not in serializable_params:
+                if key in all_params:
+                    # Declared parameter excluded by serializable=False or subset:
+                    # never preserve it into unknown_values.
+                    if unknown == 'error':
+                        reason = (
+                            f'Parameter {key!r} is not serializable on {target_cls.__name__}.'
+                            if not all_params[key].serializable
+                            else f'Parameter {key!r} is not in the allowed subset for {target_cls.__name__}.'
+                        )
+                        _add_error(errors, (key,), reason, 'unknown_field')
+                    continue
                 if unknown == 'error':
-                    reason = (
-                        f'Parameter {key!r} is not serializable on {target_cls.__name__}.'
-                        if key in all_params and not all_params[key].serializable
-                        else f'Unknown parameter {key!r} for {target_cls.__name__}.'
+                    _add_error(
+                        errors, (key,),
+                        f'Unknown parameter {key!r} for {target_cls.__name__}.',
+                        'unknown_field',
                     )
-                    _add_error(errors, (key,), reason, 'unknown_field')
                 elif unknown == 'preserve':
                     if safe:
                         err_before = len(errors)
@@ -1786,22 +2316,48 @@ class DictSerialization(Serialization):
                             'secret_error',
                         )
                         continue
-                # The redaction marker from to_dict() carries no value, so the
-                # current value (or the default) is kept.
+                # The redaction marker from to_dict() carries no value:
+                # - on top-level instance update, skip to keep the live value;
+                # - on nested update with an unambiguous matching child, carry
+                #   over that child's live value;
+                # - on nested update without a matching child, reject rather than
+                #   silently falling back to the default;
+                # - on fresh class construction, skip to use the default.
                 if type(raw_val) is str and raw_val == REDACTED:
+                    if is_instance:
+                        continue
+                    if _existing_for_secrets is not None:
+                        if not p.readonly:
+                            deserialized[key] = getattr(_existing_for_secrets, key)
+                        continue
+                    if _require_existing_for_redacted:
+                        _add_error(
+                            errors, (key,),
+                            f'Cannot preserve redacted secret {key!r} without an unambiguous matching existing instance.',
+                            'secret_error',
+                        )
+                        continue
                     continue
 
             err_before = len(errors)
+            existing_field_val = (
+                getattr(existing_source, key)
+                if existing_source is not None and not isinstance(existing_source, type)
+                else None
+            )
             ok, parsed = cls._deserialize_value_for_param(
                 p,
                 raw_val,
                 loc=(key,),
                 safe=safe,
                 registry=reg,
+                reverse_registry=reverse_reg,
                 type_key=type_key,
                 unknown=unknown,
                 secret_resolver=secret_resolver,
                 errors=errors,
+                existing_value=existing_field_val,
+                has_existing_context=has_existing_context,
             )
             if p.secret:
                 _redact_secret_errors(errors, err_before, key)
@@ -1833,6 +2389,93 @@ class DictSerialization(Serialization):
         return target_cls, deserialized, preserved
 
     @classmethod
+    def _from_dict_internal(
+        cls,
+        pobj: Parameterized | type[Parameterized],
+        data: Mapping[str, t.Any],
+        *,
+        safe: bool,
+        subset: Iterable[str] | None,
+        registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
+        type_key: str,
+        unknown: t.Literal['error', 'ignore', 'preserve'],
+        secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None,
+        existing_for_secrets: Parameterized | None = None,
+        require_existing_for_redacted: bool = False,
+    ) -> t.Any:
+        target_cls, deserialized, preserved = cls._validate_dict(
+            pobj,
+            data,
+            safe=safe,
+            subset=subset,
+            registry=registry,
+            type_key=type_key,
+            unknown=unknown,
+            secret_resolver=secret_resolver,
+            _validated_registry=registry,
+            _reverse_registry=reverse_registry,
+            _existing_for_secrets=existing_for_secrets,
+            _require_existing_for_redacted=require_existing_for_redacted,
+        )
+        has_sensitive = _contains_secret_parameter(pobj, target_cls, deserialized) or secret_resolver is not None
+
+        if not isinstance(pobj, type):
+            if deserialized:
+                try:
+                    t.cast('t.Any', pobj).param.update(deserialized)
+                except (ValueError, TypeError) as exc:
+                    if has_sensitive:
+                        raise ValidationError(
+                            [{
+                                'loc': (),
+                                'reason': f'Failed to update {target_cls.__name__} ({type(exc).__name__}).',
+                                'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
+                            }],
+                            cls_name=target_cls.__name__,
+                        ) from None
+                    raise ValidationError(
+                        [{
+                            'loc': (),
+                            'reason': str(exc),
+                            'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
+                        }],
+                        cls_name=target_cls.__name__,
+                    ) from exc
+            if preserved:
+                priv = t.cast('t.Any', pobj)._param__private
+                if priv.unknown_values is None:
+                    priv.unknown_values = dict(preserved)
+                else:
+                    priv.unknown_values.update(preserved)
+            return pobj
+
+        try:
+            instance = target_cls(**deserialized)
+        except (ValueError, TypeError) as exc:
+            if has_sensitive:
+                raise ValidationError(
+                    [{
+                        'loc': (),
+                        'reason': f'Failed to construct {target_cls.__name__} ({type(exc).__name__}).',
+                        'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
+                    }],
+                    cls_name=target_cls.__name__,
+                ) from None
+            raise ValidationError(
+                [{
+                    'loc': (),
+                    'reason': str(exc),
+                    'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
+                }],
+                cls_name=target_cls.__name__,
+            ) from exc
+
+        if preserved:
+            instance._param__private.unknown_values = dict(preserved)
+        return instance
+
+    @classmethod
     def from_dict(
         cls,
         pobj: Parameterized | type[Parameterized],
@@ -1854,43 +2497,19 @@ class DictSerialization(Serialization):
         ``safe=True`` and the target class has a ``serializable=True``
         parameter of an unsafe type.
         """
-        target_cls, deserialized, preserved = cls._validate_dict(
+        reg = _validate_registry(registry, type_key)
+        reverse_reg = _make_reverse_registry(reg)
+        return cls._from_dict_internal(
             pobj,
             data,
             safe=safe,
             subset=subset,
-            registry=registry,
+            registry=reg,
+            reverse_registry=reverse_reg,
             type_key=type_key,
             unknown=unknown,
             secret_resolver=secret_resolver,
         )
-
-        if not isinstance(pobj, type):
-            if deserialized:
-                t.cast('t.Any', pobj).param.update(deserialized)
-            if preserved:
-                priv = t.cast('t.Any', pobj)._param__private
-                if priv.unknown_values is None:
-                    priv.unknown_values = dict(preserved)
-                else:
-                    priv.unknown_values.update(preserved)
-            return pobj
-
-        try:
-            instance = target_cls(**deserialized)
-        except (ValueError, TypeError) as exc:
-            raise ValidationError(
-                [{
-                    'loc': (),
-                    'reason': str(exc),
-                    'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                }],
-                cls_name=target_cls.__name__,
-            ) from exc
-
-        if preserved:
-            instance._param__private.unknown_values = dict(preserved)
-        return instance
 
     @classmethod
     def _build_nested_param_schema(
@@ -1899,42 +2518,44 @@ class DictSerialization(Serialization):
         *,
         safe: bool,
         registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         unknown: t.Literal['error', 'ignore', 'preserve'],
         defs: dict[str, dict[str, t.Any]],
-        visiting: set[type[Parameterized]],
+        def_names: dict[tuple[type[Parameterized], str, bool], str],
+        visiting: set[tuple[type[Parameterized], str, bool]],
+        force_require_tag: bool = False,
     ) -> dict[str, t.Any]:
         matching = _matching_registry_entries(target_types, registry)
         if not matching:
-            if safe:
-                raise UnsafeserializableException(
-                    f"Nested Parameterized types {target_types!r} are not in the closed registry."
-                )
             return {'type': 'object'}
 
         branches: list[dict[str, t.Any]] = []
-        require_tag = len(matching) > 1
+        require_tag = force_require_tag or len(matching) > 1
         for tag, subcls in matching:
-            def_name = f'{subcls.__name__}__{tag}'
-            if subcls in visiting:
+            visit_key = (subcls, tag, require_tag)
+            def_name = _make_def_name(subcls, tag, require_tag, def_names)
+            if visit_key in visiting:
                 defs.setdefault(def_name, {})
                 branch_schema: dict[str, t.Any] = {'$ref': f'#/$defs/{def_name}'}
             else:
-                visiting.add(subcls)
+                visiting.add(visit_key)
                 try:
                     sub = cls._build_object_schema(
                         subcls,
                         safe=safe,
                         subset=None,
                         registry=registry,
+                        reverse_registry=reverse_registry,
                         type_key=type_key,
                         unknown=unknown,
                         defs=defs,
+                        def_names=def_names,
                         visiting=visiting,
                         include_meta_schema=False,
                     )
                 finally:
-                    visiting.discard(subcls)
+                    visiting.discard(visit_key)
                 props = dict(sub.get('properties', {}))
                 props[type_key] = {'const': tag}
                 sub['properties'] = props
@@ -1956,6 +2577,59 @@ class DictSerialization(Serialization):
         return {'oneOf': branches}
 
     @classmethod
+    def _build_mixed_type_schema(
+        cls,
+        types: tuple[type, ...],
+        *,
+        safe: bool,
+        registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
+        type_key: str,
+        unknown: t.Literal['error', 'ignore', 'preserve'],
+        defs: dict[str, dict[str, t.Any]],
+        def_names: dict[tuple[type[Parameterized], str, bool], str],
+        visiting: set[tuple[type[Parameterized], str, bool]],
+    ) -> dict[str, t.Any] | None:
+        from .parameterized import Parameterized
+        param_types = tuple(
+            tp for tp in types if isinstance(tp, type) and issubclass(tp, Parameterized)
+        )
+        prim_types = tuple(tp for tp in types if tp in _SAFE_PRIMITIVE_TYPE_OBJECTS)
+        has_mixed_dict = (
+            bool(param_types)
+            and (dict in prim_types)
+            and bool(_matching_registry_entries(param_types, registry))
+        )
+        sub_parts: list[dict[str, t.Any]] = []
+        if prim_types:
+            sub_parts.append(
+                _primitive_types_schema(
+                    prim_types,
+                    exclude_key=type_key if has_mixed_dict else None,
+                )
+            )
+        if param_types:
+            sub_parts.append(
+                cls._build_nested_param_schema(
+                    param_types,
+                    safe=safe,
+                    registry=registry,
+                    reverse_registry=reverse_registry,
+                    type_key=type_key,
+                    unknown=unknown,
+                    defs=defs,
+                    def_names=def_names,
+                    visiting=visiting,
+                    force_require_tag=has_mixed_dict,
+                )
+            )
+        if len(sub_parts) == 1:
+            return sub_parts[0]
+        if len(sub_parts) > 1:
+            return {'anyOf': sub_parts}
+        return None
+
+    @classmethod
     def param_schema(
         cls,
         ptype: str,
@@ -1967,11 +2641,14 @@ class DictSerialization(Serialization):
         type_key: str = 'type',
         unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
         _defs: dict[str, dict[str, t.Any]] | None = None,
-        _visiting: set[type[Parameterized]] | None = None,
+        _def_names: dict[tuple[type[Parameterized], str, bool], str] | None = None,
+        _visiting: set[tuple[type[Parameterized], str, bool]] | None = None,
         _is_required: bool = False,
+        _validated_registry: dict[str, type[Parameterized]] | None = None,
+        _reverse_registry: dict[type[Parameterized], str] | None = None,
     ) -> dict[str, t.Any]:
         """Generate a Draft 2020-12 JSON Schema for a single Parameter."""
-        from .parameterized import Parameterized, String, Undefined
+        from .parameterized import String, Undefined
         from .parameters import (
             Boolean,
             CalendarDate,
@@ -1992,8 +2669,18 @@ class DictSerialization(Serialization):
             Tuple as ParamTuple,
         )
 
-        reg = _validate_registry(registry, type_key)
+        if _validated_registry is not None:
+            reg = _validated_registry
+            reverse_reg = (
+                _reverse_registry
+                if _reverse_registry is not None
+                else _make_reverse_registry(reg)
+            )
+        else:
+            reg = _validate_registry(registry, type_key)
+            reverse_reg = _make_reverse_registry(reg)
         defs = _defs if _defs is not None else {}
+        def_names = _def_names if _def_names is not None else {}
         visiting = _visiting if _visiting is not None else set()
 
         if safe:
@@ -2060,60 +2747,51 @@ class DictSerialization(Serialization):
         elif isinstance(p, ParamDict):
             type_schema = {'type': 'object'}
         elif isinstance(p, ListSelector):
-            objs = list(p.objects) if p.objects is not None else []
-            item_schema: dict[str, t.Any] = {}
-            if objs:
-                item_schema['enum'] = objs
-                non_null_types = {
-                    _PRIMITIVE_SCHEMA_TYPES[type(o)]
-                    for o in objs
-                    if type(o) in _PRIMITIVE_SCHEMA_TYPES
-                }
-                if len(non_null_types) == 1:
-                    item_schema['type'] = next(iter(non_null_types))
             type_schema = {'type': 'array'}
-            if item_schema:
-                type_schema['items'] = item_schema
+            if not p.secret and p.check_on_set:
+                objs = list(p.objects) if p.objects is not None else []
+                if objs:
+                    item_schema: dict[str, t.Any] = {'enum': objs}
+                    non_null_types = {
+                        _PRIMITIVE_SCHEMA_TYPES[type(o)]
+                        for o in objs
+                        if type(o) in _PRIMITIVE_SCHEMA_TYPES
+                    }
+                    if len(non_null_types) == 1:
+                        item_schema['type'] = next(iter(non_null_types))
+                    type_schema['items'] = item_schema
         elif isinstance(p, Selector):
-            objs = list(p.objects) if p.objects is not None else []
-            if objs:
-                type_schema = {'enum': objs}
-                obj_types = {
-                    _PRIMITIVE_SCHEMA_TYPES[type(o)]
-                    for o in objs
-                    if type(o) in _PRIMITIVE_SCHEMA_TYPES
-                }
-                if len(obj_types) == 1:
-                    type_schema['type'] = next(iter(obj_types))
+            if not p.secret and p.check_on_set:
+                objs = list(p.objects) if p.objects is not None else []
+                if objs:
+                    type_schema = {'enum': objs}
+                    obj_types = {
+                        _PRIMITIVE_SCHEMA_TYPES[type(o)]
+                        for o in objs
+                        if type(o) in _PRIMITIVE_SCHEMA_TYPES
+                    }
+                    if len(obj_types) == 1:
+                        type_schema['type'] = next(iter(obj_types))
+                else:
+                    type_schema = {}
             else:
                 type_schema = {}
         elif isinstance(p, ParamList):
             type_schema = {'type': 'array'}
             if p.item_type is not None:
-                item_types = _normalize_type_tuple(p.item_type)
-                param_types = tuple(
-                    tp for tp in item_types if isinstance(tp, type) and issubclass(tp, Parameterized)
+                items_schema = cls._build_mixed_type_schema(
+                    _normalize_type_tuple(p.item_type),
+                    safe=safe,
+                    registry=reg,
+                    reverse_registry=reverse_reg,
+                    type_key=type_key,
+                    unknown=unknown,
+                    defs=defs,
+                    def_names=def_names,
+                    visiting=visiting,
                 )
-                prim_types = tuple(tp for tp in item_types if tp in _SAFE_PRIMITIVE_TYPE_OBJECTS)
-                sub_parts: list[dict[str, t.Any]] = []
-                if prim_types:
-                    sub_parts.append(_primitive_types_schema(prim_types))
-                if param_types:
-                    sub_parts.append(
-                        cls._build_nested_param_schema(
-                            param_types,
-                            safe=safe,
-                            registry=reg,
-                            type_key=type_key,
-                            unknown=unknown,
-                            defs=defs,
-                            visiting=visiting,
-                        )
-                    )
-                if len(sub_parts) == 1:
-                    type_schema['items'] = sub_parts[0]
-                elif len(sub_parts) > 1:
-                    type_schema['items'] = {'anyOf': sub_parts}
+                if items_schema is not None:
+                    type_schema['items'] = items_schema
             if p.bounds is not None:
                 low, high = p.bounds
                 if low is not None and low > 0:
@@ -2121,41 +2799,38 @@ class DictSerialization(Serialization):
                 if high is not None:
                     type_schema['maxItems'] = high
         elif isinstance(p, ClassSelector):
-            target_types = _normalize_type_tuple(p.class_)
-            param_types = tuple(
-                tp for tp in target_types if isinstance(tp, type) and issubclass(tp, Parameterized)
+            mixed_schema = cls._build_mixed_type_schema(
+                _normalize_type_tuple(p.class_),
+                safe=safe,
+                registry=reg,
+                reverse_registry=reverse_reg,
+                type_key=type_key,
+                unknown=unknown,
+                defs=defs,
+                def_names=def_names,
+                visiting=visiting,
             )
-            prim_types = tuple(tp for tp in target_types if tp in _SAFE_PRIMITIVE_TYPE_OBJECTS)
-            sub_parts = []
-            if prim_types:
-                sub_parts.append(_primitive_types_schema(prim_types))
-            if param_types:
-                sub_parts.append(
-                    cls._build_nested_param_schema(
-                        param_types,
-                        safe=safe,
-                        registry=reg,
-                        type_key=type_key,
-                        unknown=unknown,
-                        defs=defs,
-                        visiting=visiting,
-                    )
-                )
-            if len(sub_parts) == 1:
-                type_schema = sub_parts[0]
-            elif len(sub_parts) > 1:
-                type_schema = {'anyOf': sub_parts}
-            else:
-                type_schema = {'type': 'object'}
+            type_schema = mixed_schema if mixed_schema is not None else {'type': 'object'}
         else:
             # Unsafe mode fallback
             type_schema = JSONSerialization.param_schema(ptype, p, safe=False, subset=subset)
 
+        if p.secret:
+            type_schema = _allow_redacted_schema(type_schema)
+
         if p.allow_None:
-            if not (isinstance(p, Selector) and not isinstance(p, ListSelector) and 'enum' in type_schema and None in type_schema['enum']):
-                prop_schema = _make_nullable_schema(type_schema)
-            else:
+            if (
+                not type_schema
+                or (
+                    isinstance(p, Selector)
+                    and not isinstance(p, ListSelector)
+                    and 'enum' in type_schema
+                    and None in type_schema['enum']
+                )
+            ):
                 prop_schema = dict(type_schema)
+            else:
+                prop_schema = _make_nullable_schema(type_schema)
         else:
             prop_schema = dict(type_schema)
 
@@ -2175,9 +2850,6 @@ class DictSerialization(Serialization):
             and p.default_factory is None
             and p.default is not Undefined
         ):
-            reverse_reg: dict[type[Parameterized], str] = {}
-            for tag, subcls in reg.items():
-                reverse_reg.setdefault(subcls, tag)
             try:
                 serialized_default = cls._serialize_value_for_param(
                     p,
@@ -2188,6 +2860,7 @@ class DictSerialization(Serialization):
                     reverse_registry=reverse_reg,
                     type_key=type_key,
                     secret_handler=None,
+                    include_preserved=False,
                     path=p.name or '',
                 )
                 prop_schema['default'] = serialized_default
@@ -2205,10 +2878,12 @@ class DictSerialization(Serialization):
         safe: bool,
         subset: Iterable[str] | None,
         registry: dict[str, type[Parameterized]],
+        reverse_registry: dict[type[Parameterized], str],
         type_key: str,
         unknown: t.Literal['error', 'ignore', 'preserve'],
         defs: dict[str, dict[str, t.Any]],
-        visiting: set[type[Parameterized]],
+        def_names: dict[tuple[type[Parameterized], str, bool], str],
+        visiting: set[tuple[type[Parameterized], str, bool]],
         include_meta_schema: bool,
     ) -> dict[str, t.Any]:
         target_cls = pobj if isinstance(pobj, type) else type(pobj)
@@ -2233,8 +2908,11 @@ class DictSerialization(Serialization):
                 type_key=type_key,
                 unknown=unknown,
                 _defs=defs,
+                _def_names=def_names,
                 _visiting=visiting,
                 _is_required=is_req,
+                _validated_registry=registry,
+                _reverse_registry=reverse_registry,
             )
             if is_req:
                 required.append(name)
@@ -2267,16 +2945,20 @@ class DictSerialization(Serialization):
     ) -> dict[str, t.Any]:
         """Generate a Draft 2020-12 JSON Schema for a Parameterized class or instance."""
         reg = _validate_registry(registry, type_key)
+        reverse_reg = _make_reverse_registry(reg)
         defs: dict[str, dict[str, t.Any]] = {}
-        visiting: set[type[Parameterized]] = set()
+        def_names: dict[tuple[type[Parameterized], str, bool], str] = {}
+        visiting: set[tuple[type[Parameterized], str, bool]] = set()
         result = cls._build_object_schema(
             pobj,
             safe=safe,
             subset=subset,
             registry=reg,
+            reverse_registry=reverse_reg,
             type_key=type_key,
             unknown=unknown,
             defs=defs,
+            def_names=def_names,
             visiting=visiting,
             include_meta_schema=True,
         )
@@ -2313,7 +2995,27 @@ class DictSerialization(Serialization):
     def serialize_parameter_value(
         cls, pobj: Parameterized | type[Parameterized], pname: str
     ) -> t.Any:
-        return cls.to_dict(pobj, subset=[pname])[pname]
+        params = t.cast('t.Any', pobj).param
+        p = params[pname]
+        if not p.serializable:
+            raise UnserializableException(f'Parameter {pname!r} is marked serializable=False.')
+        reg: dict[str, type[Parameterized]] = {}
+        _check_safe_parameter(p, reg)
+        value = params.get_value_generator(pname)
+        if p.secret:
+            return None if value is None else REDACTED
+        return cls._serialize_value_for_param(
+            p,
+            value,
+            safe=True,
+            exclude_defaults=False,
+            registry=reg,
+            reverse_registry={},
+            type_key='type',
+            secret_handler=None,
+            include_preserved=True,
+            path=pname,
+        )
 
     @classmethod
     def deserialize_parameter_value(
@@ -2322,7 +3024,19 @@ class DictSerialization(Serialization):
         reg: dict[str, type[Parameterized]] = {}
         params = t.cast('t.Any', pobj).param
         p = params[pname]
+        if not p.serializable:
+            raise ValidationError([{
+                'loc': (pname,),
+                'reason': f'Parameter {pname!r} is not serializable.',
+                'code': 'unknown_field',
+            }])
         _check_safe_parameter(p, reg)
+        if p.secret and type(value) is str and value == REDACTED:
+            raise ValidationError([{
+                'loc': (pname,),
+                'reason': f'Cannot deserialize redacted value for secret parameter {pname!r}.',
+                'code': 'secret_error',
+            }])
         errors: list[dict[str, t.Any]] = []
         ok, parsed = cls._deserialize_value_for_param(
             p,
@@ -2330,6 +3044,7 @@ class DictSerialization(Serialization):
             loc=(pname,),
             safe=True,
             registry=reg,
+            reverse_registry={},
             type_key='type',
             unknown='error',
             secret_resolver=None,

@@ -2611,6 +2611,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         # set values of __slots__ (instead of in non-existent __dict__)
         for k, v in state.items():
             setattr(self, k, v)
+        if 'serializable' not in state:
+            setattr(self, 'serializable', self._slot_defaults.get('serializable', True))
+        if 'secret' not in state:
+            setattr(self, 'secret', self._slot_defaults.get('secret', False))
 
 
 
@@ -4106,10 +4110,15 @@ class Parameters:
         ----------
         subset : iterable of str, optional
             An iterable of parameter names to serialize. If ``None``, all
-            parameters will be serialized. Default is ``None``.
+            parameters with ``serializable=True`` will be serialized. Default
+            is ``None``.
         mode : str, optional
-            The serialization format. By default, only ``'json'`` is supported.
-            Default is ``'json'``.
+            The serialization format: ``'json'`` (returns a JSON string) or
+            ``'dict'`` (returns a plain Python dict via
+            :class:`~param.serializer.DictSerialization` with ``safe=True``;
+            use :meth:`to_dict` for ``registry``, ``exclude_defaults``, or
+            ``secret_handler``). Parameters with ``secret=True`` are redacted
+            to ``'***'`` in both modes. Default is ``'json'``.
 
         Returns
         -------
@@ -4159,7 +4168,13 @@ class Parameters:
         pname : str
             The name of the parameter whose value is to be serialized.
         mode : str, optional
-            The serialization format to use. By default, only ``'json'`` is supported.
+            The serialization format to use: ``'json'`` (returns a JSON string)
+            or ``'dict'`` (returns a native Python primitive/container via
+            :class:`~param.serializer.DictSerialization` with ``safe=True``;
+            use :meth:`to_dict` for ``registry`` or ``secret_handler``).
+            Parameters with ``serializable=False`` are rejected with
+            :class:`~param.serializer.UnserializableException`, and
+            ``secret=True`` values are redacted to ``'***'`` in both modes.
             Default is ``'json'``.
 
         Returns
@@ -4206,14 +4221,20 @@ class Parameters:
 
         Parameters
         ----------
-        serialization : str
-            The serialized parameter data.
+        serialization : str or Mapping[str, Any]
+            The serialized parameter data: a JSON string for ``mode='json'``,
+            or a plain mapping for ``mode='dict'``.
         subset : iterable of str, optional
             An iterable of parameter names to deserialize. If ``None``, all
-            parameters will be deserialized. Default is ``None``.
+            serializable parameters will be deserialized. Default is ``None``.
         mode : str, optional
-            The serialization format. By default, only ``'json'`` is supported.
-            Default is ``'json'``.
+            The serialization format: ``'json'`` or ``'dict'``. In ``'dict'``
+            mode, values are validated safely without mutating the object and
+            without nested registry dispatch; use :meth:`from_dict` when you
+            need a ``registry``, ``unknown`` policy, or ``secret_resolver``.
+            Redacted ``'***'`` values for ``secret=True`` parameters are
+            skipped from the returned dict in both modes so applying the
+            result does not overwrite a live credential. Default is ``'json'``.
 
         Returns
         -------
@@ -4262,10 +4283,16 @@ class Parameters:
         pname : str
             The name of the parameter whose value is to be deserialized.
         value : Any
-            The serialized value to be deserialized.
+            The serialized value to be deserialized: a JSON string for
+            ``mode='json'``, or a native Python value for ``mode='dict'``.
         mode : str, optional
-            The deserialization format to use. By default, only ``'json'`` is supported.
-            Default is ``'json'``.
+            The deserialization format to use: ``'json'`` or ``'dict'``.
+            In ``'dict'`` mode, validation runs safely without nested registry
+            support; use :meth:`from_dict` for registry dispatch or
+            ``secret_resolver``. Parameters marked ``serializable=False`` and
+            redacted ``'***'`` values for ``secret=True`` parameters are
+            rejected in both modes because there is no meaningful value to
+            deserialize. Default is ``'json'``.
 
         Returns
         -------
@@ -4321,11 +4348,13 @@ class Parameters:
         Parameters
         ----------
         safe : bool, optional
-            When ``True`` (the default), refuse unsafe parameter types
-            (``DataFrame``, ``Array``, ``Callable``, ``Event``, ``Action``,
-            ``Path``, ``rx``, arbitrary ``ClassSelector``) unless marked
-            ``serializable=False``, and resolve nested ``Parameterized``
-            objects strictly via ``registry``. Default is ``True``.
+            When ``True`` (the default), allow only Param's built-in safe
+            primitive/container parameter types (refusing ``DataFrame``,
+            ``Array``, ``Callable``, ``Event``, ``Action``, ``Path``, ``rx``,
+            arbitrary ``ClassSelector``, and custom ``Parameter`` subclasses
+            unless marked ``serializable=False``), reject non-finite floats,
+            and resolve nested ``Parameterized`` objects strictly via
+            ``registry``. Default is ``True``.
         subset : Iterable[str], optional
             An iterable of parameter names to serialize. If ``None``, all
             parameters with ``serializable=True`` are included. Default is ``None``.
@@ -4389,13 +4418,19 @@ class Parameters:
         data : Mapping[str, Any]
             Plain dictionary of parameter values (e.g. loaded from YAML or JSON).
         safe : bool, optional
-            When ``True`` (the default), perform no filesystem or network I/O,
-            no arbitrary imports or class instantiation, refuse unsafe
-            parameter types, and resolve nested :class:`Parameterized` configs
-            strictly through ``registry``. ``safe=False`` re-enables the
-            legacy ``Parameter.deserialize`` path, which for ``DataFrame`` and
-            ``Array`` reads files or URLs given as strings; only use it with
-            trusted data. Default is ``True``.
+            When ``True`` (the default), prevent Param's built-in unsafe
+            coercions (such as ``DataFrame`` and ``Array`` loading paths or
+            URLs), perform no arbitrary imports or class instantiation, allow
+            only built-in safe parameter types (refusing unsafe types and
+            custom ``Parameter`` subclasses unless marked
+            ``serializable=False``), reject non-finite floats, and resolve
+            nested :class:`Parameterized` configs strictly through
+            ``registry``. Note that the target class, registered
+            implementations, constructors, ``default_factory`` callables,
+            watchers, and ``secret_resolver`` hooks are application code and
+            must be trusted and audited by the caller. ``safe=False``
+            re-enables the legacy ``Parameter.deserialize`` path for trusted
+            data only. Default is ``True``.
         subset : Iterable[str], optional
             Restrict accepted parameter names to this subset. Default is ``None``.
         registry : Mapping[str, type[Parameterized]], optional

@@ -879,8 +879,11 @@ class TestDraft202012Schema:
         assert props['span']['minItems'] == 2
         assert props['span']['maxItems'] == 2
 
-        # Date & CalendarDate formats
-        assert props['created']['format'] == 'date-time'
+        # Date accepts both forms since a dt.date value serializes as YYYY-MM-DD
+        assert props['created']['anyOf'] == [
+            {'type': 'string', 'format': 'date-time'},
+            {'type': 'string', 'format': 'date'},
+        ]
         assert props['day']['format'] == 'date'
 
     def test_model_required_and_secret_in_schema(self):
@@ -954,3 +957,199 @@ class TestDraft202012Schema:
         dict_schema = FullPrimitives.param.schema(mode='dict', subset=['count'])
         assert dict_schema['$schema'] == DRAFT_2020_12_SCHEMA
         assert dict_schema['properties']['count']['default'] == 3
+
+
+# ---------------------------------------------------------------------------
+# Secrets, names, legacy entry points and discriminator clashes
+# ---------------------------------------------------------------------------
+
+
+class SecretConfig(param.Parameterized):
+    host = param.String(default='localhost')
+    api_key = param.String(default='sk-default', secret=True, regex=r'^sk-[a-z]+$')
+    mode = param.Selector(default='a', objects=['a', 'b'], secret=True)
+
+
+class TestSecretRoundTrip:
+    def test_redacted_secret_keeps_instance_value(self):
+        cfg = SecretConfig(api_key='sk-real')
+        data = cfg.param.to_dict()
+        assert data['api_key'] == REDACTED
+        cfg.param.from_dict(data)
+        assert cfg.api_key == 'sk-real'
+
+    def test_redacted_secret_uses_default_on_construction(self):
+        data = SecretConfig(api_key='sk-real', host='h').param.to_dict()
+        restored = SecretConfig.param.from_dict(data)
+        assert restored.host == 'h'
+        assert restored.api_key == 'sk-default'
+
+    def test_resolver_can_replace_redaction_marker(self):
+        restored = SecretConfig.param.from_dict(
+            {'api_key': REDACTED}, secret_resolver=lambda name, value, p: 'sk-resolved'
+        )
+        assert restored.api_key == 'sk-resolved'
+
+    def test_validation_errors_do_not_echo_secret_values(self):
+        with pytest.raises(param.ValidationError) as excinfo:
+            SecretConfig.param.from_dict({'api_key': 'SUPERSECRET123', 'mode': 'hunter2'})
+        message = str(excinfo.value)
+        assert 'SUPERSECRET123' not in message
+        assert 'hunter2' not in message
+        assert {e['code'] for e in excinfo.value.errors} == {'value_error'}
+        assert {e['path'] for e in excinfo.value.errors} == {'api_key', 'mode'}
+
+    def test_resolver_exception_does_not_echo_value(self):
+        def resolver(name, value, p):
+            raise KeyError(f'no secret for {value}')
+
+        with pytest.raises(param.ValidationError) as excinfo:
+            SecretConfig.param.from_dict({'api_key': '${SUPERSECRET}'}, secret_resolver=resolver)
+        assert 'SUPERSECRET' not in str(excinfo.value)
+        assert excinfo.value.errors[0]['code'] == 'secret_error'
+
+    def test_deserialize_value_does_not_echo_secret(self):
+        with pytest.raises(param.ValidationError) as excinfo:
+            SecretConfig.param.deserialize_value('api_key', 'SUPERSECRET123', mode='dict')
+        assert 'SUPERSECRET123' not in str(excinfo.value)
+
+    def test_legacy_json_serializer_redacts_secrets(self):
+        cfg = SecretConfig(api_key='sk-abc')
+        assert 'sk-abc' not in cfg.param.serialize_parameters()
+        assert 'sk-abc' not in cfg.param.serialize_parameters(subset=['api_key'])
+        assert cfg.param.serialize_value('api_key') == f'"{REDACTED}"'
+
+    def test_legacy_json_serializer_skips_non_serializable(self):
+        class C(param.Parameterized):
+            a = param.Integer(default=1)
+            cache = param.Integer(default=2, serializable=False)
+
+        assert 'cache' not in C().param.serialize_parameters()
+        assert '"cache": 2' in C().param.serialize_parameters(subset=['cache'])
+
+
+class TestAutoNames:
+    def test_to_dict_omits_auto_generated_name(self):
+        assert 'name' not in SecretConfig().param.to_dict()
+        assert SecretConfig(name='mine').param.to_dict()['name'] == 'mine'
+
+    def test_from_dict_across_instances(self):
+        source = SecretConfig(host='other')
+        target = SecretConfig()
+        target.param.from_dict(source.param.to_dict())
+        assert target.host == 'other'
+
+    def test_from_dict_ignores_auto_name_from_another_instance(self):
+        source, target = SecretConfig(), SecretConfig()
+        target_name = target.name
+        target.param.from_dict({'name': source.name, 'host': 'x'})
+        assert target.name == target_name
+        assert target.host == 'x'
+
+
+class TestLegacyEntryPointsDictMode:
+    def test_deserialize_parameters_has_no_side_effects(self):
+        cfg = FullPrimitives()
+        values = cfg.param.deserialize_parameters({'count': 5, 'day': '2021-02-03'}, mode='dict')
+        assert values == {'count': 5, 'day': dt.date(2021, 2, 3)}
+        assert cfg.count == 3
+        assert FullPrimitives(**values).day == dt.date(2021, 2, 3)
+
+    def test_deserialize_parameters_raises_validation_error(self):
+        with pytest.raises(param.ValidationError):
+            FullPrimitives.param.deserialize_parameters({'count': 'x'}, mode='dict')
+
+    def test_serialize_parameters_dict_mode(self):
+        cfg = FullPrimitives(count=7)
+        data = cfg.param.serialize_parameters(subset=['count', 'day'], mode='dict')
+        assert data == {'count': 7, 'day': '2025-01-15'}
+
+
+class TestTypeKeyClash:
+    def test_registered_class_with_type_key_parameter_is_refused(self):
+        class N(param.Parameterized):
+            type = param.String(default='a')
+
+        class H(param.Parameterized):
+            child = param.ClassSelector(class_=N, default=None, allow_None=True)
+
+        h = H(child=N(type='zzz'))
+        with pytest.raises(UnsafeserializableException, match="type_key"):
+            h.param.to_dict(registry={'n': N})
+        with pytest.raises(UnsafeserializableException, match="type_key"):
+            H.param.from_dict({'child': {'type': 'n'}}, registry={'n': N})
+        with pytest.raises(UnsafeserializableException, match="type_key"):
+            H.param.schema(safe=True, registry={'n': N})
+
+        data = h.param.to_dict(registry={'n': N}, type_key='kind')
+        assert data['child'] == {'kind': 'n', 'type': 'zzz'}
+        restored = H.param.from_dict(data, registry={'n': N}, type_key='kind')
+        assert restored.child.type == 'zzz'
+
+    def test_top_level_type_parameter_is_not_a_discriminator(self):
+        class WithType(param.Parameterized):
+            type = param.String(default='a')
+
+        restored = WithType.param.from_dict({'type': 'b'}, registry={'s': SingleChild})
+        assert restored.type == 'b'
+
+
+class TestIsoFormats:
+    @pytest.mark.parametrize('value', ['20200101', '2020-W01-1', '2020-001'])
+    def test_calendar_date_rejects_non_extended_forms(self, value):
+        with pytest.raises(param.ValidationError):
+            FullPrimitives.param.from_dict({'day': value})
+
+    @pytest.mark.parametrize('value', ['20200101T101010', '2020-W01-1', '2020-01-01t10:00'])
+    def test_date_rejects_non_extended_forms(self, value):
+        with pytest.raises(param.ValidationError):
+            FullPrimitives.param.from_dict({'created': value})
+
+    def test_date_accepts_date_and_datetime(self):
+        assert FullPrimitives.param.from_dict({'created': '2020-01-02'}).created == dt.date(2020, 1, 2)
+        assert FullPrimitives.param.from_dict(
+            {'created': '2020-01-02T03:04:05'}
+        ).created == dt.datetime(2020, 1, 2, 3, 4, 5)
+
+    @needs_jsonschema
+    def test_date_default_validates_against_schema(self):
+        class D(param.Parameterized):
+            when = param.Date(default=dt.date(2020, 1, 1))
+
+        schema = D.param.schema(safe=True)
+        validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+        validator.validate(D().param.to_dict())
+
+
+class TestUnsafeMode:
+    def test_unsafe_round_trip_of_unregistered_nested_and_raw_parameter(self):
+        class Child(param.Parameterized):
+            x = param.Integer(default=1)
+
+        class Holder(param.Parameterized):
+            raw = param.Parameter(default=None)
+            child = param.ClassSelector(class_=Child, default=None, allow_None=True)
+            items = param.List(default=[], item_type=Child)
+
+        h = Holder(raw=(1, 2), child=Child(x=3), items=[Child(x=4)])
+        with pytest.raises(UnsafeserializableException):
+            h.param.to_dict()
+        data = h.param.to_dict(safe=False)
+        assert data['child'] == {'x': 3}
+        assert data['items'] == [{'x': 4}]
+        restored = Holder.param.from_dict(data, safe=False)
+        assert restored.child.x == 3
+        assert restored.items[0].x == 4
+        assert Holder.param.schema(safe=False, mode='dict')['properties']['child']['anyOf'] == [
+            {'type': 'object'}, {'type': 'null'}
+        ]
+
+    @needs_pandas
+    def test_unsafe_dataframe_uses_legacy_deserialize(self):
+        class Frame(param.Parameterized):
+            df = param.DataFrame(default=None, allow_None=True)
+
+        f = Frame(df=pd.DataFrame({'a': [1, 2]}))
+        data = f.param.to_dict(safe=False)
+        restored = Frame.param.from_dict(data, safe=False)
+        assert list(restored.df['a']) == [1, 2]

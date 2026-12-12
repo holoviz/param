@@ -88,6 +88,24 @@ class ValidationError(ValueError):
             lines.append(f"  - {prefix}{err['reason']}")
         return '\n'.join(lines)
 
+
+def _add_error(
+    errors: list[dict[str, t.Any]],
+    loc: tuple[str | int, ...],
+    reason: str,
+    code: str,
+) -> None:
+    errors.append({'loc': loc, 'reason': reason, 'code': code})
+
+
+def _redact_secret_errors(
+    errors: list[dict[str, t.Any]], start: int, name: str
+) -> None:
+    """Replace the reasons of errors raised for a secret parameter so its value is never echoed."""
+    for err in errors[start:]:
+        err['reason'] = f'Invalid value for secret parameter {name!r}.'
+
+
 def JSONNullable(json_type):
     """Express a JSON schema type as nullable to easily support Parameters that allow_None."""
     return {'anyOf': [ json_type, {'type': 'null'}] }
@@ -202,11 +220,18 @@ class JSONSerialization(Serialization):
         components: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
         for name, p in params.objects('existing').items():
+            if subset is None and not p.serializable:
+                continue
             if subset is not None and name not in subset:
                 continue
-            value = params.get_value_generator(name)
-            components[name] = p.serialize(value)
+            components[name] = cls._serialize_value(p, params.get_value_generator(name))
         return cls.dumps(components)
+
+    @classmethod
+    def _serialize_value(cls, p: Parameter, value: t.Any) -> t.Any:
+        if p.secret and value is not None:
+            return REDACTED
+        return p.serialize(value)
 
     @classmethod
     def deserialize_parameters(
@@ -250,7 +275,7 @@ class JSONSerialization(Serialization):
     def serialize_parameter_value(cls, pobj: Parameterized | type[Parameterized], pname: str) -> str:
         params = t.cast('t.Any', pobj).param
         value = params.get_value_generator(pname)
-        return cls.dumps(params[pname].serialize(value))
+        return cls.dumps(cls._serialize_value(params[pname], value))
 
     @classmethod
     def deserialize_parameter_value(
@@ -465,6 +490,13 @@ _SAFE_PRIMITIVE_TYPE_OBJECTS = (bool, int, float, str, list, dict, type(None))
 
 DRAFT_2020_12_SCHEMA = 'https://json-schema.org/draft/2020-12/schema'
 
+_DATE_OR_DATETIME_SCHEMA: dict[str, t.Any] = {
+    'anyOf': [
+        {'type': 'string', 'format': 'date-time'},
+        {'type': 'string', 'format': 'date'},
+    ]
+}
+
 
 def _is_strict_int(val: t.Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
@@ -528,11 +560,7 @@ def _validate_primitive_from_dict(
 ) -> t.Any:
     """Recursively validate a value from untrusted dict data as plain primitives."""
     if _is_rx(val):
-        errors.append({
-            'loc': loc,
-            'reason': 'Reactive expression (rx) is not allowed in safe deserialization.',
-            'code': 'unsafe_value',
-        })
+        _add_error(errors, loc, 'Reactive expression (rx) is not allowed in safe deserialization.', 'unsafe_value')
         return None
     if type(val) in _SAFE_SCALAR_TYPES:
         return val
@@ -545,22 +573,22 @@ def _validate_primitive_from_dict(
         out_dict: dict[str, t.Any] = {}
         for k, v in val.items():
             if type(k) is not str:
-                errors.append({
-                    'loc': (*loc, str(k)),
-                    'reason': f'Dictionary key must be a string, got {type(k).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(
+                    errors, (*loc, str(k)),
+                    f'Dictionary key must be a string, got {type(k).__name__}.',
+                    'type_error',
+                )
                 continue
             out_dict[k] = _validate_primitive_from_dict(v, (*loc, k), errors)
         return out_dict
-    errors.append({
-        'loc': loc,
-        'reason': (
+    _add_error(
+        errors, loc,
+        (
             f'Value of type {type(val).__name__!r} is not a safe primitive '
             '(expected null, bool, int, float, str, list, or dict).'
         ),
-        'code': 'unsafe_value',
-    })
+        'unsafe_value',
+    )
     return None
 
 
@@ -630,41 +658,52 @@ def _serialize_date_value(value: t.Any) -> str | None:
     )
 
 
+_ISO_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_ISO_DATETIME_RE = re.compile(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}')
+
+
 def _deserialize_date_value(val: t.Any, *, calendar_only: bool) -> dt.date | dt.datetime:
+    # date/datetime.fromisoformat also accept compact (20200101) and week
+    # (2020-W01-1) forms on Python 3.11+, so the extended form is checked first.
     if calendar_only:
         if type(val) is dt.date:
             return val
         if isinstance(val, str):
+            if not _ISO_DATE_RE.fullmatch(val):
+                raise ValueError(f'Invalid ISO-8601 date {val!r}: expected YYYY-MM-DD.')
             try:
-                parsed = dt.date.fromisoformat(val)
+                return dt.date.fromisoformat(val)
             except ValueError as e:
                 raise ValueError(f'Invalid ISO-8601 date {val!r}: {e}') from e
-            # Ensure YYYY-MM-DD (reject e.g. week dates or compact forms if needed,
-            # though fromisoformat already rejects datetime strings)
-            return parsed
         raise TypeError(f'Expected an ISO-8601 date string (YYYY-MM-DD), got {type(val).__name__}.')
-    else:
-        if isinstance(val, dt.datetime):
-            return val
-        if type(val) is dt.date:
-            return val
-        if isinstance(val, str):
-            if len(val) == 10 and 'T' not in val and 't' not in val and ' ' not in val:
-                try:
-                    return dt.date.fromisoformat(val)
-                except ValueError as e:
-                    raise ValueError(f'Invalid ISO-8601 date {val!r}: {e}') from e
+    if isinstance(val, dt.datetime) or type(val) is dt.date:
+        return val
+    if isinstance(val, str):
+        if _ISO_DATE_RE.fullmatch(val):
             try:
-                return dt.datetime.fromisoformat(val)
+                return dt.date.fromisoformat(val)
             except ValueError as e:
-                raise ValueError(f'Invalid ISO-8601 datetime {val!r}: {e}') from e
-        raise TypeError(f'Expected an ISO-8601 date/datetime string, got {type(val).__name__}.')
+                raise ValueError(f'Invalid ISO-8601 date {val!r}: {e}') from e
+        if not _ISO_DATETIME_RE.match(val):
+            raise ValueError(
+                f'Invalid ISO-8601 datetime {val!r}: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS...].'
+            )
+        try:
+            return dt.datetime.fromisoformat(val)
+        except ValueError as e:
+            raise ValueError(f'Invalid ISO-8601 datetime {val!r}: {e}') from e
+    raise TypeError(f'Expected an ISO-8601 date/datetime string, got {type(val).__name__}.')
 
 
 def _validate_registry(
     registry: Mapping[str, type[Parameterized]] | None,
+    type_key: str,
 ) -> dict[str, type[Parameterized]]:
-    """Validate that registry maps string tags strictly to Parameterized subclasses."""
+    """
+    Validate that registry maps string tags strictly to Parameterized subclasses
+    and that no registered class declares a parameter named ``type_key``, which
+    would clash with the type discriminator.
+    """
     if registry is None:
         return {}
     if not isinstance(registry, Mapping):
@@ -679,6 +718,12 @@ def _validate_registry(
         if not (isinstance(cls, type) and issubclass(cls, Parameterized)):
             raise UnsafeserializableException(
                 f'Registry entry {tag!r} must be a Parameterized subclass, got {cls!r}.'
+            )
+        if type_key in cls.param:
+            raise UnsafeserializableException(
+                f'Registry entry {tag!r} ({cls.__name__}) declares a parameter named '
+                f'{type_key!r}, which clashes with the type discriminator; pass a '
+                'different type_key.'
             )
         validated[tag] = cls
     return validated
@@ -916,13 +961,9 @@ class DictSerialization(Serialization):
         type_key: str,
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None,
     ) -> bool:
-        from ._utils import _is_auto_name
         from .parameterized import Comparator, Parameterized
 
         if isinstance(pobj, type):
-            return True
-
-        if name == 'name' and isinstance(value, str) and _is_auto_name(type(pobj).__name__, value):
             return True
 
         if p.default_factory is not None:
@@ -1127,10 +1168,14 @@ class DictSerialization(Serialization):
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None = None,
         include_preserved: bool = True,
     ) -> dict[str, t.Any]:
-        """Serialize a Parameterized instance or class to a plain Python dict."""
-        from ._utils import Skip
+        """
+        Serialize a Parameterized instance or class to a plain Python dict.
 
-        reg = _validate_registry(registry)
+        Auto-generated instance names are omitted since they are not configuration.
+        """
+        from ._utils import Skip, _is_auto_name
+
+        reg = _validate_registry(registry, type_key)
         reverse_reg: dict[type[Parameterized], str] = {}
         for tag, subcls in reg.items():
             reverse_reg.setdefault(subcls, tag)
@@ -1148,6 +1193,12 @@ class DictSerialization(Serialization):
                 _check_safe_parameter(p, reg)
 
             value = params.get_value_generator(name)
+
+            if (
+                name == 'name' and not isinstance(pobj, type) and isinstance(value, str)
+                and _is_auto_name(type(pobj).__name__, value)
+            ):
+                continue
 
             if exclude_defaults and cls._is_default_value(
                 pobj,
@@ -1211,21 +1262,13 @@ class DictSerialization(Serialization):
         errors: list[dict[str, t.Any]],
     ) -> Parameterized | None:
         if not isinstance(raw_val, Mapping):
-            errors.append({
-                'loc': loc,
-                'reason': f'Expected a mapping for nested object, got {type(raw_val).__name__}.',
-                'code': 'type_error',
-            })
+            _add_error(errors, loc, f'Expected a mapping for nested object, got {type(raw_val).__name__}.', 'type_error')
             return None
 
         matching = _matching_registry_entries(target_types, registry)
         if not matching:
             if safe:
-                errors.append({
-                    'loc': loc,
-                    'reason': 'No registered Parameterized class matches this parameter.',
-                    'code': 'unregistered_type',
-                })
+                _add_error(errors, loc, 'No registered Parameterized class matches this parameter.', 'unregistered_type')
                 return None
             # Unsafe mode fallback: if a single Parameterized target class is given, use it directly.
             from .parameterized import Parameterized
@@ -1234,52 +1277,47 @@ class DictSerialization(Serialization):
                 target_cls: type[Parameterized] = param_targets[0]
                 nested_data = dict(raw_val)
             else:
-                errors.append({
-                    'loc': loc,
-                    'reason': 'Cannot resolve nested Parameterized class without registry.',
-                    'code': 'unregistered_type',
-                })
+                _add_error(errors, loc, 'Cannot resolve nested Parameterized class without registry.', 'unregistered_type')
                 return None
         else:
             if type_key in raw_val:
                 tag = raw_val[type_key]
                 if type(tag) is not str or tag not in registry:
-                    errors.append({
-                        'loc': (*loc, type_key),
-                        'reason': (
+                    _add_error(
+                        errors, (*loc, type_key),
+                        (
                             f'Unknown registry type {tag!r}. '
                             f'Allowed types: {sorted(tag_ for tag_, _ in matching)!r}.'
                         ),
-                        'code': 'unknown_registry_type',
-                    })
+                        'unknown_registry_type',
+                    )
                     return None
                 candidate = registry[tag]
                 if not any(issubclass(candidate, tp) for tp in target_types):
-                    errors.append({
-                        'loc': (*loc, type_key),
-                        'reason': (
+                    _add_error(
+                        errors, (*loc, type_key),
+                        (
                             f'Registry type {tag!r} ({candidate.__name__}) is not a valid '
                             f'subclass for this parameter.'
                         ),
-                        'code': 'type_error',
-                    })
+                        'type_error',
+                    )
                     return None
                 target_cls = candidate
                 nested_data = dict(raw_val)
-                if type_key not in target_cls.param:
-                    nested_data.pop(type_key, None)
+                nested_data.pop(type_key, None)
             elif len(matching) == 1:
                 target_cls = matching[0][1]
                 nested_data = dict(raw_val)
             else:
-                errors.append({
-                    'loc': (*loc, type_key),
-                    'reason': (
+                _add_error(
+                    errors, (*loc, type_key),
+                    (
                         f'Missing required type discriminator {type_key!r}. '
                         f'Allowed types: {sorted(tag_ for tag_, _ in matching)!r}.'
                     ),
-                    'code': 'missing_type',
-                })
+                    'missing_type',
+                )
                 return None
 
         try:
@@ -1294,11 +1332,7 @@ class DictSerialization(Serialization):
             )
         except ValidationError as exc:
             for sub_err in exc.errors:
-                errors.append({
-                    'loc': (*loc, *sub_err['loc']),
-                    'reason': sub_err['reason'],
-                    'code': sub_err['code'],
-                })
+                _add_error(errors, (*loc, *sub_err['loc']), sub_err['reason'], sub_err['code'])
             return None
 
     @classmethod
@@ -1343,42 +1377,26 @@ class DictSerialization(Serialization):
         )
 
         if safe and _is_rx(raw_val):
-            errors.append({
-                'loc': loc,
-                'reason': 'Reactive expression (rx) is not allowed in safe deserialization.',
-                'code': 'unsafe_value',
-            })
+            _add_error(errors, loc, 'Reactive expression (rx) is not allowed in safe deserialization.', 'unsafe_value')
             return False, None
 
         if raw_val is None:
             if p.allow_None or (isinstance(p, Selector) and not isinstance(p, ListSelector) and None in p.objects):
                 return True, None
-            errors.append({
-                'loc': loc,
-                'reason': f"Parameter {p.name!r} does not allow None.",
-                'code': 'value_error',
-            })
+            _add_error(errors, loc, f"Parameter {p.name!r} does not allow None.", 'value_error')
             return False, None
 
         err_start = len(errors)
 
         if isinstance(p, Boolean):
             if not isinstance(raw_val, bool):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a boolean, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a boolean, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             parsed: t.Any = raw_val
 
         elif isinstance(p, Integer):
             if not _is_strict_int(raw_val):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected an integer, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected an integer, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             parsed = raw_val
 
@@ -1386,114 +1404,70 @@ class DictSerialization(Serialization):
             try:
                 parsed = _deserialize_date_value(raw_val, calendar_only=True)
             except (TypeError, ValueError) as exc:
-                errors.append({
-                    'loc': loc,
-                    'reason': str(exc),
-                    'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                })
+                _add_error(errors, loc, str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
                 return False, None
 
         elif isinstance(p, Date):
             try:
                 parsed = _deserialize_date_value(raw_val, calendar_only=False)
             except (TypeError, ValueError) as exc:
-                errors.append({
-                    'loc': loc,
-                    'reason': str(exc),
-                    'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                })
+                _add_error(errors, loc, str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
                 return False, None
 
         elif isinstance(p, (Magnitude, Number)):
             if not _is_strict_number(raw_val):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a number, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a number, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             parsed = raw_val
 
         elif isinstance(p, (String, Color)):
             if not isinstance(raw_val, str):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a string, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a string, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             parsed = raw_val
 
         elif isinstance(p, CalendarDateRange):
             if not isinstance(raw_val, (list, tuple)) or len(raw_val) != 2:
-                errors.append({
-                    'loc': loc,
-                    'reason': 'Expected a 2-element list of ISO-8601 date strings.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, 'Expected a 2-element list of ISO-8601 date strings.', 'type_error')
                 return False, None
             items_cd: list[t.Any] = []
             for i, elem in enumerate(raw_val):
                 try:
                     items_cd.append(_deserialize_date_value(elem, calendar_only=True))
                 except (TypeError, ValueError) as exc:
-                    errors.append({
-                        'loc': (*loc, i),
-                        'reason': str(exc),
-                        'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                    })
+                    _add_error(errors, (*loc, i), str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
             if len(errors) > err_start:
                 return False, None
             parsed = tuple(items_cd)
 
         elif isinstance(p, DateRange):
             if not isinstance(raw_val, (list, tuple)) or len(raw_val) != 2:
-                errors.append({
-                    'loc': loc,
-                    'reason': 'Expected a 2-element list of ISO-8601 date/datetime strings.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, 'Expected a 2-element list of ISO-8601 date/datetime strings.', 'type_error')
                 return False, None
             items_d: list[t.Any] = []
             for i, elem in enumerate(raw_val):
                 try:
                     items_d.append(_deserialize_date_value(elem, calendar_only=False))
                 except (TypeError, ValueError) as exc:
-                    errors.append({
-                        'loc': (*loc, i),
-                        'reason': str(exc),
-                        'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                    })
+                    _add_error(errors, (*loc, i), str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
             if len(errors) > err_start:
                 return False, None
             parsed = tuple(items_d)
 
         elif isinstance(p, (Range, NumericTuple)):
             if not isinstance(raw_val, (list, tuple)):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a list of numbers, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a list of numbers, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             for i, elem in enumerate(raw_val):
                 if not _is_strict_number(elem):
-                    errors.append({
-                        'loc': (*loc, i),
-                        'reason': f'Expected a number, got {type(elem).__name__}.',
-                        'code': 'type_error',
-                    })
+                    _add_error(errors, (*loc, i), f'Expected a number, got {type(elem).__name__}.', 'type_error')
             if len(errors) > err_start:
                 return False, None
             parsed = tuple(raw_val)
 
         elif isinstance(p, ParamTuple):
             if not isinstance(raw_val, (list, tuple)):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a list, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a list, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             if safe:
                 cleaned_tuple = [
@@ -1508,11 +1482,7 @@ class DictSerialization(Serialization):
 
         elif isinstance(p, ParamDict):
             if not isinstance(raw_val, dict):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a dict, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a dict, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             if safe:
                 parsed = _validate_primitive_from_dict(raw_val, loc, errors)
@@ -1523,27 +1493,19 @@ class DictSerialization(Serialization):
 
         elif isinstance(p, ListSelector):
             if not isinstance(raw_val, list):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a list, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a list, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             cleaned_ls: list[t.Any] = []
             for i, elem in enumerate(raw_val):
                 if safe and not _is_safe_scalar(elem):
-                    errors.append({
-                        'loc': (*loc, i),
-                        'reason': f'Expected a primitive value, got {type(elem).__name__}.',
-                        'code': 'unsafe_value',
-                    })
+                    _add_error(errors, (*loc, i), f'Expected a primitive value, got {type(elem).__name__}.', 'unsafe_value')
                     continue
                 if p.check_on_set and not _strict_in_objects(elem, p.objects):
-                    errors.append({
-                        'loc': (*loc, i),
-                        'reason': f'Value {elem!r} is not in allowed options {list(p.objects)!r}.',
-                        'code': 'value_error',
-                    })
+                    _add_error(
+                        errors, (*loc, i),
+                        f'Value {elem!r} is not in allowed options {list(p.objects)!r}.',
+                        'value_error',
+                    )
                     continue
                 cleaned_ls.append(elem)
             if len(errors) > err_start:
@@ -1552,28 +1514,16 @@ class DictSerialization(Serialization):
 
         elif isinstance(p, Selector):
             if safe and not _is_safe_scalar(raw_val):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a primitive value, got {type(raw_val).__name__}.',
-                    'code': 'unsafe_value',
-                })
+                _add_error(errors, loc, f'Expected a primitive value, got {type(raw_val).__name__}.', 'unsafe_value')
                 return False, None
             if p.check_on_set and not _strict_in_objects(raw_val, p.objects):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Value {raw_val!r} is not in allowed options {list(p.objects)!r}.',
-                    'code': 'value_error',
-                })
+                _add_error(errors, loc, f'Value {raw_val!r} is not in allowed options {list(p.objects)!r}.', 'value_error')
                 return False, None
             parsed = raw_val
 
         elif isinstance(p, ParamList):
             if not isinstance(raw_val, list):
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected a list, got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(errors, loc, f'Expected a list, got {type(raw_val).__name__}.', 'type_error')
                 return False, None
             if p.item_type is None:
                 if safe:
@@ -1614,24 +1564,24 @@ class DictSerialization(Serialization):
                                 parsed_items.append(resolved)
                     elif prim_types:
                         if not _matches_primitive_type(elem, prim_types):
-                            errors.append({
-                                'loc': item_loc,
-                                'reason': (
+                            _add_error(
+                                errors, item_loc,
+                                (
                                     f'Expected item of type {tuple(tp.__name__ for tp in item_types)!r}, '
                                     f'got {type(elem).__name__}.'
                                 ),
-                                'code': 'type_error',
-                            })
+                                'type_error',
+                            )
                         elif safe:
                             parsed_items.append(_validate_primitive_from_dict(elem, item_loc, errors))
                         else:
                             parsed_items.append(elem)
                     elif param_types:
-                        errors.append({
-                            'loc': item_loc,
-                            'reason': f'Expected a mapping for nested object, got {type(elem).__name__}.',
-                            'code': 'type_error',
-                        })
+                        _add_error(
+                            errors, item_loc,
+                            f'Expected a mapping for nested object, got {type(elem).__name__}.',
+                            'type_error',
+                        )
                     else:
                         parsed_items.append(elem)
                 if len(errors) > err_start:
@@ -1670,19 +1620,15 @@ class DictSerialization(Serialization):
                 try:
                     parsed = p.deserialize(raw_val)
                 except Exception as exc:
-                    errors.append({
-                        'loc': loc,
-                        'reason': str(exc),
-                        'code': 'value_error',
-                    })
+                    _add_error(errors, loc, str(exc), 'value_error')
                     return False, None
             else:
                 expected_names = ', '.join(tp.__name__ for tp in target_types)
-                errors.append({
-                    'loc': loc,
-                    'reason': f'Expected value matching ({expected_names}), got {type(raw_val).__name__}.',
-                    'code': 'type_error',
-                })
+                _add_error(
+                    errors, loc,
+                    f'Expected value matching ({expected_names}), got {type(raw_val).__name__}.',
+                    'type_error',
+                )
                 return False, None
 
         else:
@@ -1690,42 +1636,37 @@ class DictSerialization(Serialization):
             try:
                 parsed = p.deserialize(raw_val)
             except Exception as exc:
-                errors.append({
-                    'loc': loc,
-                    'reason': str(exc),
-                    'code': 'value_error',
-                })
+                _add_error(errors, loc, str(exc), 'value_error')
                 return False, None
 
         try:
             p._validate(parsed)
         except (ValueError, TypeError) as exc:
-            errors.append({
-                'loc': loc,
-                'reason': str(exc),
-                'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-            })
+            _add_error(errors, loc, str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
             return False, None
 
         return True, parsed
 
     @classmethod
-    def from_dict(
+    def _validate_dict(
         cls,
         pobj: Parameterized | type[Parameterized],
         data: Mapping[str, t.Any],
         *,
-        safe: bool = True,
-        subset: Iterable[str] | None = None,
-        registry: Mapping[str, type[Parameterized]] | None = None,
-        type_key: str = 'type',
-        unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
-        secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None = None,
-    ) -> t.Any:
+        safe: bool,
+        subset: Iterable[str] | None,
+        registry: Mapping[str, type[Parameterized]] | None,
+        type_key: str,
+        unknown: t.Literal['error', 'ignore', 'preserve'],
+        secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None,
+    ) -> tuple[type[Parameterized], dict[str, t.Any], dict[str, t.Any]]:
         """
-        Deserialize a plain Python dict into a new :class:`Parameterized` instance
-        (when called on a class) or update an existing instance in place.
+        Validate ``data`` against ``pobj`` without modifying it.
+
+        Returns ``(target_cls, deserialized, preserved)`` or raises an
+        aggregated :class:`ValidationError`.
         """
+        from ._utils import _is_auto_name
         from .parameterized import Comparator, Parameterized
 
         if unknown not in ('error', 'ignore', 'preserve'):
@@ -1733,7 +1674,7 @@ class DictSerialization(Serialization):
                 f"unknown must be one of 'error', 'ignore', or 'preserve', got {unknown!r}."
             )
 
-        reg = _validate_registry(registry)
+        reg = _validate_registry(registry, type_key)
         if isinstance(pobj, type) and issubclass(pobj, Parameterized):
             is_instance = False
             base_cls: type[Parameterized] = pobj
@@ -1743,11 +1684,7 @@ class DictSerialization(Serialization):
 
         if not isinstance(data, Mapping):
             raise ValidationError(
-                [{
-                    'loc': (),
-                    'reason': f'Expected a mapping, got {type(data).__name__}.',
-                    'code': 'type_error',
-                }],
+                [{'loc': (), 'reason': f'Expected a mapping, got {type(data).__name__}.', 'code': 'type_error'}],
                 cls_name=base_cls.__name__,
             )
 
@@ -1756,16 +1693,12 @@ class DictSerialization(Serialization):
         errors: list[dict[str, t.Any]] = []
 
         # Top-level polymorphic dispatch when registry is supplied and type_key is present.
-        if reg and type_key in working_data:
-            tag = working_data[type_key]
+        if reg and type_key in working_data and type_key not in base_cls.param:
+            tag = working_data.pop(type_key)
             if not is_instance:
                 if type(tag) is not str or tag not in reg:
                     raise ValidationError(
-                        [{
-                            'loc': (type_key,),
-                            'reason': f'Unknown registry type {tag!r}.',
-                            'code': 'unknown_registry_type',
-                        }],
+                        [{'loc': (type_key,), 'reason': f'Unknown registry type {tag!r}.', 'code': 'unknown_registry_type'}],
                         cls_name=base_cls.__name__,
                     )
                 candidate = reg[tag]
@@ -1782,22 +1715,14 @@ class DictSerialization(Serialization):
                         cls_name=base_cls.__name__,
                     )
                 target_cls = candidate
-                if type_key not in target_cls.param:
-                    working_data.pop(type_key, None)
-            else:
-                if type_key not in target_cls.param:
-                    if type(tag) is not str or reg.get(tag) is not target_cls:
-                        errors.append({
-                            'loc': (type_key,),
-                            'reason': (
-                                f'Registry type {tag!r} does not match instance class '
-                                f'{target_cls.__name__}.'
-                            ),
-                            'code': 'type_error',
-                        })
-                    working_data.pop(type_key, None)
+            elif type(tag) is not str or reg.get(tag) is not target_cls:
+                _add_error(
+                    errors, (type_key,),
+                    f'Registry type {tag!r} does not match instance class {target_cls.__name__}.',
+                    'type_error',
+                )
 
-        params_obj = pobj.param if is_instance else target_cls.param
+        params_obj = t.cast('t.Any', pobj).param if is_instance else target_cls.param
         all_params = params_obj.objects('existing')
         subset_set = set(subset) if subset is not None else None
 
@@ -1816,11 +1741,7 @@ class DictSerialization(Serialization):
             model_required: frozenset[str] = getattr(target_cls, '_model_required', frozenset())
             for req_name in sorted(model_required):
                 if req_name in serializable_params and req_name not in working_data:
-                    errors.append({
-                        'loc': (req_name,),
-                        'reason': f'Missing required parameter {req_name!r}.',
-                        'code': 'missing_field',
-                    })
+                    _add_error(errors, (req_name,), f'Missing required parameter {req_name!r}.', 'missing_field')
 
         deserialized: dict[str, t.Any] = {}
         preserved: dict[str, t.Any] = {}
@@ -1833,11 +1754,7 @@ class DictSerialization(Serialization):
                         if key in all_params and not all_params[key].serializable
                         else f'Unknown parameter {key!r} for {target_cls.__name__}.'
                     )
-                    errors.append({
-                        'loc': (key,),
-                        'reason': reason,
-                        'code': 'unknown_field',
-                    })
+                    _add_error(errors, (key,), reason, 'unknown_field')
                 elif unknown == 'preserve':
                     if safe:
                         err_before = len(errors)
@@ -1846,22 +1763,35 @@ class DictSerialization(Serialization):
                             preserved[key] = cleaned_extra
                     else:
                         preserved[key] = copy.deepcopy(raw_val)
-                # unknown == 'ignore': skip silently
+                continue
+
+            # Auto-generated names (e.g. from another instance's to_dict) are
+            # not configuration; applying them would trip the constant check.
+            if (
+                is_instance and key == 'name' and isinstance(raw_val, str)
+                and _is_auto_name(target_cls.__name__, raw_val)
+            ):
                 continue
 
             p = serializable_params[key]
 
-            if p.secret and secret_resolver is not None:
-                try:
-                    raw_val = secret_resolver(key, raw_val, p)
-                except Exception as exc:
-                    errors.append({
-                        'loc': (key,),
-                        'reason': f'Failed to resolve secret {key!r}: {exc}',
-                        'code': 'secret_error',
-                    })
+            if p.secret:
+                if secret_resolver is not None:
+                    try:
+                        raw_val = secret_resolver(key, raw_val, p)
+                    except Exception as exc:
+                        _add_error(
+                            errors, (key,),
+                            f'Failed to resolve secret {key!r} ({type(exc).__name__}).',
+                            'secret_error',
+                        )
+                        continue
+                # The redaction marker from to_dict() carries no value, so the
+                # current value (or the default) is kept.
+                if type(raw_val) is str and raw_val == REDACTED:
                     continue
 
+            err_before = len(errors)
             ok, parsed = cls._deserialize_value_for_param(
                 p,
                 raw_val,
@@ -1873,38 +1803,69 @@ class DictSerialization(Serialization):
                 secret_resolver=secret_resolver,
                 errors=errors,
             )
+            if p.secret:
+                _redact_secret_errors(errors, err_before, key)
             if not ok:
                 continue
 
-            # Handle readonly / constant constraints gracefully on round-trips.
             if p.readonly:
                 current = getattr(pobj, key) if is_instance else p.default
                 if Comparator.is_equal(parsed, current):
                     continue
-                errors.append({
-                    'loc': (key,),
-                    'reason': f'Read-only parameter {key!r} cannot be modified.',
-                    'code': 'readonly',
-                })
+                _add_error(errors, (key,), f'Read-only parameter {key!r} cannot be modified.', 'readonly')
                 continue
 
             if is_instance and p.constant:
                 current = getattr(pobj, key)
                 if Comparator.is_equal(parsed, current):
                     continue
-                errors.append({
-                    'loc': (key,),
-                    'reason': f'Constant parameter {key!r} cannot be modified on an existing instance.',
-                    'code': 'constant',
-                })
+                _add_error(
+                    errors, (key,),
+                    f'Constant parameter {key!r} cannot be modified on an existing instance.',
+                    'constant',
+                )
                 continue
 
             deserialized[key] = parsed
 
         if errors:
             raise ValidationError(errors, cls_name=target_cls.__name__)
+        return target_cls, deserialized, preserved
 
-        if is_instance:
+    @classmethod
+    def from_dict(
+        cls,
+        pobj: Parameterized | type[Parameterized],
+        data: Mapping[str, t.Any],
+        *,
+        safe: bool = True,
+        subset: Iterable[str] | None = None,
+        registry: Mapping[str, type[Parameterized]] | None = None,
+        type_key: str = 'type',
+        unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
+        secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None = None,
+    ) -> t.Any:
+        """
+        Deserialize a plain Python dict into a new :class:`Parameterized` instance
+        (when called on a class) or update an existing instance in place.
+
+        Raises :class:`ValidationError` listing every invalid field, or
+        :class:`UnsafeserializableException` before any field is checked when
+        ``safe=True`` and the target class has a ``serializable=True``
+        parameter of an unsafe type.
+        """
+        target_cls, deserialized, preserved = cls._validate_dict(
+            pobj,
+            data,
+            safe=safe,
+            subset=subset,
+            registry=registry,
+            type_key=type_key,
+            unknown=unknown,
+            secret_resolver=secret_resolver,
+        )
+
+        if not isinstance(pobj, type):
             if deserialized:
                 t.cast('t.Any', pobj).param.update(deserialized)
             if preserved:
@@ -1990,7 +1951,6 @@ class DictSerialization(Serialization):
                     branch_schema = sub
             branches.append(branch_schema)
 
-        # Ensure placeholders for recursive refs are recorded in defs when referenced.
         if len(branches) == 1:
             return branches[0]
         return {'oneOf': branches}
@@ -2032,7 +1992,7 @@ class DictSerialization(Serialization):
             Tuple as ParamTuple,
         )
 
-        reg = _validate_registry(registry)
+        reg = _validate_registry(registry, type_key)
         defs = _defs if _defs is not None else {}
         visiting = _visiting if _visiting is not None else set()
 
@@ -2050,7 +2010,7 @@ class DictSerialization(Serialization):
         elif isinstance(p, CalendarDate):
             type_schema = {'type': 'string', 'format': 'date'}
         elif isinstance(p, Date):
-            type_schema = {'type': 'string', 'format': 'date-time'}
+            type_schema = copy.deepcopy(_DATE_OR_DATETIME_SCHEMA)
         elif isinstance(p, (Magnitude, Number)):
             type_schema = JSONSerialization.declare_numeric_bounds(
                 {'type': 'number'}, p.bounds, p.inclusive_bounds
@@ -2073,12 +2033,7 @@ class DictSerialization(Serialization):
         elif isinstance(p, DateRange):
             type_schema = {
                 'type': 'array',
-                'items': {
-                    'anyOf': [
-                        {'type': 'string', 'format': 'date-time'},
-                        {'type': 'string', 'format': 'date'},
-                    ]
-                },
+                'items': copy.deepcopy(_DATE_OR_DATETIME_SCHEMA),
                 'minItems': 2,
                 'maxItems': 2,
             }
@@ -2311,7 +2266,7 @@ class DictSerialization(Serialization):
         unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
     ) -> dict[str, t.Any]:
         """Generate a Draft 2020-12 JSON Schema for a Parameterized class or instance."""
-        reg = _validate_registry(registry)
+        reg = _validate_registry(registry, type_key)
         defs: dict[str, dict[str, t.Any]] = {}
         visiting: set[type[Parameterized]] = set()
         result = cls._build_object_schema(
@@ -2342,8 +2297,17 @@ class DictSerialization(Serialization):
         serialized: Mapping[str, t.Any],
         subset: Iterable[str] | None = None,
     ) -> dict[str, t.Any]:
-        inst = cls.from_dict(pobj, serialized, subset=subset)
-        return cls.to_dict(inst, subset=subset)
+        _, deserialized, _ = cls._validate_dict(
+            pobj,
+            serialized,
+            safe=True,
+            subset=subset,
+            registry=None,
+            type_key='type',
+            unknown='error',
+            secret_resolver=None,
+        )
+        return deserialized
 
     @classmethod
     def serialize_parameter_value(
@@ -2371,6 +2335,8 @@ class DictSerialization(Serialization):
             secret_resolver=None,
             errors=errors,
         )
+        if p.secret:
+            _redact_secret_errors(errors, 0, pname)
         if not ok or errors:
             raise ValidationError(errors)
         return parsed

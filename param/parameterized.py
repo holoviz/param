@@ -2009,15 +2009,24 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             .. versionadded:: 2.3.0
         serializable : bool, optional
             Whether this parameter participates in dict-native serialization
-            (``to_dict`` / ``from_dict``) and safe JSON Schema generation
-            (``schema(safe=True)``). Set to ``False`` on runtime or internal
+            (``to_dict`` / ``from_dict``), safe JSON Schema generation
+            (``schema(safe=True)``) and ``serialize_parameters()`` without an
+            explicit ``subset``. Set to ``False`` on runtime or internal
             state parameters (such as data ports or caches) so they opt out
             declaratively. Default is ``True``.
+
+            .. versionadded:: 2.6.0
         secret : bool, optional
             Whether this parameter holds sensitive data (such as API keys or
-            passwords). Secret parameters are redacted (or delegated to a
-            ``secret_handler`` hook) on ``to_dict()`` and emit
-            ``writeOnly: true`` in safe JSON Schemas. Default is ``False``.
+            passwords). Secret values are redacted to ``'***'`` by
+            ``to_dict()`` (unless a ``secret_handler`` is given) and by the
+            JSON ``serialize_parameters()`` / ``serialize_value()``; a
+            ``'***'`` fed back to ``from_dict()`` keeps the current value.
+            Secret parameters emit ``writeOnly: true`` and no ``default`` in
+            safe JSON Schemas, and validation errors never include their
+            value. Default is ``False``.
+
+            .. versionadded:: 2.6.0
 
         Examples
         --------
@@ -4322,7 +4331,8 @@ class Parameters:
             parameters with ``serializable=True`` are included. Default is ``None``.
         exclude_defaults : bool, optional
             If ``True``, omit parameters whose current value equals their
-            default (and auto-generated ``name`` values). Default is ``False``.
+            default. Auto-generated instance names (``'P00002'``) are always
+            omitted. Default is ``False``.
         registry : Mapping[str, type[Parameterized]], optional
             Explicit closed mapping from string type tags to allowed nested
             :class:`Parameterized` subclasses. Default is ``None``.
@@ -4382,7 +4392,10 @@ class Parameters:
             When ``True`` (the default), perform no filesystem or network I/O,
             no arbitrary imports or class instantiation, refuse unsafe
             parameter types, and resolve nested :class:`Parameterized` configs
-            strictly through ``registry``. Default is ``True``.
+            strictly through ``registry``. ``safe=False`` re-enables the
+            legacy ``Parameter.deserialize`` path, which for ``DataFrame`` and
+            ``Array`` reads files or URLs given as strings; only use it with
+            trusted data. Default is ``True``.
         subset : Iterable[str], optional
             Restrict accepted parameter names to this subset. Default is ``None``.
         registry : Mapping[str, type[Parameterized]], optional
@@ -4399,12 +4412,23 @@ class Parameters:
         secret_resolver : callable, optional
             Hook called as ``secret_resolver(name, value, parameter)`` for
             ``secret=True`` parameters present in ``data`` before validation.
+            A secret value that is (or resolves to) the ``'***'`` redaction
+            marker emitted by ``to_dict()`` is skipped, so the current value
+            (or the default) is kept.
 
         Returns
         -------
         Parameterized
             The newly constructed instance (when called on a class) or the
             updated instance (when called on an instance).
+
+        Raises
+        ------
+        ValidationError
+            If any field is invalid; nothing is modified in that case.
+        UnsafeserializableException
+            If ``safe=True`` and the class has a ``serializable=True``
+            parameter of an unsafe type. Raised before any field is checked.
         """
         return serializer.DictSerialization.from_dict(
             self_.self_or_cls,
@@ -4440,6 +4464,11 @@ class Parameters:
         When called with default arguments (``schema()``) or ``mode='json'``,
         this preserves the legacy flat per-parameter mapping from
         :class:`~param.serializer.JSONSerialization`.
+
+        .. versionchanged:: 2.6.0
+            ``schema(safe=True)`` now returns a Draft 2020-12 object schema
+            instead of the flat per-parameter mapping; pass ``mode='json'``
+            to get the previous output.
 
         Parameters
         ----------

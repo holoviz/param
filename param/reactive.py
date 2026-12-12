@@ -660,6 +660,13 @@ class reactive_ops:
     >>> condition = p.param.a.rx.and_(True)
     >>> piped = p.param.a.rx.pipe(lambda x: x * 2)
 
+    Introspect the expression's upstream parameters, e.g. to find widgets
+    or owners driving it:
+
+    >>> expr = p.param.a.rx() + 1
+    >>> expr.rx.dependencies == (p.param.a,)
+    True
+
     """
 
     def __init__(self, reactive):
@@ -683,6 +690,17 @@ class reactive_ops:
                 return exc
             return value if isinstance(value, ReactiveError) else None
         return None
+
+    @property
+    def dependencies(self) -> tuple[Parameter, ...]:
+        """
+        The parameters this expression depends on, flattened across all
+        upstream nodes, references and bound functions, in the same order
+        as ``resolve_ref(expr)``. Read-only; a fresh tuple per access.
+
+        .. versionadded:: 2.5.0
+        """
+        return tuple(self._as_rx()._params)
 
     @property
     def label(self) -> str | None:

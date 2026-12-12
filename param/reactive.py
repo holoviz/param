@@ -117,7 +117,7 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence,
+    _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence, _param_batch,
     Event as _Event,
 )
 from .parameters import Boolean, Event, String
@@ -181,6 +181,37 @@ class GenWrapper(Parameterized):
     """Helper class to allow streaming from generator functions."""
 
     object: t.Any = Parameter(allow_refs=True)
+
+
+class RedefineHandle:
+    """
+    Registration returned by ``rx.on_redefine``; call `unregister()` to
+    stop receiving notifications. Idempotent.
+
+    .. versionadded:: 2.5.0
+    """
+
+    __slots__ = ('_callback', '_node', '__weakref__')
+
+    def __init__(self, node: 'rx', callback: Callable[['rx'], t.Any]):
+        self._node: weakref.ref | None = weakref.ref(node)
+        # A strong ref to a bound method would keep its owner (often a
+        # widget or plot holding the node) alive for the node's lifetime.
+        self._callback: Callable[[], Callable[['rx'], t.Any] | None]
+        if inspect.ismethod(callback):
+            self._callback = weakref.WeakMethod(callback)
+        else:
+            self._callback = lambda: callback
+
+    def unregister(self) -> None:
+        """Stop calling the callback on structure changes."""
+        node = self._node() if self._node is not None else None
+        self._node = None
+        if node is not None and node._redefine_handles:
+            try:
+                node._redefine_handles.remove(self)
+            except ValueError:
+                pass
 
 
 class _HeldValue:
@@ -701,6 +732,30 @@ class reactive_ops:
         .. versionadded:: 2.5.0
         """
         return tuple(self._as_rx()._params)
+
+    def on_redefine(self, callback: Callable[['rx'], t.Any]) -> RedefineHandle:
+        """
+        Register ``callback(node)`` to run when the structure of this
+        expression, or of anything upstream of it, changes (e.g. through a
+        redefinition), not when a value changes. Inside a `param.batch()`
+        it runs once, at the end of the batch.
+
+        Bound methods are held weakly and dropped once their owner is
+        collected; other callables are held strongly.
+
+        Returns
+        -------
+        RedefineHandle
+            Call ``handle.unregister()`` to remove the callback.
+
+        .. versionadded:: 2.5.0
+        """
+        node = self._as_rx()
+        handle = RedefineHandle(node, callback)
+        if node._redefine_handles is None:
+            node._redefine_handles = []
+        node._redefine_handles.append(handle)
+        return handle
 
     @property
     def label(self) -> str | None:
@@ -2940,6 +2995,8 @@ class rx:
     # Watchers registered through `.rx.watch()`; a reader like `_readers`.
     _watchers: list[Watcher] | None = None
 
+    _redefine_handles: list[RedefineHandle] | None = None
+
     _disposed: bool = False
 
     # `__eq__` builds an expression, not a bool, so it can't disagree with a
@@ -3858,6 +3915,30 @@ class rx:
             for owner, name in self._ref_capable_params:
                 _watch_ref_change(owner, name, self._notify_graph_change)
         _register_weak_listener(watchers, callback)
+
+    def _notify_structure_change(self) -> None:
+        """
+        Call the `on_redefine` callbacks of this node and everything
+        downstream of it, once per node; inside a `param.batch()` the calls
+        are deferred to its end and coalesced across notifications.
+        """
+        current = _param_batch.get()
+        for node in self._downstream():
+            if not node._redefine_handles:
+                continue
+            if current is not None and not current.closed:
+                # The closure keeps the node alive until the batch drains.
+                current.deferred[('rx.on_redefine', id(node))] = node._fire_redefine
+            else:
+                node._fire_redefine()
+
+    def _fire_redefine(self) -> None:
+        for handle in tuple(self._redefine_handles or ()):
+            callback = handle._callback()
+            if callback is None:
+                handle.unregister()
+            elif handle._node is not None:
+                callback(self)
 
     def _notify_graph_change(self) -> None:
         """Notify targets registered through `_watch_graph_change`."""

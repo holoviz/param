@@ -597,12 +597,15 @@ class _Batch:
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'recent')
+    __slots__ = ('touched', 'closed', 'recent', 'deferred')
 
     def __init__(self):
         self.touched: dict[t.Any, None] = {}
         self.closed = False
         self.recent: list[t.Any] | None = None
+        # Callables keyed by identity so each runs once per transaction,
+        # after the watchers (used by `rx.on_redefine`).
+        self.deferred: dict[t.Any, Callable[[], None]] = {}
 
 
 # The transaction active in this context, or None. A ContextVar rather
@@ -899,7 +902,7 @@ def batch() -> Generator[None, None, None]:
             # watcher's own side effects are also captured by
             # `_is_batched` rather than firing live; keep draining until
             # a pass adds nothing new.
-            while current.touched:
+            while current.touched or current.deferred:
                 touched = list(current.touched)
                 current.touched.clear()
                 try:
@@ -907,6 +910,16 @@ def batch() -> Generator[None, None, None]:
                 except Exception as exc:
                     if flush_error is None:
                         flush_error = exc
+                if current.touched:
+                    continue
+                deferred = list(current.deferred.values())
+                current.deferred.clear()
+                for fn in deferred:
+                    try:
+                        fn()
+                    except Exception as exc:
+                        if flush_error is None:
+                            flush_error = exc
             current.closed = True
         _param_batch.reset(token)
         try:

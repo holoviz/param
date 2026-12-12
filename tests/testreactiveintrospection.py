@@ -1,4 +1,5 @@
 """Public introspection and structure-change hooks on the ``.rx`` accessor."""
+import gc
 
 import param
 import pytest
@@ -79,3 +80,83 @@ def test_dependencies_where(p):
     # `_params` (and so `dependencies`) reports instead of `b` itself.
     deps = _check(cond.rx.where(p.param.b, 0))
     assert p.param.a in deps
+
+
+def test_on_redefine_fires_for_node_and_downstream(p):
+    root = p.param.a.rx()
+    child = root + 1
+    grandchild = child * 2
+    calls = []
+    root.rx.on_redefine(calls.append)
+    grandchild.rx.on_redefine(calls.append)
+    child._notify_structure_change()
+    assert calls == [grandchild]
+    root._notify_structure_change()
+    assert calls[0] is grandchild and sorted(map(id, calls[1:])) == sorted([id(root), id(grandchild)])
+
+
+def test_on_redefine_not_on_value_change(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+    expr.rx.on_redefine(calls.append)
+    p.a = 5
+    assert expr.rx.value == 6
+    assert calls == []
+
+
+def test_on_redefine_once_per_batch(p):
+    root = p.param.a.rx()
+    expr = root + p.param.b.rx()
+    calls = []
+    expr.rx.on_redefine(calls.append)
+    with param.batch():
+        root._notify_structure_change()
+        expr._notify_structure_change()
+        root._notify_structure_change()
+        assert calls == []
+    assert calls == [expr]
+
+
+def test_on_redefine_unregister(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+    handle = expr.rx.on_redefine(calls.append)
+    expr._notify_structure_change()
+    handle.unregister()
+    handle.unregister()
+    expr._notify_structure_change()
+    assert calls == [expr]
+
+
+def test_on_redefine_bound_method_held_weakly(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+
+    class Listener:
+        def cb(self, node):
+            calls.append(node)
+
+    listener = Listener()
+    expr.rx.on_redefine(listener.cb)
+    expr._notify_structure_change()
+    assert calls == [expr]
+    del listener
+    gc.collect()
+    expr._notify_structure_change()
+    assert calls == [expr]
+    assert not expr._redefine_handles
+
+
+def test_on_redefine_plain_function_held_strongly(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+
+    def make():
+        def cb(node):
+            calls.append(node)
+        return cb
+
+    expr.rx.on_redefine(make())
+    gc.collect()
+    expr._notify_structure_change()
+    assert calls == [expr]

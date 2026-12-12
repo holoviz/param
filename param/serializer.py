@@ -425,7 +425,7 @@ class JSONSerialization(Serialization):
                        'serialization due to unserializable type in objects')
                 raise UnsafeserializableException(msg)
             return {}
-        if p.secret or not p.check_on_set:
+        if p.secret:
             return {}
         return {'anyOf': allowed_types, 'enum': list(p.objects)}
 
@@ -441,7 +441,7 @@ class JSONSerialization(Serialization):
                        'serialization due to unserializable type in objects')
                 raise UnsafeserializableException(msg)
             return {}
-        if p.secret or not p.check_on_set:
+        if p.secret:
             return {}
         return {'anyOf': allowed_types, 'enum': list(objs)}
 
@@ -457,7 +457,7 @@ class JSONSerialization(Serialization):
             if type(obj) not in cls.json_schema_literal_types:
                 msg = 'ListSelector cannot serialize type %s' % type(obj)
                 raise UnserializableException(msg)
-        if p.secret or not p.check_on_set:
+        if p.secret:
             return {'type': 'array'}
         return {'type': 'array', 'items': {'enum': list(p.objects)}}
 
@@ -1555,34 +1555,9 @@ class DictSerialization(Serialization):
             for elem in raw_list
         ]
 
-        # If every position matches its existing element's serialized state,
-        # the list is unchanged (e.g. a sibling field on the parent changed).
-        all_match = True
-        for i, elem in enumerate(raw_list):
-            ex = existing_list[i]
-            if isinstance(elem, Mapping) and isinstance(ex, Parameterized):
-                if target_classes[i] is not type(ex) or not cls._matches_existing_item_serialized(
-                    ex,
-                    elem,
-                    safe=safe,
-                    registry=registry,
-                    reverse_registry=reverse_registry,
-                    type_key=type_key,
-                ):
-                    all_match = False
-                    break
-            elif isinstance(ex, Parameterized):
-                all_match = False
-                break
-            elif elem != ex:
-                all_match = False
-                break
-
-        if all_match:
-            return [ex if isinstance(ex, Parameterized) else None for ex in existing_list]
-
-        # Otherwise only allow positional matching for a class that appears
-        # uniquely in both the existing and incoming lists at the same index.
+        # Allow positional matching when a class appears uniquely in both
+        # lists at the same index, or when an element matches its existing
+        # serialized state at the same index.
         existing_counts: dict[type[Parameterized], int] = {}
         for ex in existing_list:
             if isinstance(ex, Parameterized):
@@ -1593,14 +1568,24 @@ class DictSerialization(Serialization):
                 incoming_counts[tcls] = incoming_counts.get(tcls, 0) + 1
 
         candidates: list[Parameterized | None] = [None] * n
-        for i in range(n):
+        for i, elem in enumerate(raw_list):
             ex = existing_list[i]
             tcls = target_classes[i]
+            if not isinstance(ex, Parameterized) or tcls is not type(ex):
+                continue
             if (
-                isinstance(ex, Parameterized)
-                and tcls is type(ex)
-                and existing_counts.get(tcls, 0) == 1
+                existing_counts.get(tcls, 0) == 1
                 and incoming_counts.get(tcls, 0) == 1
+            ) or (
+                isinstance(elem, Mapping)
+                and cls._matches_existing_item_serialized(
+                    ex,
+                    elem,
+                    safe=safe,
+                    registry=registry,
+                    reverse_registry=reverse_registry,
+                    type_key=type_key,
+                )
             ):
                 candidates[i] = ex
         return candidates
@@ -2422,26 +2407,30 @@ class DictSerialization(Serialization):
 
         if not isinstance(pobj, type):
             if deserialized:
+                sensitive_err: ValidationError | None = None
                 try:
                     t.cast('t.Any', pobj).param.update(deserialized)
                 except (ValueError, TypeError) as exc:
                     if has_sensitive:
-                        raise ValidationError(
+                        sensitive_err = ValidationError(
                             [{
                                 'loc': (),
                                 'reason': f'Failed to update {target_cls.__name__} ({type(exc).__name__}).',
                                 'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
                             }],
                             cls_name=target_cls.__name__,
-                        ) from None
-                    raise ValidationError(
-                        [{
-                            'loc': (),
-                            'reason': str(exc),
-                            'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                        }],
-                        cls_name=target_cls.__name__,
-                    ) from exc
+                        )
+                    else:
+                        raise ValidationError(
+                            [{
+                                'loc': (),
+                                'reason': str(exc),
+                                'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
+                            }],
+                            cls_name=target_cls.__name__,
+                        ) from exc
+                if sensitive_err is not None:
+                    raise sensitive_err
             if preserved:
                 priv = t.cast('t.Any', pobj)._param__private
                 if priv.unknown_values is None:
@@ -2450,26 +2439,31 @@ class DictSerialization(Serialization):
                     priv.unknown_values.update(preserved)
             return pobj
 
+        sensitive_err = None
+        instance: t.Any = None
         try:
             instance = target_cls(**deserialized)
         except (ValueError, TypeError) as exc:
             if has_sensitive:
-                raise ValidationError(
+                sensitive_err = ValidationError(
                     [{
                         'loc': (),
                         'reason': f'Failed to construct {target_cls.__name__} ({type(exc).__name__}).',
                         'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
                     }],
                     cls_name=target_cls.__name__,
-                ) from None
-            raise ValidationError(
-                [{
-                    'loc': (),
-                    'reason': str(exc),
-                    'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
-                }],
-                cls_name=target_cls.__name__,
-            ) from exc
+                )
+            else:
+                raise ValidationError(
+                    [{
+                        'loc': (),
+                        'reason': str(exc),
+                        'code': 'type_error' if isinstance(exc, TypeError) else 'value_error',
+                    }],
+                    cls_name=target_cls.__name__,
+                ) from exc
+        if sensitive_err is not None:
+            raise sensitive_err
 
         if preserved:
             instance._param__private.unknown_values = dict(preserved)

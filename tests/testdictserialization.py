@@ -1351,11 +1351,11 @@ class TestSelectorMetadataAndSchema:
 
         legacy_schema = SelSchema.param.schema(mode='json')
         assert legacy_schema['closed_pub']['enum'] == ['a', 'b']
-        assert 'enum' not in legacy_schema['open_pub']
+        assert legacy_schema['open_pub']['enum'] == ['a', 'b']
         assert 'enum' not in legacy_schema['closed_secret']
         assert 'enum' not in legacy_schema['open_secret']
         assert 'enum' not in legacy_schema['obj_secret']
-        assert 'items' not in legacy_schema['list_open']
+        assert legacy_schema['list_open']['items'] == {'enum': ['x', 'y']}
         assert 'items' not in legacy_schema['list_secret']
         assert 'LIVE-CRED' not in json.dumps(legacy_schema)
         assert 's1' not in json.dumps(legacy_schema)
@@ -1401,7 +1401,7 @@ class TestSecretDiagnostics:
 
         assert caught is not None
         assert caught.__cause__ is None
-        assert caught.__suppress_context__ is True
+        assert caught.__context__ is None
         assert synthetic not in str(caught)
         assert synthetic not in repr(caught.errors)
         assert synthetic not in formatted_tb
@@ -1426,7 +1426,7 @@ class TestSecretDiagnostics:
 
         assert caught is not None
         assert caught.__cause__ is None
-        assert caught.__suppress_context__ is True
+        assert caught.__context__ is None
         assert synthetic not in str(caught)
         assert synthetic not in repr(caught.errors)
         assert synthetic not in formatted_tb
@@ -1461,7 +1461,7 @@ class TestSecretDiagnostics:
 
         assert caught is not None
         assert caught.__cause__ is None
-        assert caught.__suppress_context__ is True
+        assert caught.__context__ is None
         assert synthetic not in str(caught)
         assert synthetic not in repr(caught.errors)
         assert synthetic not in formatted_tb
@@ -1596,6 +1596,31 @@ class TestNestedRedactedUpdates:
             registry=reg,
         )
         assert [(c.host, c.token) for c in p.children] == [('us', 'new-us'), ('eu', 'new-eu')]
+
+    def test_nested_list_partial_edit_only_reports_changed_redacted_item(self):
+        class Tok(param.Parameterized):
+            x = param.Integer(default=0)
+            token = param.String(default='', secret=True)
+
+        class Holder(param.Parameterized):
+            items = param.List(default=[], item_type=Tok)
+
+        reg = {'tok': Tok}
+        h = Holder(items=[Tok(token='L1', x=1), Tok(token='L2', x=5)])
+
+        # Changing items[0].x while leaving items[1] unchanged only flags items[0].token
+        d = h.param.to_dict(registry=reg)
+        d['items'][0]['x'] = 9
+        with pytest.raises(param.ValidationError) as excinfo:
+            h.param.from_dict(d, registry=reg)
+        assert [e['loc'] for e in excinfo.value.errors] == [('items', 0, 'token')]
+        assert excinfo.value.errors[0]['code'] == 'secret_error'
+        assert [(it.x, it.token) for it in h.items] == [(1, 'L1'), (5, 'L2')]
+
+        # Updating items[0] with an explicit token preserves unchanged items[1]'s secret
+        d['items'][0]['token'] = 'L1-new'
+        h.param.from_dict(d, registry=reg)
+        assert [(it.x, it.token) for it in h.items] == [(9, 'L1-new'), (5, 'L2')]
 
 
 class TestLegacyPickleMigration:

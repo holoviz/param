@@ -341,3 +341,17 @@ class TestJSONSchema(unittest.TestCase):
         for param_name in test.conditionally_unsafe:
             with self.assertRaisesRegex(param.serializer.UnsafeserializableException,''):
                 test.param.schema(safe=True, subset=[param_name], mode='json')
+
+    def test_open_non_secret_selector_keeps_enum_in_legacy_json_schema(self):
+        class OpenSelectors(param.Parameterized):
+            sel = param.Selector(default='a', objects=['a', 'b'], check_on_set=False)
+            obj_sel = param.ObjectSelector(default='a', objects=['a', 'b'], check_on_set=False)
+            list_sel = param.ListSelector(default=['x'], objects=['x', 'y'], check_on_set=False)
+
+        for schema in (
+            OpenSelectors.param.schema(),
+            OpenSelectors.param.schema(safe=True, mode='json'),
+        ):
+            self.assertEqual(schema['sel']['enum'], ['a', 'b'])
+            self.assertEqual(schema['obj_sel']['enum'], ['a', 'b'])
+            self.assertEqual(schema['list_sel']['items'], {'enum': ['x', 'y']})

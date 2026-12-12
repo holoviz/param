@@ -804,6 +804,14 @@ def batch() -> Generator[None, None, None]:
             error = flush_error = None
 
 
+# Objects whose constant parameters may be set in this context (see
+# `edit_constant`), keyed by id; each value is a cell holding the object
+# while its block is open. Replaced, never mutated in place.
+_constant_edits: contextvars.ContextVar[dict[int, list]] = contextvars.ContextVar(
+    'param_constant_edits', default={}
+)
+
+
 @contextmanager
 def _syncing(parameterized, parameters):
     old = parameterized._param__private.syncing
@@ -817,18 +825,21 @@ def _syncing(parameterized, parameters):
 @contextmanager
 def edit_constant(parameterized: Parameterized) -> Generator[None, None, None]:
     """
-    Context manager to temporarily set parameters on a Parameterized object
-    to ``constant=False`` to allow editing them.
+    Context manager to temporarily allow editing the constant parameters of
+    a Parameterized object.
 
-    The ``edit_constant`` context manager allows temporarily disabling the ``constant``
-    property of all parameters on the given :class:`Parameterized` object, enabling them
-    to be modified. Once the context exits, the original ``constant`` states are restored.
+    Inside the ``edit_constant`` block, the constant parameters of the given
+    :class:`Parameterized` object can be set as if they were not constant.
+    The ``constant`` attribute of the parameters is left untouched, and the
+    exemption only applies to the given object, in the current thread or
+    asyncio task; other instances and concurrent code still see the
+    parameters as constant.
 
     Parameters
     ----------
     parameterized : Parameterized
-        The :class:`Parameterized` object whose parameters will have their ``constant``
-        property temporarily disabled.
+        The :class:`Parameterized` object whose constant parameters may be
+        modified inside the block.
 
     Yields
     ------
@@ -849,24 +860,26 @@ def edit_constant(parameterized: Parameterized) -> Generator[None, None, None]:
     >>> p.constant_param
     20
     """
-    kls_params = parameterized.param.objects(instance=False)
-    inst_params = parameterized._param__private.params
-    init_inst_params = list(inst_params)
-    updated = []
-    for pname, pobj in (kls_params | inst_params).items():
-        if pobj.constant:
-            pobj.constant = False
-            updated.append(pname)
+    # Entries are copied into contexts created inside the block (tasks,
+    # threads on free-threaded builds); emptying the cell on exit stops
+    # them from outliving it. Only this block's own entry is removed, so
+    # blocks on different objects may exit in any order.
+    key = id(parameterized)
+    edits = _constant_edits.get()
+    outer = edits.get(key)
+    cell = [parameterized]
+    _constant_edits.set({**edits, key: cell})
     try:
         yield
     finally:
-        for pname in updated:
-            # Some operations trigger a parameter instantiation (copy),
-            # we ensure both the class and instance parameters are reset.
-            if pname in kls_params and pname not in init_inst_params:
-                type(parameterized).param[pname].constant = True
-            if pname in inst_params:
-                parameterized.param[pname].constant = True
+        cell.clear()
+        edits = dict(_constant_edits.get())
+        if edits.get(key) is cell:
+            if outer:
+                edits[key] = outer
+            else:
+                del edits[key]
+            _constant_edits.set(edits)
 
 
 @contextmanager
@@ -2410,7 +2423,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             _old = NotImplemented
             # obj can be None if __set__ is called for a Parameterized class
             readonly = self.readonly
-            if self.constant or readonly:
+            constant = self.constant
+            if constant and obj is not None and _constant_edits.get().get(id(obj)):
+                constant = False
+            if constant or readonly:
                 if readonly:
                     raise TypeError("Read-only parameter '%s' cannot be modified" % name)
                 elif obj is None:

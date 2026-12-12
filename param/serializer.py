@@ -881,7 +881,10 @@ def _contains_secret_parameter(
 ) -> bool:
     """Return True if ``target_cls``, ``pobj``, or any nested Parameterized declares a secret."""
     from .parameterized import Parameterized
-    if any(p.secret for p in target_cls.param.objects('existing').values()):
+    from .parameters import ClassSelector, List as ParamList
+
+    target_params = target_cls.param.objects('existing')
+    if any(p.secret for p in target_params.values()):
         return True
 
     seen: set[int] = set()
@@ -895,14 +898,23 @@ def _contains_secret_parameter(
             params = obj.param.objects('existing')
             if any(p.secret for p in params.values()):
                 return True
-            for pname in params:
-                if _walk(getattr(obj, pname)):
+            for pname, p in params.items():
+                if isinstance(p, (ClassSelector, ParamList)) and _walk(
+                    obj.param.get_value_generator(pname, params)
+                ):
                     return True
         elif isinstance(obj, list):
             return any(_walk(item) for item in obj)
         return False
 
-    if not isinstance(pobj, type) and _walk(pobj):
+    if isinstance(pobj, type):
+        if any(
+            _walk(p.default)
+            for p in target_params.values()
+            if isinstance(p, (ClassSelector, ParamList))
+        ):
+            return True
+    elif _walk(pobj):
         return True
     return any(_walk(val) for val in deserialized.values())
 
@@ -2403,14 +2415,16 @@ class DictSerialization(Serialization):
             _existing_for_secrets=existing_for_secrets,
             _require_existing_for_redacted=require_existing_for_redacted,
         )
-        has_sensitive = _contains_secret_parameter(pobj, target_cls, deserialized) or secret_resolver is not None
-
         if not isinstance(pobj, type):
             if deserialized:
                 sensitive_err: ValidationError | None = None
                 try:
                     t.cast('t.Any', pobj).param.update(deserialized)
-                except (ValueError, TypeError) as exc:
+                except Exception as exc:
+                    has_sensitive = (
+                        secret_resolver is not None
+                        or _contains_secret_parameter(pobj, target_cls, deserialized)
+                    )
                     if has_sensitive:
                         sensitive_err = ValidationError(
                             [{
@@ -2420,7 +2434,7 @@ class DictSerialization(Serialization):
                             }],
                             cls_name=target_cls.__name__,
                         )
-                    else:
+                    elif isinstance(exc, (ValueError, TypeError)):
                         raise ValidationError(
                             [{
                                 'loc': (),
@@ -2429,6 +2443,8 @@ class DictSerialization(Serialization):
                             }],
                             cls_name=target_cls.__name__,
                         ) from exc
+                    else:
+                        raise
                 if sensitive_err is not None:
                     raise sensitive_err
             if preserved:
@@ -2443,7 +2459,11 @@ class DictSerialization(Serialization):
         instance: t.Any = None
         try:
             instance = target_cls(**deserialized)
-        except (ValueError, TypeError) as exc:
+        except Exception as exc:
+            has_sensitive = (
+                secret_resolver is not None
+                or _contains_secret_parameter(pobj, target_cls, deserialized)
+            )
             if has_sensitive:
                 sensitive_err = ValidationError(
                     [{
@@ -2453,7 +2473,7 @@ class DictSerialization(Serialization):
                     }],
                     cls_name=target_cls.__name__,
                 )
-            else:
+            elif isinstance(exc, (ValueError, TypeError)):
                 raise ValidationError(
                     [{
                         'loc': (),
@@ -2462,6 +2482,8 @@ class DictSerialization(Serialization):
                     }],
                     cls_name=target_cls.__name__,
                 ) from exc
+            else:
+                raise
         if sensitive_err is not None:
             raise sensitive_err
 

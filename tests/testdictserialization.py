@@ -9,6 +9,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
+import numbergen
 import param
 import pytest
 
@@ -1465,6 +1466,120 @@ class TestSecretDiagnostics:
         assert synthetic not in str(caught)
         assert synthetic not in repr(caught.errors)
         assert synthetic not in formatted_tb
+
+    @pytest.mark.parametrize('exc_cls', [RuntimeError, KeyError])
+    def test_constructor_non_value_error_with_secret_is_generic_and_unchained(self, exc_cls):
+        """Constructor errors beyond ValueError/TypeError must not leak resolved secrets."""
+        class RaisingCtor(param.Parameterized):
+            token = param.String(default='', secret=True)
+            host = param.String(default='localhost')
+
+            def __init__(self, **params):
+                super().__init__(**params)
+                if exc_cls is KeyError:
+                    raise KeyError(params['token'])
+                raise RuntimeError(f"cannot connect with {params['token']}")
+
+        synthetic = 'LEAKME-CTOR-999'
+        caught = None
+        try:
+            RaisingCtor.param.from_dict(
+                {'token': '${TOKEN}', 'host': 'db'},
+                secret_resolver=lambda name, val, p: synthetic,
+            )
+        except param.ValidationError as exc:
+            caught = exc
+
+        assert caught is not None
+        assert caught.__cause__ is None
+        assert caught.__context__ is None
+        assert caught.errors[0]['code'] == 'value_error'
+        assert exc_cls.__name__ in caught.errors[0]['reason']
+        formatted_tb = ''.join(traceback.format_exception(caught))
+        assert synthetic not in str(caught)
+        assert synthetic not in repr(caught.errors)
+        assert synthetic not in formatted_tb
+
+    @pytest.mark.parametrize('exc_cls', [RuntimeError, KeyError])
+    def test_instance_update_watcher_non_value_error_with_secret_is_generic_and_unchained(self, exc_cls):
+        """Watcher errors beyond ValueError/TypeError must not leak resolved secrets."""
+        class RaisingWatch(param.Parameterized):
+            token = param.String(default='', secret=True)
+
+            @param.depends('token', watch=True)
+            def _on_token(self):
+                if exc_cls is KeyError:
+                    raise KeyError(self.token)
+                raise RuntimeError(f'cannot connect with {self.token}')
+
+        obj = RaisingWatch()
+        synthetic = 'LEAKME-WATCH-888'
+        caught = None
+        try:
+            obj.param.from_dict({'token': synthetic})
+        except param.ValidationError as exc:
+            caught = exc
+
+        assert caught is not None
+        assert caught.__cause__ is None
+        assert caught.__context__ is None
+        assert caught.errors[0]['code'] == 'value_error'
+        assert exc_cls.__name__ in caught.errors[0]['reason']
+        formatted_tb = ''.join(traceback.format_exception(caught))
+        assert synthetic not in str(caught)
+        assert synthetic not in repr(caught.errors)
+        assert synthetic not in formatted_tb
+
+    @pytest.mark.parametrize('exc_cls', [RuntimeError, KeyError])
+    def test_non_sensitive_non_value_error_propagates_unchanged(self, exc_cls):
+        """Non-sensitive constructor/watcher errors outside ValueError/TypeError keep propagating."""
+        class PlainCtor(param.Parameterized):
+            a = param.Integer(default=1)
+
+            def __init__(self, **params):
+                super().__init__(**params)
+                raise exc_cls('plain failure')
+
+        class PlainWatch(param.Parameterized):
+            a = param.Integer(default=1)
+
+            @param.depends('a', watch=True)
+            def _on_a(self):
+                raise exc_cls('plain watch failure')
+
+        with pytest.raises(exc_cls):
+            PlainCtor.param.from_dict({'a': 2})
+
+        obj = PlainWatch()
+        with pytest.raises(exc_cls):
+            obj.param.from_dict({'a': 2})
+
+    def test_from_dict_instance_does_not_evaluate_dynamic_generator(self):
+        """from_dict on an instance must not evaluate Dynamic generators on unrelated params."""
+        calls: list[int] = []
+
+        class CountingGenerator(numbergen.NumberGenerator):
+            def __call__(self):
+                calls.append(1)
+                return float(len(calls))
+
+        class D(param.Parameterized):
+            a = param.Integer(default=1)
+            r = param.Number(default=CountingGenerator(), serializable=False)
+
+            @param.depends('a', watch=True)
+            def _check_a(self):
+                if self.a < 0:
+                    raise ValueError('a must be non-negative')
+
+        d = D()
+        d.param.from_dict({'a': 2})
+        assert d.a == 2
+        assert len(calls) == 0
+
+        with pytest.raises(param.ValidationError):
+            d.param.from_dict({'a': -1})
+        assert len(calls) == 0
 
 
 class TestMinimalExportsAndNestedPreservation:

@@ -4626,7 +4626,7 @@ class Parameters:
         return outputs
 
     def _spec_to_obj(
-        self_, spec: str, dynamic: bool = True, intermediate: bool = True
+        self_, spec: str | Parameter, dynamic: bool = True, intermediate: bool = True
     ) -> tuple[list[PInfo | MInfo], list[DInfo]]:
         """
         Resolve a dependency specification into lists of explicit
@@ -4652,6 +4652,13 @@ class Parameters:
         does not yet have a sub-object "b" we must watch for changes
         to "b" on sub-object "a" in case such a subobject is put in "b".
         """
+        if not isinstance(spec, (str, Parameter)) and hasattr(transform_reference(spec), '_dinfo'):
+            # A reference (rx expression, bound function) is watched through
+            # the parameters it depends on.
+            infos: list[PInfo | MInfo] = []
+            for ref_param in resolve_ref(spec):
+                infos += self_._spec_to_obj(ref_param, dynamic, intermediate)[0]
+            return infos, []
         if isinstance(spec, Parameter):
             inst = spec.owner if isinstance(spec.owner, Parameterized) else None
             cls = spec.owner if inst is None else type(inst)

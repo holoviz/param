@@ -2051,3 +2051,83 @@ class TestCustomParameterPolicy:
         inst = WithCustom.param.from_dict({'val': 2.5}, safe=False)
         assert inst.val == 2.5
         assert 2.5 in calls
+
+
+class TestJSONSchemaMapping:
+    """The Parameter <-> JSON Schema mapping in param._jsonschema, both directions."""
+
+    PARAMETERS = {
+        'boolean': (param.Boolean, dict(default=True, doc='A flag.')),
+        'integer': (param.Integer, dict(default=2, bounds=(0, 10), label='Count')),
+        'number': (param.Number, dict(default=0.5, bounds=(0, 1), inclusive_bounds=(False, True))),
+        'number_open': (param.Number, dict(default=None, allow_None=True)),
+        'string': (param.String, dict(default='ab', regex='^a')),
+        'date': (param.Date, dict(default=dt.datetime(2020, 1, 2, 3, 4))),
+        'calendar_date': (param.CalendarDate, dict(default=dt.date(2020, 1, 2))),
+        'date_range': (param.DateRange, dict(default=(dt.datetime(2020, 1, 1), dt.datetime(2020, 1, 2)))),
+        'calendar_date_range': (param.CalendarDateRange, dict(default=(dt.date(2020, 1, 1), dt.date(2020, 1, 2)))),
+        'range': (param.Range, dict(default=(0, 1), bounds=(0, 5))),
+        'numeric_tuple': (param.NumericTuple, dict(default=(1, 2, 3))),
+        'tuple': (param.Tuple, dict(default=('a', 1))),
+        'dict': (param.Dict, dict(default={'a': 1})),
+        'list': (param.List, dict(default=[1], item_type=int, bounds=(1, 3))),
+        'list_untyped': (param.List, dict(default=['a', 1])),
+        'selector': (param.Selector, dict(default='a', objects=['a', 'b'])),
+        'list_selector': (param.ListSelector, dict(default=['a'], objects=['a', 'b'])),
+        'secret': (param.String, dict(default='s', secret=True)),
+        'secret_number': (param.Number, dict(default=1.0, bounds=(0, 2), secret=True, allow_None=True)),
+        'readonly': (param.Integer, dict(default=1, readonly=True)),
+    }
+
+    @staticmethod
+    def _schema(ptype, kwargs):
+        cls = type('P', (param.Parameterized,), {'x': ptype(**kwargs)})
+        return cls.param.schema(safe=True)['properties']['x']
+
+    @pytest.mark.parametrize('key', list(PARAMETERS))
+    def test_schema_round_trip(self, key):
+        from param._jsonschema import parameter_from_schema
+
+        ptype, kwargs = self.PARAMETERS[key]
+        schema = self._schema(ptype, kwargs)
+        new_type, new_kwargs = parameter_from_schema(schema)
+        assert self._schema(new_type, new_kwargs) == schema
+        if key not in ('numeric_tuple',):
+            assert issubclass(new_type, ptype)
+        assert new_kwargs.get('secret', False) == kwargs.get('secret', False)
+
+    @pytest.mark.parametrize('schema', [
+        {'type': 'string', 'writeOnly': True},
+        {'type': 'string', 'format': 'password'},
+        {'anyOf': [{'type': 'integer'}, {'const': '***'}], 'writeOnly': True},
+    ])
+    def test_secret_keywords_map_to_secret(self, schema):
+        from param._jsonschema import parameter_from_schema
+
+        _, kwargs = parameter_from_schema(schema)
+        assert kwargs['secret'] is True
+
+    def test_inverse_keywords(self):
+        from param._jsonschema import parameter_from_schema
+
+        ptype, kwargs = parameter_from_schema({
+            'anyOf': [{'type': 'number', 'exclusiveMinimum': 0, 'maximum': 5, 'multipleOf': 0.5}, {'type': 'null'}],
+        })
+        assert ptype is param.Number
+        assert kwargs == {
+            'allow_None': True, 'bounds': (0, 5), 'inclusive_bounds': (False, True),
+            'step': 0.5, 'default': None,
+        }
+        assert parameter_from_schema({'const': 'x'}) == (param.Selector, {'objects': ['x']})
+        assert parameter_from_schema({'type': 'array', 'items': {'type': 'string'}, 'maxItems': 3}) == (
+            param.List, {'item_type': str, 'bounds': (0, 3)}
+        )
+
+    def test_dict_and_legacy_schemas_share_numeric_bounds(self):
+        class P(param.Parameterized):
+            x = param.Number(default=1, bounds=(0, 2), inclusive_bounds=(True, False))
+
+        legacy = P.param.schema()['x']
+        new = P.param.schema(safe=True)['properties']['x']
+        for key in ('minimum', 'exclusiveMaximum'):
+            assert legacy[key] == new[key]

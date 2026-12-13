@@ -1193,6 +1193,10 @@ class Magnitude(Number[_T]):
         )
 
 
+_ISO_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_ISO_DATETIME_RE = re.compile(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}')
+
+
 class Date(Number[_T]):
     """Date parameter of datetime or date type."""
 
@@ -1295,6 +1299,36 @@ class Date(Number[_T]):
             return None
         return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
 
+    @classmethod
+    def to_iso(cls, value: t.Any) -> str | None:
+        """Return an ISO-8601 string, keeping the date/datetime kind and any UTC offset."""
+        if value is None:
+            return None
+        if not isinstance(value, (dt.datetime, dt.date)):  # i.e np.datetime64
+            value = value.astype(dt.datetime)
+            if isinstance(value, int):  # datetime64[ns] converts to integer nanoseconds
+                value = dt.datetime.fromtimestamp(value / 1e9, tz=dt.timezone.utc).replace(tzinfo=None)
+        return value.isoformat()
+
+    @classmethod
+    def from_iso(cls, value: t.Any) -> dt.date | dt.datetime:
+        """Parse an extended ISO-8601 date or datetime string; date objects pass through."""
+        if isinstance(value, dt.date):
+            return value
+        if not isinstance(value, str):
+            raise TypeError(f'Expected an ISO-8601 date/datetime string, got {type(value).__name__}.')
+        # fromisoformat also accepts the compact and week forms on Python 3.11+.
+        if _ISO_DATE_RE.fullmatch(value):
+            return CalendarDate.from_iso(value)
+        if not _ISO_DATETIME_RE.match(value):
+            raise ValueError(
+                f'Invalid ISO-8601 datetime {value!r}: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS...].'
+            )
+        try:
+            return dt.datetime.fromisoformat(value)
+        except ValueError as e:
+            raise ValueError(f'Invalid ISO-8601 datetime {value!r}: {e}') from e
+
 
 class CalendarDate(Number[_T]):
     """Parameter specifically allowing dates (not datetimes)."""
@@ -1386,6 +1420,24 @@ class CalendarDate(Number[_T]):
         if value == 'null' or value is None:
             return None
         return dt.datetime.strptime(value, "%Y-%m-%d").date()
+
+    @classmethod
+    def to_iso(cls, value: dt.date | None) -> str | None:
+        return None if value is None else value.isoformat()
+
+    @classmethod
+    def from_iso(cls, value: t.Any) -> dt.date:
+        """Parse an extended ISO-8601 date string; date objects pass through."""
+        if type(value) is dt.date:
+            return value
+        if not isinstance(value, str):
+            raise TypeError(f'Expected an ISO-8601 date string (YYYY-MM-DD), got {type(value).__name__}.')
+        if not _ISO_DATE_RE.fullmatch(value):
+            raise ValueError(f'Invalid ISO-8601 date {value!r}: expected YYYY-MM-DD.')
+        try:
+            return dt.date.fromisoformat(value)
+        except ValueError as e:
+            raise ValueError(f'Invalid ISO-8601 date {value!r}: {e}') from e
 
 #-----------------------------------------------------------------------------
 # Boolean

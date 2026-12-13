@@ -1100,15 +1100,13 @@ class DictSerialization(Serialization):
             pobj, data, ctx, subset, existing_for_secrets, require_existing_for_redacted,
         )
         is_instance = not isinstance(pobj, type)
-        if is_instance and not deserialized:
-            instance = pobj
-        else:
+        instance: t.Any = pobj
+        if not is_instance or deserialized:
             action = 'update' if is_instance else 'construct'
             sensitive_err: ValidationError | None = None
             try:
                 if is_instance:
                     t.cast('t.Any', pobj).param.update(deserialized)
-                    instance = pobj
                 else:
                     instance = target_cls(**deserialized)
             except Exception as exc:
@@ -1160,7 +1158,7 @@ class DictSerialization(Serialization):
                 f"unknown must be one of 'error', 'ignore', or 'preserve', got {ctx.unknown!r}."
             )
         is_instance = not isinstance(pobj, type)
-        base_cls: type[Parameterized] = type(pobj) if is_instance else pobj  # type: ignore[assignment]
+        base_cls = t.cast('type[Parameterized]', type(pobj) if is_instance else pobj)
         if not isinstance(data, Mapping):
             raise ValidationError(
                 [{'loc': (), 'reason': f'Expected a mapping, got {type(data).__name__}.', 'code': 'type_error'}],
@@ -1491,7 +1489,7 @@ class DictSerialization(Serialization):
             # Under safe=True unregistered targets were refused up front.
             param_types, _ = _split_types(target_types)
             if len(param_types) == 1:
-                return param_types[0], None
+                return t.cast('type[Parameterized]', param_types[0]), None
             return None, ((), 'Cannot resolve nested Parameterized class without registry.', 'unregistered_type')
         type_key = ctx.type_key
         if type_key not in raw:
@@ -1523,8 +1521,8 @@ class DictSerialization(Serialization):
         require_tag: bool,
     ) -> Parameterized | None:
         target_cls, error = cls._nested_target(raw, target_types, ctx, require_tag)
-        if target_cls is None:
-            err_loc, reason, code = error  # type: ignore[misc]
+        if target_cls is None or error is not None:
+            err_loc, reason, code = error or ((), 'Cannot resolve nested Parameterized class.', 'type_error')
             _add_error(errors, (*loc, *err_loc), reason, code)
             return None
         data = {k: v for k, v in raw.items() if k != ctx.type_key or not ctx.matching(target_types)}

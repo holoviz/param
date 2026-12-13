@@ -254,6 +254,17 @@ def matches_type(value: t.Any, jtype: str) -> bool:
     return True
 
 
+_TYPE_PREDICATES: dict[str, Callable[[t.Any], bool]] = {
+    'boolean': lambda v: type(v) is bool,
+    'integer': lambda v: type(v) is int,
+    'number': lambda v: type(v) is int or type(v) is float,
+    'string': lambda v: type(v) is str,
+    'array': lambda v: type(v) is list,
+    'object': lambda v: type(v) is dict,
+    'null': lambda v: v is None,
+}
+
+
 def in_enum(value: t.Any, options: Iterable[t.Any]) -> bool:
     """JSON Schema ``enum`` membership, where ``True`` does not equal ``1``."""
     for option in options:
@@ -287,6 +298,12 @@ def check(schema: t.Mapping[str, t.Any], value: t.Any, loc: tuple[t.Any, ...] = 
         return [(loc, f'Expected {article} {jtype}, got {type(value).__name__}.', 'type_error')]
     items = schema.get('items')
     if isinstance(items, dict) and isinstance(value, (list, tuple)):
+        # Fast path for plain items of the exact built-in type, e.g. a long
+        # list of numbers or records; anything else takes the full check.
+        item_type = items.get('type')
+        if len(items) == 1 and type(item_type) is str and item_type in _TYPE_PREDICATES:
+            if all(map(_TYPE_PREDICATES[item_type], value)):
+                return []
         errors = []
         for i, item in enumerate(value):
             errors.extend(check(items, item, (*loc, i)))
@@ -440,11 +457,18 @@ def parameter_schema(
     ``nested`` builds the schema for the target types of a ``List.item_type``
     or ``ClassSelector.class_``, which may include Parameterized classes.
     """
-    builders = _builders()
-    for klass in type(p).__mro__:
-        if klass in builders:
-            return builders[klass](p, nested)
-    return None
+    ptype = type(p)
+    try:
+        builder = _BUILDER_BY_TYPE[ptype]
+    except KeyError:
+        builders = _builders()
+        builder = next((builders[k] for k in ptype.__mro__ if k in builders), None)
+        _BUILDER_BY_TYPE[ptype] = builder
+    return None if builder is None else builder(p, nested)
+
+
+# Parameter type -> the builder found along its MRO (None when it has none).
+_BUILDER_BY_TYPE: dict[type, Callable[[t.Any, t.Any], dict[str, t.Any]] | None] = {}
 
 
 def document_schema(

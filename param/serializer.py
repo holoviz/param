@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 
 from . import _jsonschema as _js
 from ._jsonschema import REDACTED
+from ._utils import Skip, _is_auto_name
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -288,9 +289,14 @@ def _json_encodable(value: t.Any) -> bool:
     return True
 
 
-def _is_rx(val: t.Any) -> bool:
+@functools.cache
+def _rx_type() -> type:
     from .reactive import rx
-    return isinstance(val, rx)
+    return rx
+
+
+def _is_rx(val: t.Any) -> bool:
+    return isinstance(val, _rx_type())
 
 
 def _coerce_numpy_scalar(val: t.Any) -> t.Any:
@@ -715,7 +721,7 @@ def _has_instance_policy(root: t.Any) -> bool:
 
 def _has_deferred(value: t.Any) -> bool:
     return isinstance(value, _Deferred) or (
-        type(value) is list and any(isinstance(v, _Deferred) for v in value)
+        type(value) is list and _Deferred in map(type, value)
     )
 
 
@@ -790,6 +796,10 @@ class _Context:
         return candidate
 
 
+# (serializer class, Parameter type, suffix) -> the hook found along the Parameter's MRO.
+_HOOKS: dict[tuple[type, type, str], Callable[..., t.Any]] = {}
+
+
 class DictSerialization(Serialization):
     """
     Safe, dict-native serializer and Draft 2020-12 JSON Schema generator for
@@ -821,11 +831,21 @@ class DictSerialization(Serialization):
     # Whether the Serialization interface methods below run in safe mode.
     _safe: t.ClassVar[bool] = True
 
+    # Whether unsafe output copies mutable values so callers cannot alias
+    # the live parameter values; not needed when the output is encoded at once.
+    _copy_unsafe: t.ClassVar[bool] = True
+
     @classmethod
     def _hook(cls, p: Parameter, suffix: str) -> Callable[..., t.Any]:
+        key = (cls, type(p), suffix)
+        try:
+            return _HOOKS[key]
+        except KeyError:
+            pass
         for klass in type(p).__mro__:
             method = getattr(cls, f'{klass.__name__.lower()}_{suffix}', None)
             if method is not None:
+                _HOOKS[key] = method
                 return method
         raise AttributeError(f'No {suffix} method for {type(p).__name__}.')
 
@@ -863,8 +883,6 @@ class DictSerialization(Serialization):
         subset: Iterable[str] | None = None,
         active_type_key: str | None = None,
     ) -> dict[str, t.Any]:
-        from ._utils import Skip, _is_auto_name
-
         target_cls = pobj if isinstance(pobj, type) else type(pobj)
         model_required: frozenset[str] = getattr(target_cls, '_model_required', frozenset())
         params = t.cast('t.Any', pobj).param
@@ -1014,7 +1032,7 @@ class DictSerialization(Serialization):
     def parameter_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
         out = p.serialize(value)
         if not ctx.safe:
-            return copy.deepcopy(out) if type(out) in (dict, list) else out
+            return copy.deepcopy(out) if cls._copy_unsafe and type(out) in (dict, list) else out
         out = _sanitize_primitive_to_dict(out, path)
         wire = _js.parameter_schema(p, _wire_types_schema)
         for loc, reason, _ in _js.check(wire or {}, out):
@@ -1284,7 +1302,6 @@ class DictSerialization(Serialization):
         Returns ``(target_cls, deserialized, preserved)`` or raises an
         aggregated :class:`ValidationError`.
         """
-        from ._utils import _is_auto_name
         from .parameterized import Comparator
 
         if ctx.unknown not in ('error', 'ignore', 'preserve'):
@@ -1496,13 +1513,14 @@ class DictSerialization(Serialization):
             raw = list(raw)
         wire = _js.parameter_schema(p, _wire_types_schema) or {}
         # The type of the value is checked before its contents and options.
-        issues = [] if 'enum' in wire else _js.check({k: v for k, v in wire.items() if k in ('type', 'anyOf')}, raw, loc)
+        typed = {} if 'enum' in wire else {k: v for k, v in wire.items() if k in ('type', 'anyOf')}
+        issues = _js.check(typed, raw, loc) if typed else []
         if not issues and ctx.safe:
             start = len(errors)
             raw = _validate_primitive_from_dict(raw, loc, errors, ctx.walk)
             if len(errors) > start:
                 return None
-        if not issues:
+        if not issues and (ctx.safe or len(typed) != len(wire)):
             issues = _js.check(wire, raw, loc)
         for err_loc, reason, code in issues:
             _add_error(errors, err_loc, reason, code)
@@ -1570,7 +1588,7 @@ class DictSerialization(Serialization):
         from .parameterized import Parameterized
         param_types, prim_types = _split_types(_js.type_tuple(p.item_type))
         if p.item_type is None or not param_types:
-            if isinstance(raw, list):
+            if isinstance(raw, list) and float in prim_types and int not in prim_types:
                 raw = [_int_to_float(v, prim_types) for v in raw]
             return cls.parameter_from_dict(p, raw, ctx, loc, errors, existing)
         if not isinstance(raw, list):
@@ -1757,7 +1775,6 @@ class DictSerialization(Serialization):
     def _matches_state(
         cls, state: tuple[dict[str, t.Any], dict[str, t.Any]], raw: Mapping[t.Any, t.Any], cls_name: str, ctx: _Context,
     ) -> bool:
-        from ._utils import _is_auto_name
         full, minimal = state
         incoming = {
             k: v for k, v in raw.items()
@@ -2105,6 +2122,7 @@ class _JSONValues(DictSerialization):
     """The dict core used by :class:`JSONSerialization`: unsafe, with the legacy date wire format."""
 
     _safe = False
+    _copy_unsafe = False
 
     @classmethod
     def date_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:

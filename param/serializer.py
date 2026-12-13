@@ -1061,6 +1061,8 @@ class DictSerialization(Serialization):
     def list_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
         from .parameterized import Parameterized
         if not ctx.safe:
+            if not any(issubclass(tp, Parameterized) for tp in set(map(type, value))):
+                return list(value)
             types = () if p.item_type is None else _js.type_tuple(p.item_type)
             return [cls._nested_to_dict(v, ctx, f'{path}[{i}]', types) if isinstance(v, Parameterized) else v
                     for i, v in enumerate(value)]

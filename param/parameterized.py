@@ -5955,16 +5955,21 @@ class ParameterizedMetaclass(type):
         slot_values: dict[str, t.Any] = {}
         slot_overridden = False
         private = mcs.__get_private()
+        # The classes in the hierarchy that define the parameter, looked up
+        # once rather than for every slot.
+        defining = [
+            scls.__dict__[param_name] for scls in supers
+            if scls.__dict__.get(param_name) is not None
+        ]
         for slot in slots.keys():
             # Search up the hierarchy until param.slot (which has to
             # be obtained using getattr(param,slot)) is not Undefined,
             # is a new value (using identity) or we run out of classes
             # to search.
-            for scls in supers:
-                # Class may not define parameter or slot might not be
-                # there because could be a more general type of Parameter
-                new_param = scls.__dict__.get(param_name)
-                if new_param is None or not hasattr(new_param, slot):
+            for new_param in defining:
+                # The slot might not be there because could be a more
+                # general type of Parameter
+                if not hasattr(new_param, slot):
                     continue
 
                 new_value = getattr(new_param, slot)

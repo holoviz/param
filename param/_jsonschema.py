@@ -254,14 +254,15 @@ def matches_type(value: t.Any, jtype: str) -> bool:
     return True
 
 
-_TYPE_PREDICATES: dict[str, Callable[[t.Any], bool]] = {
-    'boolean': lambda v: type(v) is bool,
-    'integer': lambda v: type(v) is int,
-    'number': lambda v: type(v) is int or type(v) is float,
-    'string': lambda v: type(v) is str,
-    'array': lambda v: type(v) is list,
-    'object': lambda v: type(v) is dict,
-    'null': lambda v: v is None,
+# The exact built-in types that always match a JSON Schema type.
+_EXACT_TYPES: dict[str, frozenset[type]] = {
+    'boolean': frozenset({bool}),
+    'integer': frozenset({int}),
+    'number': frozenset({int, float}),
+    'string': frozenset({str}),
+    'array': frozenset({list}),
+    'object': frozenset({dict}),
+    'null': frozenset({type(None)}),
 }
 
 
@@ -301,8 +302,8 @@ def check(schema: t.Mapping[str, t.Any], value: t.Any, loc: tuple[t.Any, ...] = 
         # Fast path for plain items of the exact built-in type, e.g. a long
         # list of numbers or records; anything else takes the full check.
         item_type = items.get('type')
-        if len(items) == 1 and type(item_type) is str and item_type in _TYPE_PREDICATES:
-            if all(map(_TYPE_PREDICATES[item_type], value)):
+        if len(items) == 1 and type(item_type) is str and item_type in _EXACT_TYPES:
+            if set(map(type, value)) <= _EXACT_TYPES[item_type]:
                 return []
         errors = []
         for i, item in enumerate(value):

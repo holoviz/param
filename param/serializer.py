@@ -240,6 +240,7 @@ class JSONSerialization(Serialization):
     def param_schema(
         cls, ptype: str, p: Parameter, safe: bool = False, subset: Iterable[str] | None = None
     ) -> dict[str, t.Any]:
+        """Return the schema of ``p``; ``ptype`` is kept for compatibility and ignored, the schema follows the Parameter's own type."""
         return _JSONValues.param_schema(ptype, p, safe=safe, subset=subset)
 
     @classmethod
@@ -946,12 +947,19 @@ class DictSerialization(Serialization):
         return cls._hook(p, 'to_dict')(p, value, ctx, path)
 
     @classmethod
-    def _nested_to_dict(cls, val: Parameterized, ctx: _Context, path: str) -> dict[str, t.Any]:
+    def _nested_to_dict(
+        cls, val: Parameterized, ctx: _Context, path: str, types: tuple[type, ...] = (),
+    ) -> dict[str, t.Any]:
         tag = ctx.reverse_registry.get(type(val))
         if ctx.safe and tag is None:
             raise UnsafeserializableException(
                 f"Nested Parameterized instance of {type(val).__name__!r} at {path!r} "
                 "is not in the closed registry."
+            )
+        if tag is None and not ctx.registry and not cls._untagged_target(val, types):
+            raise UnserializableException(
+                f"Nested Parameterized instance of {type(val).__name__!r} at {path!r} cannot be "
+                "written untagged: the loader could not resolve it back to the same class."
             )
         if id(val) in ctx.serializing:
             raise UnsafeserializableException(
@@ -971,12 +979,19 @@ class DictSerialization(Serialization):
             )
         return {ctx.type_key: tag, **nested}
 
+    @staticmethod
+    def _untagged_target(val: Parameterized, types: tuple[type, ...]) -> bool:
+        """Whether an untagged object is read back as exactly ``type(val)``."""
+        from .parameterized import Parameterized
+        param_types, _ = _split_types(types)
+        return len(param_types) == 1 and param_types[0] is not Parameterized and type(val) is param_types[0]
+
     @classmethod
     def _item_to_dict(cls, value: t.Any, types: tuple[type, ...], ctx: _Context, path: str) -> t.Any:
         """Serialize a ClassSelector value or List item, which may be a nested Parameterized."""
         from .parameterized import Parameterized
         if isinstance(value, Parameterized):
-            return cls._nested_to_dict(value, ctx, path)
+            return cls._nested_to_dict(value, ctx, path, types)
         if isinstance(value, dict) and ctx.type_key in value and ctx.mixes_dict(types):
             raise UnsafeserializableException(
                 f"Plain dict at {path!r} cannot contain discriminator key "
@@ -1023,7 +1038,8 @@ class DictSerialization(Serialization):
     def list_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
         from .parameterized import Parameterized
         if not ctx.safe:
-            return [cls._nested_to_dict(v, ctx, f'{path}[{i}]') if isinstance(v, Parameterized) else v
+            types = () if p.item_type is None else _js.type_tuple(p.item_type)
+            return [cls._nested_to_dict(v, ctx, f'{path}[{i}]', types) if isinstance(v, Parameterized) else v
                     for i, v in enumerate(value)]
         types = () if p.item_type is None else _js.type_tuple(p.item_type)
         return [cls._item_to_dict(v, types, ctx, f'{path}[{i}]') for i, v in enumerate(value)]
@@ -1032,7 +1048,10 @@ class DictSerialization(Serialization):
     def classselector_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
         from .parameterized import Parameterized
         if not ctx.safe:
-            return cls._nested_to_dict(value, ctx, path) if isinstance(value, Parameterized) else p.serialize(value)
+            return (
+                cls._nested_to_dict(value, ctx, path, _js.type_tuple(p.class_))
+                if isinstance(value, Parameterized) else p.serialize(value)
+            )
         return cls._item_to_dict(value, _js.type_tuple(p.class_), ctx, path)
 
     # Deserialization (dict -> Parameterized)
@@ -1942,12 +1961,10 @@ class DictSerialization(Serialization):
             from .parameterized import Parameterized
             param_types, _ = _split_types(target_types)
             # Without a registry the unsafe mode writes and reads a nested
-            # object untagged, as an instance of the declared class; the
-            # Parameterized base class says nothing about its fields.
-            declared = [
-                t.cast('type[Parameterized]', subcls) for subcls in param_types if subcls is not Parameterized
-            ]
-            if ctx.safe or not declared:
+            # object untagged, only for a single declared class other than
+            # Parameterized itself, which says nothing about its fields.
+            declared = [t.cast('type[Parameterized]', subcls) for subcls in param_types]
+            if ctx.safe or len(declared) != 1 or declared[0] is Parameterized:
                 return {'type': 'object'}
             matching = [(None, subcls) for subcls in declared]
         require_tag = force_require_tag or len(matching) > 1

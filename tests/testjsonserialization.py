@@ -31,9 +31,6 @@ except ModuleNotFoundError:
 
 np_skip = skipIf(np is None, "NumPy is not available")
 
-# The legacy schema (mode='json') is deprecated; test_legacy_schema_is_deprecated checks the warning.
-pytestmark = pytest.mark.filterwarnings("ignore:The legacy JSON schema:DeprecationWarning")
-
 try:
     import pandas as pd
     df1 = pd.DataFrame({'A':[1,2,3], 'B':[1.1,2.2,3.3]})
@@ -586,3 +583,55 @@ def test_dataframe_and_array_dict_schema_match_their_wire_format():
         P.param.schema(mode='dict', subset=['array'])
     with pytest.raises(UnsafeserializableException):
         P.param.schema(mode='dict', subset=['frame'])
+
+
+class _A(param.Parameterized):
+    x = param.Integer(default=1)
+
+
+class _SubA(_A):
+    pass
+
+
+class _SubZ(_A):
+    z = param.Integer(default=0)
+
+
+class _B(param.Parameterized):
+    y = param.Integer(default=0)
+
+
+class _Holder(param.Parameterized):
+    child = param.ClassSelector(class_=_A, default=None)
+    either = param.ClassSelector(class_=(_A, _B), default=None)
+    rec = param.ClassSelector(class_=param.Parameterized, default=None)
+    items = param.List(default=[], item_type=_A)
+
+
+def test_nested_exact_declared_class_round_trips_in_json_mode():
+    h = _Holder(child=_A(x=2), items=[_A(x=3)])
+    out = _Holder.param.deserialize_parameters(h.param.serialize_parameters())
+    assert type(out['child']) is _A and out['child'].x == 2
+    assert [type(i) for i in out['items']] == [_A]
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'child': _SubA(x=2)},
+    {'child': _SubZ(x=2, z=5)},
+    {'either': _A(x=2)},
+    {'rec': _A(x=4)},
+    {'items': [_SubA(x=2)]},
+])
+def test_nested_unresolvable_instance_is_refused_in_json_mode(kwargs):
+    h = _Holder(**kwargs)
+    with pytest.raises(param.serializer.UnserializableException):
+        h.param.serialize_parameters()
+    with pytest.raises(param.serializer.UnserializableException):
+        h.param.to_dict(safe=False)
+
+
+def test_nested_schema_describes_only_a_single_declared_class():
+    props = _Holder.param.schema(safe=False)['properties']
+    assert props['either']['anyOf'][0] == {'type': 'object'}
+    assert props['rec']['anyOf'][0] == {'type': 'object'}
+    assert 'properties' in props['child']['anyOf'][0]

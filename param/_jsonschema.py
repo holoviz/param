@@ -38,8 +38,6 @@ JSON_TYPES: dict[type, str] = {
 
 PYTHON_TYPES: dict[str, type] = {v: k for k, v in JSON_TYPES.items()}
 
-DATE_FORMATS: dict[str, type] = {'date': dt.date, 'date-time': dt.datetime}
-
 # datetime.isoformat() of a naive datetime has no offset, which RFC 3339
 # ``date-time`` rejects, so naive datetimes get their own pattern.
 NAIVE_DATETIME_PATTERN = (
@@ -55,7 +53,14 @@ DATE_OR_DATETIME: dict[str, t.Any] = {
     ]
 }
 
-NULL: dict[str, t.Any] = {'type': 'null'}
+
+
+def _null() -> dict[str, t.Any]:
+    return {'type': 'null'}
+
+
+def _is_null(schema: t.Any) -> bool:
+    return schema == {'type': 'null'}
 
 
 # Per-keyword helpers, both directions
@@ -78,16 +83,24 @@ def numeric_bounds(
 def numeric_bounds_from_schema(schema: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
     """Return the ``bounds``/``inclusive_bounds`` (and ``step``) keywords for a numeric schema."""
     kwargs: dict[str, t.Any] = {}
-    low = schema.get('minimum', schema.get('exclusiveMinimum'))
-    high = schema.get('maximum', schema.get('exclusiveMaximum'))
+    # Draft 2020-12 applies both forms of a bound independently, so the
+    # tighter one wins; on a tie the exclusive form is the tighter.
+    low, low_inclusive = _tighter_bound(schema.get('minimum'), schema.get('exclusiveMinimum'), max)
+    high, high_inclusive = _tighter_bound(schema.get('maximum'), schema.get('exclusiveMaximum'), min)
     if low is not None or high is not None:
         kwargs['bounds'] = (low, high)
-        kwargs['inclusive_bounds'] = (
-            'exclusiveMinimum' not in schema, 'exclusiveMaximum' not in schema
-        )
+        kwargs['inclusive_bounds'] = (low_inclusive, high_inclusive)
     if 'multipleOf' in schema:
         kwargs['step'] = schema['multipleOf']
     return kwargs
+
+
+def _tighter_bound(inclusive: t.Any, exclusive: t.Any, pick: Callable[[t.Any, t.Any], t.Any]) -> tuple[t.Any, bool]:
+    if exclusive is None:
+        return inclusive, True
+    if inclusive is None or exclusive == inclusive or pick(inclusive, exclusive) == exclusive:
+        return exclusive, False
+    return inclusive, True
 
 
 def fixed_length(schema: dict[str, t.Any], length: int | None) -> dict[str, t.Any]:
@@ -123,10 +136,10 @@ def nullable(schema: dict[str, t.Any]) -> dict[str, t.Any]:
     """Allow ``null`` in a schema (Parameter ``allow_None``)."""
     if 'anyOf' in schema and len(schema) == 1:
         options = list(schema['anyOf'])
-        if NULL not in options:
-            options.append(NULL)
+        if not any(_is_null(o) for o in options):
+            options.append(_null())
         return {'anyOf': options}
-    return {'anyOf': [schema, NULL]}
+    return {'anyOf': [schema, _null()]}
 
 
 def split_nullable(schema: t.Mapping[str, t.Any]) -> tuple[dict[str, t.Any], bool]:
@@ -136,7 +149,7 @@ def split_nullable(schema: t.Mapping[str, t.Any]) -> tuple[dict[str, t.Any], boo
     for key in ('anyOf', 'oneOf'):
         if key not in schema:
             continue
-        options = [o for o in schema[key] if o != NULL]
+        options = [o for o in schema[key] if not _is_null(o)]
         if len(options) < len(schema[key]):
             allow_None = True
             outer = {k: v for k, v in schema.items() if k != key}
@@ -149,8 +162,12 @@ def split_nullable(schema: t.Mapping[str, t.Any]) -> tuple[dict[str, t.Any], boo
     return schema, allow_None
 
 
-def secret(schema: dict[str, t.Any]) -> dict[str, t.Any]:
-    """Mark a secret: ``writeOnly`` and the redaction marker allowed, enum options hidden."""
+def allow_redacted(schema: dict[str, t.Any]) -> dict[str, t.Any]:
+    """
+    Also accept the ``'***'`` redaction marker that ``to_dict`` emits for a
+    secret. ``hide_options`` drops a secret's options and ``writeOnly`` is
+    added with the other annotations.
+    """
     if not schema or schema == {'type': 'string'}:
         return schema
     redacted = {'const': REDACTED}
@@ -175,7 +192,7 @@ def hide_options(schema: dict[str, t.Any]) -> dict[str, t.Any]:
 
 
 def split_secret(schema: t.Mapping[str, t.Any]) -> tuple[dict[str, t.Any], bool]:
-    """Inverse of ``secret``: also treats ``format: password`` as a secret."""
+    """Inverse of ``allow_redacted`` and ``writeOnly``; ``format: password`` is also a secret."""
     schema = dict(schema)
     is_secret = bool(schema.pop('writeOnly', False)) or schema.get('format') == 'password'
     if schema.get('format') == 'password':
@@ -335,13 +352,13 @@ def _selector(p, nested):
 def _list(p, nested):
     schema: dict[str, t.Any] = {'type': 'array'}
     if p.item_type is not None:
-        items = nested(_type_tuple(p.item_type))
+        items = nested(type_tuple(p.item_type))
         if items is not None:
             schema['items'] = items
     return length_bounds(schema, p.bounds)
 
 def _classselector(p, nested):
-    schema = nested(_type_tuple(p.class_))
+    schema = nested(type_tuple(p.class_))
     return {'type': 'object'} if schema is None else schema
 
 
@@ -360,7 +377,8 @@ def _builders() -> dict[type, Callable[[t.Any, t.Any], dict[str, t.Any]]]:
     }
 
 
-def _type_tuple(spec: t.Any) -> tuple[type, ...]:
+def type_tuple(spec: t.Any) -> tuple[type, ...]:
+    """``List.item_type`` or ``ClassSelector.class_`` as a tuple of types."""
     return spec if isinstance(spec, tuple) else (spec,)
 
 

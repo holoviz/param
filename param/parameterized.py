@@ -2010,7 +2010,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         serializable : bool, optional
             Whether this parameter participates in dict-native serialization
             (``to_dict`` / ``from_dict``), safe JSON Schema generation
-            (``schema(safe=True)``) and ``serialize_parameters()`` without an
+            (``schema(mode='dict')``) and ``serialize_parameters()`` without an
             explicit ``subset``. Set to ``False`` on runtime or internal
             state parameters (such as data ports or caches) so they opt out
             declaratively. Default is ``True``.
@@ -2023,8 +2023,9 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             JSON ``serialize_parameters()`` / ``serialize_value()``; a
             ``'***'`` fed back to ``from_dict()`` keeps the current value.
             Secret parameters emit ``writeOnly: true`` and no ``default`` in
-            safe JSON Schemas, and validation errors never include their
-            value. Default is ``False``.
+            dict-mode JSON Schemas, validation errors never include their
+            value, and a ``Selector`` with ``check_on_set=False`` does not add
+            a secret value to its options. Default is ``False``.
 
             .. versionadded:: 2.6.0
 
@@ -4460,7 +4461,12 @@ class Parameters:
         Raises
         ------
         ValidationError
-            If any field is invalid; nothing is modified in that case.
+            If any field is invalid, nothing is constructed or modified. If
+            every field is valid but the constructor or the update itself
+            fails (for example in a watcher), the error has code
+            ``'apply_error'`` and the instance's previous parameter values
+            are restored without notifying watchers again; side effects of
+            watchers that already ran are not undone.
         UnsafeserializableException
             If ``safe=True`` and the class has a ``serializable=True``
             parameter of an unsafe type. Raised before any field is checked.
@@ -4480,7 +4486,7 @@ class Parameters:
         self_,
         safe: bool | None = None,
         subset: Iterable[str] | None = None,
-        mode: str | None = None,
+        mode: str = 'json',
         *,
         registry: Mapping[str, type[Parameterized]] | None = None,
         type_key: str = 'type',
@@ -4489,35 +4495,29 @@ class Parameters:
         """
         Generate a schema for the parameters on this :class:`Parameterized` object.
 
-        When ``safe=True`` (without explicitly selecting ``mode='json'``) or
-        when ``mode='dict'``, this emits a full Draft 2020-12 JSON Schema
-        document describing the serializable parameters, including ``anyOf``
-        for nullable parameters, bounds, ``enum``, ``items``, nested
-        ``properties``/``required``, ``default``, ``title``, ``description``,
-        and ``writeOnly`` for ``secret=True`` parameters.
-
-        When called with default arguments (``schema()``) or ``mode='json'``,
-        this preserves the legacy flat per-parameter mapping from
+        With the default ``mode='json'`` this returns the flat mapping of
+        parameter names to per-parameter schemas from
         :class:`~param.serializer.JSONSerialization`.
 
-        .. versionchanged:: 2.6.0
-            ``schema(safe=True)`` now returns a Draft 2020-12 object schema
-            instead of the flat per-parameter mapping; pass ``mode='json'``
-            to get the previous output.
+        With ``mode='dict'`` this returns a full Draft 2020-12 JSON Schema
+        document for the serializable parameters, as accepted by
+        :meth:`from_dict` and produced by :meth:`to_dict`: ``anyOf`` for
+        nullable parameters, bounds, ``enum``, ``items``, nested
+        ``properties``/``required``, ``default``, ``title``, ``description``,
+        and ``writeOnly`` for ``secret=True`` parameters.
 
         Parameters
         ----------
         safe : bool, optional
-            If ``True``, emit a Draft 2020-12 JSON Schema (when ``mode`` is
-            omitted or ``'dict'``) and refuse unsafe ``serializable=True``
-            parameters. Default is ``False`` for ``mode='json'`` and ``True``
-            for ``mode='dict'``.
+            If ``True``, refuse parameters whose values are not guaranteed to
+            be safely serializable. Default is ``False`` for ``mode='json'``
+            and ``True`` for ``mode='dict'``.
         subset : Iterable[str], optional
             An iterable of parameter names to include in the schema. If None, all
             parameters will be included. Default is ``None``.
         mode : str, optional
-            The serialization format to use (``'json'`` or ``'dict'``). When
-            ``None``, defaults to ``'dict'`` if ``safe=True`` else ``'json'``.
+            The serialization format to use (``'json'`` or ``'dict'``).
+            Default is ``'json'``.
         registry : Mapping[str, type[Parameterized]], optional
             Closed registry for nested :class:`Parameterized` schemas (used in
             ``'dict'`` mode). Default is ``None``.
@@ -4559,15 +4559,11 @@ class Parameters:
         'a': {'type': 'number',...
         }
         """
-        if mode is None:
-            resolved_mode = 'dict' if safe is True else 'json'
-        else:
-            resolved_mode = mode
-        if resolved_mode not in Parameter._serializers:
-            raise ValueError(f'Mode {resolved_mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')
-        resolved_safe = (resolved_mode == 'dict') if safe is None else safe
+        if mode not in Parameter._serializers:
+            raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')
+        resolved_safe = (mode == 'dict') if safe is None else safe
         self_or_cls = self_.self_or_cls
-        ser = Parameter._serializers[resolved_mode]
+        ser = Parameter._serializers[mode]
         if ser is serializer.DictSerialization:
             return serializer.DictSerialization.schema(
                 self_or_cls,

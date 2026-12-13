@@ -2844,6 +2844,10 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         Subclasses can override if they support multiple items on a list,
         to check each item instead.
         """
+        # The options are shared by every instance and exposed through
+        # get_range() and schemas, so a secret value is never added to them.
+        if self.secret:
+            return
         if val not in self.objects:
             self._objects.append(val)
 

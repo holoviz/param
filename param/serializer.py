@@ -113,11 +113,57 @@ def _redact_secret_errors(
     if start >= len(errors):
         return
     code = str(errors[start].get('code', 'value_error'))
-    errors[start:] = [{
-        'loc': (name,),
-        'reason': f'Invalid value for secret parameter {name!r}.',
-        'code': code,
-    }]
+    errors[start:] = [{'loc': (name,), 'reason': _secret_reason(name), 'code': code}]
+
+
+# Field selection, redaction and secret handling shared by the JSON and dict
+# serializers. The modes differ only where noted: an explicit JSON ``subset``
+# may name ``serializable=False`` parameters, the dict mode never does.
+
+def _secret_reason(name: str) -> str:
+    return f'Invalid value for secret parameter {name!r}.'
+
+
+def _selected_fields(
+    params: Mapping[str, Parameter],
+    subset: Iterable[str] | None,
+    *,
+    subset_overrides_serializable: bool = False,
+) -> dict[str, Parameter]:
+    """Return the parameters a (de)serialization call reads or writes."""
+    subset_set = set(subset) if subset is not None else None
+    selected: dict[str, Parameter] = {}
+    for name, p in params.items():
+        if subset_set is not None and name not in subset_set:
+            continue
+        if not p.serializable and not (subset_overrides_serializable and subset_set is not None):
+            continue
+        selected[name] = p
+    return selected
+
+
+def _redacted(value: t.Any) -> t.Any:
+    """Return what a secret serializes to without a ``secret_handler``."""
+    return None if value is None else REDACTED
+
+
+def _is_redacted(p: Parameter, value: t.Any) -> bool:
+    """Whether an incoming value is the redaction marker for a secret parameter."""
+    return p.secret and type(value) is str and value == REDACTED
+
+
+def _deserialize_field(p: Parameter, name: str, fn: Callable[[], t.Any]) -> t.Any:
+    """
+    Run ``fn`` for one field; for a secret, replace any error with a generic
+    one that carries neither the value nor an exception chain.
+    """
+    if not p.secret:
+        return fn()
+    try:
+        return fn()
+    except Exception:
+        pass
+    raise ValueError(_secret_reason(name))
 
 
 def JSONNullable(json_type):
@@ -233,19 +279,14 @@ class JSONSerialization(Serialization):
     ) -> str:
         components: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
-        for name, p in params.objects('existing').items():
-            if subset is None and not p.serializable:
-                continue
-            if subset is not None and name not in subset:
-                continue
+        fields = _selected_fields(params.objects('existing'), subset, subset_overrides_serializable=True)
+        for name, p in fields.items():
             components[name] = cls._serialize_value(p, params.get_value_generator(name))
         return cls.dumps(components)
 
     @classmethod
     def _serialize_value(cls, p: Parameter, value: t.Any) -> t.Any:
-        if p.secret and value is not None:
-            return REDACTED
-        return p.serialize(value)
+        return _redacted(value) if p.secret else p.serialize(value)
 
     @classmethod
     def deserialize_parameters(
@@ -257,15 +298,14 @@ class JSONSerialization(Serialization):
         deserialized = cls.loads(serialized)
         components: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
+        fields = _selected_fields(params.objects('existing'), subset, subset_overrides_serializable=True)
         for name, value in deserialized.items():
             if subset is not None and name not in subset:
                 continue
             p = params[name]
-            if subset is None and not p.serializable:
+            if name not in fields or _is_redacted(p, value):
                 continue
-            if p.secret and type(value) is str and value == REDACTED:
-                continue
-            components[name] = p.deserialize(value)
+            components[name] = _deserialize_field(p, name, functools.partial(p.deserialize, value))
         return components
 
     # Parameter level methods
@@ -307,9 +347,9 @@ class JSONSerialization(Serialization):
         p = params[pname]
         if not p.serializable:
             raise ValueError(f'Parameter {pname!r} is not serializable.')
-        if p.secret and type(loaded) is str and loaded == REDACTED:
+        if _is_redacted(p, loaded):
             raise ValueError(f'Cannot deserialize redacted value for secret parameter {pname!r}.')
-        return p.deserialize(loaded)
+        return _deserialize_field(p, pname, functools.partial(p.deserialize, loaded))
 
     # Custom Schemas
 
@@ -423,9 +463,8 @@ class JSONSerialization(Serialization):
     @classmethod
     def selector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
         try:
-            objs = p.objects.values() if isinstance(p.objects, Mapping) else p.objects
             allowed_types = [{'type': cls.json_schema_literal_types[type(obj)]}
-                             for obj in objs]
+                             for obj in p.objects.values()]
         except Exception:
             if safe is True:
                 msg = ('Selector cannot be guaranteed to be safe for '
@@ -434,7 +473,7 @@ class JSONSerialization(Serialization):
             return {}
         if p.secret:
             return {}
-        return {'anyOf': allowed_types, 'enum': list(objs)}
+        return {'anyOf': allowed_types, 'enum': list(p.objects)}
 
     @classmethod
     def listselector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
@@ -522,7 +561,7 @@ def _is_safe_scalar(val: t.Any) -> bool:
     return not (isinstance(val, float) and not math.isfinite(val))
 
 
-def _sanitize_primitive_to_dict(val: t.Any, path: str) -> t.Any:
+def _sanitize_primitive_to_dict(val: t.Any, path: str, _active: set[int] | None = None) -> t.Any:
     """Recursively validate and copy a value as plain JSON-compatible primitives."""
     if _is_rx(val):
         raise UnsafeserializableException(
@@ -535,27 +574,78 @@ def _sanitize_primitive_to_dict(val: t.Any, path: str) -> t.Any:
                 f"Non-finite float value {val!r} at {path!r} is not JSON-compatible."
             )
         return val
-    if isinstance(val, (list, tuple)):
-        return [_sanitize_primitive_to_dict(item, f'{path}[{i}]') for i, item in enumerate(val)]
-    if isinstance(val, dict):
-        out: dict[str, t.Any] = {}
-        for k, v in val.items():
-            if type(k) is not str:
-                raise UnsafeserializableException(
-                    f"Dictionary key {k!r} at {path!r} must be a str for safe serialization, "
-                    f"got {type(k).__name__}."
-                )
-            out[k] = _sanitize_primitive_to_dict(v, f'{path}.{k}' if path else k)
-        return out
-    raise UnsafeserializableException(
-        f"Value of type {type(val).__name__!r} at {path!r} is not safe for serialization."
-    )
+    if not isinstance(val, (list, tuple, dict)):
+        raise UnsafeserializableException(
+            f"Value of type {type(val).__name__!r} at {path!r} is not safe for serialization."
+        )
+    active = set() if _active is None else _active
+    if id(val) in active:
+        raise UnsafeserializableException(f"Value at {path!r} contains a reference cycle.")
+    active.add(id(val))
+    try:
+        if isinstance(val, dict):
+            out: dict[str, t.Any] = {}
+            for k, v in val.items():
+                if type(k) is not str:
+                    raise UnsafeserializableException(
+                        f"Dictionary key {k!r} at {path!r} must be a str for safe serialization, "
+                        f"got {type(k).__name__}."
+                    )
+                out[k] = _sanitize_primitive_to_dict(v, f'{path}.{k}' if path else k, active)
+            return out
+        return [_sanitize_primitive_to_dict(item, f'{path}[{i}]', active) for i, item in enumerate(val)]
+    finally:
+        active.discard(id(val))
+
+
+# Limits for walking untrusted input, which may come from YAML with aliases.
+_MAX_DEPTH = 200
+_MAX_NODES = 1_000_000
+
+
+@dataclass
+class _Walk:
+    """Guards walks over untrusted containers against cycles, deep nesting and alias blow-up."""
+
+    active: set[int] = field(default_factory=set)
+    depth: int = 0
+    nodes: int = 0
+    exhausted: bool = False
+
+    def enter(self, val: t.Any, loc: tuple[str | int, ...], errors: list[dict[str, t.Any]]) -> bool:
+        """Record entering a container; return False (after adding an error) if it must not be walked."""
+        if id(val) in self.active:
+            _add_error(errors, loc, 'Value contains a reference cycle.', 'value_error')
+            return False
+        if self.depth >= _MAX_DEPTH:
+            _add_error(errors, loc, f'Value is nested more than {_MAX_DEPTH} levels deep.', 'value_error')
+            return False
+        self.active.add(id(val))
+        self.depth += 1
+        return True
+
+    def leave(self, val: t.Any) -> None:
+        self.active.discard(id(val))
+        self.depth -= 1
+
+    def count(self, loc: tuple[str | int, ...], errors: list[dict[str, t.Any]]) -> bool:
+        """Count one value; return False once the input is over the size limit."""
+        self.nodes += 1
+        if self.nodes <= _MAX_NODES:
+            return True
+        if not self.exhausted:
+            self.exhausted = True
+            _add_error(errors, loc, f'Input has more than {_MAX_NODES} values.', 'value_error')
+        return False
 
 
 def _validate_primitive_from_dict(
-    val: t.Any, loc: tuple[str | int, ...], errors: list[dict[str, t.Any]]
+    val: t.Any, loc: tuple[str | int, ...], errors: list[dict[str, t.Any]], walk: _Walk | None = None,
 ) -> t.Any:
     """Recursively validate a value from untrusted dict data as plain JSON-compatible primitives."""
+    walk = _Walk() if walk is None else walk
+    if not walk.count(loc, errors):
+        return None
     if type(val) in _SAFE_SCALAR_TYPES:
         if isinstance(val, float) and not math.isfinite(val):
             _add_error(
@@ -565,20 +655,25 @@ def _validate_primitive_from_dict(
             )
             return None
         return val
-    if isinstance(val, list):
-        return [_validate_primitive_from_dict(item, (*loc, i), errors) for i, item in enumerate(val)]
-    if isinstance(val, dict):
-        out_dict: dict[str, t.Any] = {}
-        for k, v in val.items():
-            if type(k) is not str:
-                _add_error(
-                    errors, (*loc, str(k)),
-                    f'Dictionary key must be a string, got {type(k).__name__}.',
-                    'type_error',
-                )
-                continue
-            out_dict[k] = _validate_primitive_from_dict(v, (*loc, k), errors)
-        return out_dict
+    if isinstance(val, (list, dict)):
+        if not walk.enter(val, loc, errors):
+            return None
+        try:
+            if isinstance(val, list):
+                return [_validate_primitive_from_dict(item, (*loc, i), errors, walk) for i, item in enumerate(val)]
+            out_dict: dict[str, t.Any] = {}
+            for k, v in val.items():
+                if type(k) is not str:
+                    _add_error(
+                        errors, (*loc, str(k)),
+                        f'Dictionary key must be a string, got {type(k).__name__}.',
+                        'type_error',
+                    )
+                    continue
+                out_dict[k] = _validate_primitive_from_dict(v, (*loc, k), errors, walk)
+            return out_dict
+        finally:
+            walk.leave(val)
     if _is_rx(val):
         reason = 'Reactive expression (rx) is not allowed in safe deserialization.'
     else:
@@ -588,6 +683,38 @@ def _validate_primitive_from_dict(
         )
     _add_error(errors, loc, reason, 'unsafe_value')
     return None
+
+
+def _wire_equal(a: t.Any, b: t.Any) -> bool:
+    """
+    Equality of (wire) values where booleans never equal numbers, recursing
+    into dicts and lists; other values compare with :class:`Comparator`.
+    """
+    from .parameterized import Comparator
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) or isinstance(b, dict):
+        return (
+            isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys()
+            and all(_wire_equal(a[k], b[k]) for k in a)
+        )
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        return (
+            type(a) is type(b) and len(a) == len(b)
+            and all(_wire_equal(x, y) for x, y in zip(a, b))
+        )
+    return Comparator.is_equal(a, b)
+
+
+def _instance_policy(obj: Parameterized) -> dict[str, tuple[bool, bool]]:
+    """Instance-level ``(secret, serializable)`` settings that differ from the class."""
+    cls_params = type(obj).param.objects('existing')
+    policy: dict[str, tuple[bool, bool]] = {}
+    for name, ip in (obj._param__private.params or {}).items():
+        cp = cls_params.get(name)
+        if cp is not None and (ip.secret != cp.secret or ip.serializable != cp.serializable):
+            policy[name] = (ip.secret, ip.serializable)
+    return policy
 
 
 def _validate_registry(
@@ -624,10 +751,6 @@ def _validate_registry(
     return validated
 
 
-def _type_tuple(class_spec: t.Any) -> tuple[type, ...]:
-    return class_spec if isinstance(class_spec, tuple) else (class_spec,)
-
-
 def _split_types(types: tuple[type, ...]) -> tuple[tuple[type, ...], tuple[type, ...]]:
     """Split target types into (Parameterized subclasses, JSON primitive types)."""
     from .parameterized import Parameterized
@@ -651,7 +774,7 @@ def _check_safe_type_spec(p: Parameter, class_spec: t.Any, registry: Mapping[str
             "cannot be safely serialized (arbitrary class references are disallowed)."
         )
     from .parameterized import Parameterized
-    for tp in _type_tuple(class_spec):
+    for tp in _js.type_tuple(class_spec):
         if tp in _SAFE_PRIMITIVE_TYPE_OBJECTS:
             continue
         if isinstance(tp, type) and issubclass(tp, Parameterized):
@@ -775,6 +898,36 @@ _INVALID = object()
 
 
 @dataclass
+class _Deferred:
+    """A validated nested object, constructed once the whole input has validated."""
+
+    cls: type[Parameterized]
+    values: dict[str, t.Any]
+    preserved: dict[str, t.Any]
+    policy: dict[str, tuple[bool, bool]]
+    loc: tuple[str | int, ...]
+
+
+def _has_deferred(value: t.Any) -> bool:
+    return isinstance(value, _Deferred) or (
+        type(value) is list and any(isinstance(v, _Deferred) for v in value)
+    )
+
+
+def _int_to_float(value: t.Any, prim_types: tuple[type, ...]) -> t.Any:
+    """
+    Convert a JSON integer to float where only ``float`` is accepted: both are
+    a JSON ``number``, but Param's type checks reject an int for ``float``.
+    """
+    if type(value) is int and float in prim_types and int not in prim_types:
+        try:
+            return float(value)
+        except OverflowError:
+            return value
+    return value
+
+
+@dataclass
 class _Context:
     """Options and state shared by one to_dict, from_dict or schema call and its nested calls."""
 
@@ -790,6 +943,8 @@ class _Context:
     defs: dict[str, dict[str, t.Any]] = field(default_factory=dict)
     def_names: dict[tuple[type[Parameterized], str, bool], str] = field(default_factory=dict)
     visiting: set[tuple[type[Parameterized], str, bool]] = field(default_factory=set)
+    walk: _Walk = field(default_factory=_Walk)
+    serializing: set[int] = field(default_factory=set)
 
     @classmethod
     def create(cls, safe: bool, registry: Mapping[str, type[Parameterized]] | None, type_key: str, **kwargs) -> _Context:
@@ -903,12 +1058,9 @@ class DictSerialization(Serialization):
         model_required: frozenset[str] = getattr(target_cls, '_model_required', frozenset())
         params = t.cast('t.Any', pobj).param
         all_params = params.objects('existing')
-        subset_set = set(subset) if subset is not None else None
         out: dict[str, t.Any] = {}
 
-        for name, p in all_params.items():
-            if (subset_set is not None and name not in subset_set) or not p.serializable:
-                continue
+        for name, p in _selected_fields(all_params, subset).items():
             if ctx.safe:
                 _check_safe_parameter(p, ctx.registry)
             value = params.get_value_generator(name)
@@ -925,13 +1077,13 @@ class DictSerialization(Serialization):
             if not p.secret:
                 out[name] = cls._value_to_dict(p, value, ctx, name)
             elif ctx.secret_handler is None:
-                out[name] = None if value is None else REDACTED
+                out[name] = _redacted(value)
             else:
                 handled = ctx.secret_handler(name, value, p)
                 if handled is not Skip:
                     out[name] = _sanitize_primitive_to_dict(handled, name) if ctx.safe else handled
 
-        if ctx.include_preserved and subset_set is None and not isinstance(pobj, type):
+        if ctx.include_preserved and subset is None and not isinstance(pobj, type):
             for k, v in (pobj._param__private.unknown_values or {}).items():
                 if type(k) is not str:
                     raise UnsafeserializableException(
@@ -955,7 +1107,7 @@ class DictSerialization(Serialization):
     def _is_default_value(
         cls, pobj: Parameterized | type[Parameterized], p: Parameter, value: t.Any, ctx: _Context
     ) -> bool:
-        from .parameterized import Comparator, Parameterized
+        from .parameterized import Parameterized
 
         if isinstance(pobj, type):
             return True
@@ -968,8 +1120,8 @@ class DictSerialization(Serialization):
             if type(value) is not type(default):
                 return False
             full = replace(ctx, exclude_defaults=False)
-            return cls._to_dict(value, full) == cls._to_dict(default, full)
-        return Comparator.is_equal(value, default)
+            return _wire_equal(cls._to_dict(value, full), cls._to_dict(default, full))
+        return _wire_equal(value, default)
 
     @classmethod
     def _value_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
@@ -991,7 +1143,15 @@ class DictSerialization(Serialization):
                 f"Nested Parameterized instance of {type(val).__name__!r} at {path!r} "
                 "is not in the closed registry."
             )
-        nested = cls._to_dict(val, ctx, active_type_key=ctx.type_key if tag is not None else None)
+        if id(val) in ctx.serializing:
+            raise UnsafeserializableException(
+                f"Nested Parameterized instance at {path!r} contains a reference cycle."
+            )
+        ctx.serializing.add(id(val))
+        try:
+            nested = cls._to_dict(val, ctx, active_type_key=ctx.type_key if tag is not None else None)
+        finally:
+            ctx.serializing.discard(id(val))
         if tag is None:
             return nested
         if ctx.type_key in nested:
@@ -1002,17 +1162,23 @@ class DictSerialization(Serialization):
         return {ctx.type_key: tag, **nested}
 
     @classmethod
-    def _item_to_dict(cls, value: t.Any, mixes_dict: bool, ctx: _Context, path: str) -> t.Any:
+    def _item_to_dict(cls, value: t.Any, types: tuple[type, ...], ctx: _Context, path: str) -> t.Any:
         """Serialize a ClassSelector value or List item, which may be a nested Parameterized."""
         from .parameterized import Parameterized
         if isinstance(value, Parameterized):
             return cls._nested_to_dict(value, ctx, path)
-        if mixes_dict and isinstance(value, dict) and ctx.type_key in value:
+        if isinstance(value, dict) and ctx.type_key in value and ctx.mixes_dict(types):
             raise UnsafeserializableException(
                 f"Plain dict at {path!r} cannot contain discriminator key "
                 f"{ctx.type_key!r} when mixed with registered Parameterized types."
             )
-        return _sanitize_primitive_to_dict(value, path)
+        out = _sanitize_primitive_to_dict(value, path)
+        # Param accepts True for an int item type; the wire format does not.
+        _, prim_types = _split_types(types)
+        if prim_types:
+            for loc, reason, _ in _js.check(_js.types_schema(prim_types), out):
+                raise UnsafeserializableException(f'{_format_error_path((path, *loc))}: {reason}')
+        return out
 
     @classmethod
     def parameter_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
@@ -1049,15 +1215,15 @@ class DictSerialization(Serialization):
         if not ctx.safe:
             return [cls._nested_to_dict(v, ctx, f'{path}[{i}]') if isinstance(v, Parameterized) else v
                     for i, v in enumerate(value)]
-        mixes_dict = p.item_type is not None and ctx.mixes_dict(_type_tuple(p.item_type))
-        return [cls._item_to_dict(v, mixes_dict, ctx, f'{path}[{i}]') for i, v in enumerate(value)]
+        types = () if p.item_type is None else _js.type_tuple(p.item_type)
+        return [cls._item_to_dict(v, types, ctx, f'{path}[{i}]') for i, v in enumerate(value)]
 
     @classmethod
     def classselector_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
         from .parameterized import Parameterized
         if not ctx.safe:
             return cls._nested_to_dict(value, ctx, path) if isinstance(value, Parameterized) else p.serialize(value)
-        return cls._item_to_dict(value, ctx.mixes_dict(_type_tuple(p.class_)), ctx, path)
+        return cls._item_to_dict(value, _js.type_tuple(p.class_), ctx, path)
 
     # Deserialization (dict -> Parameterized)
 
@@ -1093,46 +1259,118 @@ class DictSerialization(Serialization):
         data: Mapping[str, t.Any],
         ctx: _Context,
         subset: Iterable[str] | None = None,
-        existing_for_secrets: Parameterized | None = None,
-        require_existing_for_redacted: bool = False,
     ) -> t.Any:
-        target_cls, deserialized, preserved = cls._validate_dict(
-            pobj, data, ctx, subset, existing_for_secrets, require_existing_for_redacted,
-        )
-        is_instance = not isinstance(pobj, type)
-        instance: t.Any = pobj
-        if not is_instance or deserialized:
-            action = 'update' if is_instance else 'construct'
-            sensitive_err: ValidationError | None = None
-            try:
-                if is_instance:
-                    t.cast('t.Any', pobj).param.update(deserialized)
-                else:
-                    instance = target_cls(**deserialized)
-            except Exception as exc:
-                code = 'type_error' if isinstance(exc, TypeError) else 'value_error'
-                if ctx.secret_resolver is not None or _contains_secret_parameter(pobj, target_cls, deserialized):
-                    # Raised outside the except block so the original message,
-                    # which may contain a secret, is not chained.
-                    sensitive_err = ValidationError(
-                        [{'loc': (), 'reason': f'Failed to {action} {target_cls.__name__} ({type(exc).__name__}).', 'code': code}],
-                        cls_name=target_cls.__name__,
-                    )
-                elif isinstance(exc, (ValueError, TypeError)):
-                    raise ValidationError(
-                        [{'loc': (), 'reason': str(exc), 'code': code}], cls_name=target_cls.__name__,
-                    ) from exc
-                else:
-                    raise
-            if sensitive_err is not None:
-                raise sensitive_err
+        target_cls, deserialized, preserved = cls._validate_dict(pobj, data, ctx, subset)
+        # Nested objects are only constructed once the whole input is valid.
+        values = {k: cls._materialize(v, ctx) for k, v in deserialized.items()}
+        if isinstance(pobj, type):
+            return cls._construct(target_cls, values, preserved, {}, ctx, ())
+        if values:
+            cls._apply(pobj, values, ctx)
         if preserved:
-            priv = t.cast('t.Any', instance)._param__private
-            if priv.unknown_values is None or not is_instance:
+            priv = t.cast('t.Any', pobj)._param__private
+            if priv.unknown_values is None:
                 priv.unknown_values = dict(preserved)
             else:
                 priv.unknown_values.update(preserved)
+        return pobj
+
+    @classmethod
+    def _materialize(cls, value: t.Any, ctx: _Context) -> t.Any:
+        """Construct the nested objects of a validated value."""
+        if isinstance(value, _Deferred):
+            values = {k: cls._materialize(v, ctx) for k, v in value.values.items()}
+            return cls._construct(value.cls, values, value.preserved, value.policy, ctx, value.loc)
+        if _has_deferred(value):
+            return [cls._materialize(v, ctx) for v in value]
+        return value
+
+    @classmethod
+    def _construct(
+        cls,
+        target_cls: type[Parameterized],
+        values: dict[str, t.Any],
+        preserved: dict[str, t.Any],
+        policy: dict[str, tuple[bool, bool]],
+        ctx: _Context,
+        loc: tuple[str | int, ...],
+    ) -> Parameterized:
+        instance = cls._run_application_code(
+            lambda: target_cls(**values), 'construct', target_cls, target_cls, values, policy, ctx, loc,
+        )
+        # Keep the secret/serializable settings of the instance this replaces.
+        for name, (secret, serializable) in policy.items():
+            ip = instance.param[name]
+            ip.secret = secret
+            ip.serializable = serializable
+        if preserved:
+            instance._param__private.unknown_values = dict(preserved)
         return instance
+
+    @classmethod
+    def _apply(cls, pobj: Parameterized, values: dict[str, t.Any], ctx: _Context) -> None:
+        """
+        Update ``pobj``. If the update fails (for example in a watcher), the
+        previous parameter values are restored without notifying watchers;
+        side effects of watchers that already ran are not undone.
+        """
+        from .parameterized import discard_events
+        params = t.cast('t.Any', pobj).param
+        originals = {k: params.get_value_generator(k) for k in values}
+
+        def update() -> None:
+            try:
+                params.update(values)
+            except Exception:
+                with discard_events(pobj):
+                    for k, v in originals.items():
+                        # Best effort: the original error is what gets reported.
+                        try:
+                            setattr(pobj, k, v)
+                        except Exception:
+                            pass
+                raise
+
+        cls._run_application_code(update, 'update', type(pobj), pobj, values, {}, ctx, ())
+
+    @classmethod
+    def _run_application_code(
+        cls,
+        fn: Callable[[], t.Any],
+        action: str,
+        target_cls: type[Parameterized],
+        pobj: Parameterized | type[Parameterized],
+        values: dict[str, t.Any],
+        policy: dict[str, tuple[bool, bool]],
+        ctx: _Context,
+        loc: tuple[str | int, ...],
+    ) -> t.Any:
+        """
+        Run a constructor or update, which may call application code, and
+        report its failure as a :class:`ValidationError` with code
+        ``'apply_error'``. When a secret is involved the message is generic
+        and the original exception is not chained, since it may contain the
+        secret.
+        """
+        sensitive_err: ValidationError | None = None
+        try:
+            return fn()
+        except Exception as exc:
+            if (
+                ctx.secret_resolver is not None or any(secret for secret, _ in policy.values())
+                or _contains_secret_parameter(pobj, target_cls, values)
+            ):
+                reason = f'Failed to {action} {target_cls.__name__} ({type(exc).__name__}).'
+                sensitive_err = ValidationError(
+                    [{'loc': loc, 'reason': reason, 'code': 'apply_error'}], cls_name=target_cls.__name__,
+                )
+            elif isinstance(exc, (ValueError, TypeError)):
+                raise ValidationError(
+                    [{'loc': loc, 'reason': str(exc), 'code': 'apply_error'}], cls_name=target_cls.__name__,
+                ) from exc
+            else:
+                raise
+        raise sensitive_err
 
     @classmethod
     def _validate_dict(
@@ -1200,15 +1438,14 @@ class DictSerialization(Serialization):
             else:
                 target_cls = ctx.registry[tag]
 
-        all_params = (t.cast('t.Any', pobj).param if is_instance else target_cls.param).objects('existing')
-        subset_set = set(subset) if subset is not None else None
-        serializable_params: dict[str, Parameter] = {}
-        for name, p in all_params.items():
-            if (subset_set is not None and name not in subset_set) or not p.serializable:
-                continue
-            if ctx.safe:
+        # A nested object replacing an existing one of the same class keeps
+        # that instance's parameter settings (secret, serializable, bounds...).
+        source = pobj if is_instance else (existing_for_secrets if existing_for_secrets is not None else target_cls)
+        all_params = t.cast('t.Any', source).param.objects('existing')
+        serializable_params = _selected_fields(all_params, subset)
+        if ctx.safe:
+            for p in serializable_params.values():
                 _check_safe_parameter(p, ctx.registry)
-            serializable_params[name] = p
 
         if not is_instance:
             for req_name in sorted(getattr(target_cls, '_model_required', frozenset())):
@@ -1242,7 +1479,7 @@ class DictSerialization(Serialization):
                 elif ctx.unknown == 'preserve':
                     if ctx.safe:
                         err_before = len(errors)
-                        cleaned = _validate_primitive_from_dict(raw_val, (key,), errors)
+                        cleaned = _validate_primitive_from_dict(raw_val, (key,), errors, ctx.walk)
                         if len(errors) == err_before:
                             preserved[key] = cleaned
                     else:
@@ -1266,7 +1503,7 @@ class DictSerialization(Serialization):
                 # an instance, carry over a matching nested child's value, reject
                 # it for a nested update without one, and use the default on
                 # fresh construction.
-                if type(raw_val) is str and raw_val == REDACTED:
+                if _is_redacted(p, raw_val):
                     if is_instance:
                         continue
                     if existing_for_secrets is not None:
@@ -1323,7 +1560,7 @@ class DictSerialization(Serialization):
         hook and validate it with the Parameter's own validation, without
         mutating the Parameter. Returns ``_INVALID`` after recording errors.
         """
-        from .parameters import ListSelector, Selector
+        from .parameters import List as ParamList, ListSelector, Selector
 
         if raw is None:
             if p.allow_None or (isinstance(p, Selector) and not isinstance(p, ListSelector) and None in p.objects):
@@ -1342,6 +1579,11 @@ class DictSerialization(Serialization):
                     p._validate_type(parsed)
                 if p.check_on_set:
                     p._validate_value(parsed)
+            elif _has_deferred(parsed):
+                # Nested objects are built after the whole input validates and
+                # their classes are already checked, leaving the List length.
+                if isinstance(p, ParamList):
+                    p._validate_bounds(parsed, p.bounds)
             else:
                 p._validate(parsed)
         except (ValueError, TypeError) as exc:
@@ -1358,7 +1600,7 @@ class DictSerialization(Serialization):
         issues = [] if 'enum' in wire else _js.check({k: v for k, v in wire.items() if k in ('type', 'anyOf')}, raw, loc)
         if not issues and ctx.safe:
             start = len(errors)
-            raw = _validate_primitive_from_dict(raw, loc, errors)
+            raw = _validate_primitive_from_dict(raw, loc, errors, ctx.walk)
             if len(errors) > start:
                 return None
         if not issues:
@@ -1373,12 +1615,25 @@ class DictSerialization(Serialization):
             raise ValueError(str(exc)) from exc
 
     dict_from_dict = parameter_from_dict
-    listselector_from_dict = parameter_from_dict
+
+    @classmethod
+    def listselector_from_dict(cls, p, raw, ctx, loc, errors, existing):
+        value = cls.parameter_from_dict(p, raw, ctx, loc, errors, existing)
+        # An open ListSelector adds new items to its (class-wide) options.
+        if ctx.safe and not p.check_on_set and isinstance(value, list):
+            for i, item in enumerate(value):
+                if not _is_safe_scalar(item):
+                    _add_error(
+                        errors, (*loc, i), f'Expected a finite primitive option, got {type(item).__name__}.',
+                        'unsafe_value',
+                    )
+        return value
 
     @classmethod
     def selector_from_dict(cls, p, raw, ctx, loc, errors, existing):
-        if ctx.safe and isinstance(raw, (list, dict)):
-            _add_error(errors, loc, f'Expected a primitive value, got {type(raw).__name__}.', 'unsafe_value')
+        # An open Selector adds a new value to its (class-wide) options.
+        if ctx.safe and not _is_safe_scalar(raw):
+            _add_error(errors, loc, f'Expected a finite primitive value, got {type(raw).__name__}.', 'unsafe_value')
             return None
         return cls.parameter_from_dict(p, raw, ctx, loc, errors, existing)
 
@@ -1413,28 +1668,40 @@ class DictSerialization(Serialization):
 
     @classmethod
     def list_from_dict(cls, p, raw, ctx, loc, errors, existing):
-        param_types, prim_types = _split_types(_type_tuple(p.item_type))
+        from .parameterized import Parameterized
+        param_types, prim_types = _split_types(_js.type_tuple(p.item_type))
         if p.item_type is None or not param_types:
+            if isinstance(raw, list):
+                raw = [_int_to_float(v, prim_types) for v in raw]
             return cls.parameter_from_dict(p, raw, ctx, loc, errors, existing)
         if not isinstance(raw, list):
             raise TypeError(f'Expected a list, got {type(raw).__name__}.')
+        has_existing = existing is not _NO_EXISTING
         candidates = (
             cls._existing_list_candidates(existing, raw, param_types, dict in prim_types, ctx)
-            if existing is not _NO_EXISTING else [None] * len(raw)
+            if has_existing else [None] * len(raw)
         )
-        return [
-            cls._item_from_dict(
-                elem, param_types, prim_types, ctx, (*loc, i), errors,
-                candidates[i], existing is not _NO_EXISTING,
-            )
-            for i, elem in enumerate(raw)
-        ]
+        protected = {
+            type(ex) for ex in existing if isinstance(ex, Parameterized) and _instance_policy(ex)
+        } if has_existing and isinstance(existing, list) else set()
+        items = []
+        for i, elem in enumerate(raw):
+            item = cls._item_from_dict(elem, param_types, prim_types, ctx, (*loc, i), errors, candidates[i], has_existing)
+            if isinstance(item, _Deferred) and candidates[i] is None and item.cls in protected:
+                _add_error(
+                    errors, (*loc, i),
+                    f'Cannot replace a {item.cls.__name__} with instance-level secret or serializable '
+                    'settings without an unambiguous matching existing item.',
+                    'secret_error',
+                )
+            items.append(item)
+        return items
 
     @classmethod
     def classselector_from_dict(cls, p, raw, ctx, loc, errors, existing):
-        param_types, prim_types = _split_types(_type_tuple(p.class_))
+        param_types, prim_types = _split_types(_js.type_tuple(p.class_))
         if not param_types:
-            return cls.parameter_from_dict(p, raw, ctx, loc, errors, existing)
+            return cls.parameter_from_dict(p, _int_to_float(raw, prim_types), ctx, loc, errors, existing)
         has_existing = existing is not _NO_EXISTING
         from .parameterized import Parameterized
         return cls._item_from_dict(
@@ -1473,8 +1740,9 @@ class DictSerialization(Serialization):
                 _add_error(errors, err_loc, reason, code)
             if type_errors:
                 return None
+            raw = _int_to_float(raw, prim_types)
             if ctx.safe:
-                return _validate_primitive_from_dict(raw, loc, errors)
+                return _validate_primitive_from_dict(raw, loc, errors, ctx.walk)
             return copy.deepcopy(raw)
         return cls._nested_from_dict(raw, param_types, ctx, loc, errors, existing, has_existing, dict in prim_types)
 
@@ -1519,39 +1787,58 @@ class DictSerialization(Serialization):
         existing: Parameterized | None,
         require_existing_for_redacted: bool,
         require_tag: bool,
-    ) -> Parameterized | None:
+    ) -> _Deferred | None:
         target_cls, error = cls._nested_target(raw, target_types, ctx, require_tag)
         if target_cls is None or error is not None:
             err_loc, reason, code = error or ((), 'Cannot resolve nested Parameterized class.', 'type_error')
             _add_error(errors, (*loc, *err_loc), reason, code)
             return None
-        data = {k: v for k, v in raw.items() if k != ctx.type_key or not ctx.matching(target_types)}
+        if not ctx.walk.count(loc, errors) or not ctx.walk.enter(raw, loc, errors):
+            return None
         try:
-            return cls._from_dict(
-                target_cls, data, ctx,
-                existing_for_secrets=existing if type(existing) is target_cls else None,
-                require_existing_for_redacted=require_existing_for_redacted,
+            data = {k: v for k, v in raw.items() if k != ctx.type_key or not ctx.matching(target_types)}
+            match = existing if type(existing) is target_cls else None
+            try:
+                _, values, preserved = cls._validate_dict(
+                    target_cls, data, ctx,
+                    existing_for_secrets=match,
+                    require_existing_for_redacted=require_existing_for_redacted,
+                )
+            except ValidationError as exc:
+                for sub_err in exc.errors:
+                    _add_error(errors, (*loc, *sub_err['loc']), sub_err['reason'], sub_err['code'])
+                return None
+        finally:
+            ctx.walk.leave(raw)
+        policy = _instance_policy(match) if match is not None else {}
+        return _Deferred(target_cls, values, preserved, policy, loc)
+
+    @classmethod
+    def _public_state(cls, item: Parameterized, ctx: _Context) -> tuple[dict[str, t.Any], dict[str, t.Any]] | None:
+        """Return the full and minimal redacted ``to_dict`` of an existing child, or None if it fails."""
+        plain = replace(ctx, secret_handler=None, include_preserved=True)
+        try:
+            return (
+                cls._to_dict(item, replace(plain, exclude_defaults=False)),
+                cls._to_dict(item, replace(plain, exclude_defaults=True)),
             )
-        except ValidationError as exc:
-            for sub_err in exc.errors:
-                _add_error(errors, (*loc, *sub_err['loc']), sub_err['reason'], sub_err['code'])
+        except Exception:
             return None
 
     @classmethod
-    def _matches_existing_item(cls, existing_item: Parameterized, raw: Mapping[t.Any, t.Any], ctx: _Context) -> bool:
+    def _matches_state(
+        cls, state: tuple[dict[str, t.Any], dict[str, t.Any]], raw: Mapping[t.Any, t.Any], cls_name: str, ctx: _Context,
+    ) -> bool:
         from ._utils import _is_auto_name
-        plain = replace(ctx, secret_handler=None, include_preserved=True)
-        try:
-            full = cls._to_dict(existing_item, replace(plain, exclude_defaults=False))
-            minimal = cls._to_dict(existing_item, replace(plain, exclude_defaults=True))
-        except Exception:
-            return False
-        item_cls_name = type(existing_item).__name__
+        full, minimal = state
         incoming = {
             k: v for k, v in raw.items()
-            if k != ctx.type_key and not (k == 'name' and isinstance(v, str) and _is_auto_name(item_cls_name, v))
+            if k != ctx.type_key and not (k == 'name' and isinstance(v, str) and _is_auto_name(cls_name, v))
         }
-        return all(k in full and full[k] == v for k, v in incoming.items()) and all(k in incoming for k in minimal)
+        return (
+            all(k in full and _wire_equal(full[k], v) for k, v in incoming.items())
+            and all(k in incoming for k in minimal)
+        )
 
     @classmethod
     def _existing_list_candidates(
@@ -1563,13 +1850,15 @@ class DictSerialization(Serialization):
         ctx: _Context,
     ) -> list[Parameterized | None]:
         """
-        Pair incoming list items with existing children (to carry over redacted
-        secrets) when a class appears once in both lists at the same index, or
-        the item matches the child's own serialized state.
+        Pair incoming list items with existing children, to carry over redacted
+        secrets and instance settings. An item pairs with the only child of its
+        class when the class appears once in both lists, and otherwise with the
+        one child whose serialized state it matches, provided no other item
+        matches that child too.
         """
         from .parameterized import Parameterized
         n = len(raw_list)
-        if not isinstance(existing_list, list) or len(existing_list) != n:
+        if not isinstance(existing_list, list):
             return [None] * n
         targets = [
             cls._nested_target(elem, param_types, ctx, has_plain_dict)[0]
@@ -1578,15 +1867,26 @@ class DictSerialization(Serialization):
         ]
         existing_counts = Counter(type(ex) for ex in existing_list if isinstance(ex, Parameterized))
         incoming_counts = Counter(tcls for tcls in targets if tcls is not None)
-        candidates: list[Parameterized | None] = [None] * n
-        for i, (elem, ex, tcls) in enumerate(zip(raw_list, existing_list, targets)):
-            if not isinstance(ex, Parameterized) or tcls is not type(ex):
+        states: dict[int, tuple[dict[str, t.Any], dict[str, t.Any]] | None] = {}
+        matches: list[list[int]] = [[] for _ in range(n)]
+        for i, (elem, tcls) in enumerate(zip(raw_list, targets)):
+            if tcls is None:
                 continue
-            if (existing_counts[tcls] == 1 and incoming_counts[tcls] == 1) or (
-                isinstance(elem, Mapping) and cls._matches_existing_item(ex, elem, ctx)
-            ):
-                candidates[i] = ex
-        return candidates
+            same_cls = [j for j, ex in enumerate(existing_list) if type(ex) is tcls]
+            if existing_counts[tcls] == 1 and incoming_counts[tcls] == 1:
+                matches[i] = same_cls
+                continue
+            for j in same_cls:
+                if j not in states:
+                    states[j] = cls._public_state(existing_list[j], ctx)
+                state = states[j]
+                if state is not None and cls._matches_state(state, elem, tcls.__name__, ctx):
+                    matches[i].append(j)
+        claimed = Counter(j for m in matches for j in m)
+        return [
+            existing_list[m[0]] if len(m) == 1 and claimed[m[0]] == 1 else None
+            for m in matches
+        ]
 
     # JSON Schema
 
@@ -1604,9 +1904,33 @@ class DictSerialization(Serialization):
         """Generate a Draft 2020-12 JSON Schema for a Parameterized class or instance."""
         ctx = _Context.create(safe, registry, type_key, unknown=unknown, include_preserved=False)
         result = cls._object_schema(pobj, ctx, subset, include_meta_schema=True)
+        result = cls._root_dispatch_schema(pobj, result, ctx)
         if ctx.defs:
             result['$defs'] = ctx.defs
         return result
+
+    @classmethod
+    def _root_dispatch_schema(
+        cls, pobj: Parameterized | type[Parameterized], schema: dict[str, t.Any], ctx: _Context,
+    ) -> dict[str, t.Any]:
+        """
+        Add the ``type_key`` dispatch ``from_dict`` accepts at the top level: a
+        class also accepts the tagged form of each registered subclass, an
+        instance accepts the tags of its own class.
+        """
+        target_cls = pobj if isinstance(pobj, type) else type(pobj)
+        if ctx.type_key in target_cls.param:
+            return schema
+        if not isinstance(pobj, type):
+            tags = [tag for tag, sub in ctx.registry.items() if sub is target_cls]
+            if tags:
+                schema['properties'][ctx.type_key] = {'enum': tags}
+            return schema
+        if not ctx.matching((target_cls,)):
+            return schema
+        tagged = cls._nested_schema((target_cls,), ctx, force_require_tag=True)
+        header: dict[str, t.Any] = {k: schema.pop(k) for k in ('$schema', 'title', 'description') if k in schema}
+        return {**header, 'anyOf': [schema, tagged]}
 
     @classmethod
     def param_schema(
@@ -1634,7 +1958,7 @@ class DictSerialization(Serialization):
         if type_schema is None:
             type_schema = JSONSerialization.param_schema(ptype, p, safe=False, subset=subset)
         if p.secret:
-            type_schema = _js.secret(_js.hide_options(type_schema))
+            type_schema = _js.allow_redacted(_js.hide_options(type_schema))
 
         enum_has_none = (
             isinstance(p, Selector) and not isinstance(p, ListSelector) and None in type_schema.get('enum', ())
@@ -1754,8 +2078,9 @@ class DictSerialization(Serialization):
         serialized: Mapping[str, t.Any],
         subset: Iterable[str] | None = None,
     ) -> dict[str, t.Any]:
-        _, deserialized, _ = cls._validate_dict(pobj, serialized, _Context.create(True, None, 'type'), subset)
-        return deserialized
+        ctx = _Context.create(True, None, 'type')
+        _, deserialized, _ = cls._validate_dict(pobj, serialized, ctx, subset)
+        return {k: cls._materialize(v, ctx) for k, v in deserialized.items()}
 
     @classmethod
     def serialize_parameter_value(cls, pobj: Parameterized | type[Parameterized], pname: str) -> t.Any:

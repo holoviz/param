@@ -1,5 +1,18 @@
 # Releases
 
+## Version 2.6.0
+
+Date: Unreleased
+
+### 🚀 Features
+
+- Add safe, dict-native serialization with `.param.to_dict()` and `.param.from_dict()`, `serializable` and `secret` Parameter attributes, and a Draft 2020-12 JSON Schema from `.param.schema()` ([#1282](https://github.com/holoviz/param/pull/1282))
+
+### 🔧 Compatibility
+
+- JSON serialization (`serialize_parameters`, `deserialize_parameters`, `serialize_value`, `deserialize_value`) now runs through the same conversion as `to_dict(safe=False)`. Its wire format is unchanged, except that the auto-generated instance `name` is no longer written; an explicitly set name still round-trips. JSON deserialization validates every field and raises one `param.ValidationError` (a `ValueError`) listing all invalid fields, and returns nothing unless every field is valid ([#1282](https://github.com/holoviz/param/pull/1282))
+- `.param.schema()` and `Parameter.schema()` return a Draft 2020-12 JSON Schema instead of the old flat mapping of parameter names to schemas: a document with `properties`, only standard JSON Schema `type` names, `default`, `pattern`, `items` for tuples and ranges, nested `properties` for Parameterized classes, and `writeOnly` for secrets. With `safe=True`, Parameter types outside the safe allowlist (for example `Array`, `DataFrame`, `Path`, `Bytes`, `Callable` or custom Parameter subclasses) raise `UnsafeserializableException`. The `JSONSerialization.<type>_schema` hooks and `param.serializer.JSONNullable` were removed; `JSONSerialization.param_schema()` returns the new per-parameter schema ([#1282](https://github.com/holoviz/param/pull/1282))
+
 ## Version 2.5.0
 
 Date: 2026-11-25

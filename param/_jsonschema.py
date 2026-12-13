@@ -311,7 +311,7 @@ def _calendardate(p, nested):
 def _date(p, nested):
     return copy.deepcopy(DATE_OR_DATETIME)
 
-def _color(p, nested):
+def _string_value(p, nested):
     return {'type': 'string'}
 
 def _string(p, nested):
@@ -376,7 +376,7 @@ def _builders() -> dict[type, Callable[[t.Any, t.Any], dict[str, t.Any]]]:
     from .parameterized import String
     return {
         ps.Boolean: _boolean, ps.Integer: _integer, ps.Number: _number,
-        ps.CalendarDate: _calendardate, ps.Date: _date, ps.Color: _color,
+        ps.CalendarDate: _calendardate, ps.Date: _date, ps.Color: _string_value,
         String: _string, ps.CalendarDateRange: _calendardaterange,
         ps.DateRange: _daterange, ps.Range: _range,
         ps.NumericTuple: _numerictuple, ps.Tuple: _tuple, ps.Dict: _dict,
@@ -412,9 +412,10 @@ def _dataframe(p, nested):
 
 @functools.cache
 def _described_builders() -> dict[type, Callable[[t.Any, t.Any], dict[str, t.Any]]]:
-    # Described in the schema but not enforced on input, where a file path is also accepted.
+    # Described in the schema but not enforced on input: Array and DataFrame also
+    # accept a file path, and a Path value is validated by the Parameter itself.
     from . import parameters as ps
-    return {ps.Array: _array, ps.DataFrame: _dataframe}
+    return {ps.Array: _array, ps.DataFrame: _dataframe, ps.Path: _string_value}
 
 
 def type_tuple(spec: t.Any) -> tuple[type, ...]:
@@ -452,7 +453,8 @@ def document_schema(
 ) -> dict[str, t.Any] | None:
     """
     Like :func:`parameter_schema`, but also describes the ``Array`` (nested
-    lists) and ``DataFrame`` (records) wire formats for a schema document.
+    lists), ``DataFrame`` (records) and ``Path`` (string) wire formats for a
+    schema document.
     """
     described = _described_builders()
     builders = _builders()

@@ -951,18 +951,12 @@ class TestDraft202012Schema:
         tree = TreeNode(label='root', children=[TreeNode(label='leaf')])
         tree_validator.validate(tree.param.to_dict(registry=tree_reg))
 
-    def test_legacy_json_schema_and_serializer_unchanged(self):
-        # Default schema() still returns legacy flat mapping
-        legacy = FullPrimitives.param.schema(subset=['count'])
-        assert list(legacy.keys()) == ['count']
-        assert '$schema' not in legacy
-        assert legacy['count']['type'] == 'integer'
-
-        # Explicit mode='json' with safe=True still returns legacy flat mapping
-        legacy_safe = FullPrimitives.param.schema(safe=True, subset=['count'])
-        assert list(legacy_safe.keys()) == ['count']
-        assert '$schema' not in legacy_safe
-        assert 'default' not in legacy_safe['count']
+    def test_default_schema_is_the_draft_2020_12_schema(self):
+        schema = FullPrimitives.param.schema(subset=['count'])
+        assert schema['$schema'] == DRAFT_2020_12_SCHEMA
+        assert list(schema['properties']) == ['count']
+        assert schema['properties']['count']['type'] == 'integer'
+        assert schema == FullPrimitives.param.schema(safe=True, subset=['count'])
 
         # mode='dict' defaults to safe=True
         dict_schema = FullPrimitives.param.schema(mode='dict', subset=['count'])
@@ -1151,9 +1145,10 @@ class TestUnsafeMode:
         restored = Holder.param.from_dict(data, safe=False)
         assert restored.child.x == 3
         assert restored.items[0].x == 4
-        assert Holder.param.schema(safe=False, mode='dict')['properties']['child']['anyOf'] == [
-            {'type': 'object'}, {'type': 'null'}
-        ]
+        child, null = Holder.param.schema(safe=False, mode='dict')['properties']['child']['anyOf']
+        assert null == {'type': 'null'}
+        assert child['properties']['x'] == {'type': 'integer', 'title': 'X', 'default': 1}
+        assert 'type' not in child['properties']
 
     @needs_pandas
     def test_unsafe_dataframe_uses_legacy_deserialize(self):
@@ -1353,18 +1348,7 @@ class TestSelectorMetadataAndSchema:
         assert 'o1' not in json.dumps(safe_schema)
         assert 'k1' not in json.dumps(safe_schema)
 
-        legacy_schema = SelSchema.param.schema(mode='json')
-        assert legacy_schema['closed_pub']['enum'] == ['a', 'b']
-        assert legacy_schema['open_pub']['enum'] == ['a', 'b']
-        assert 'enum' not in legacy_schema['closed_secret']
-        assert 'enum' not in legacy_schema['open_secret']
-        assert 'enum' not in legacy_schema['obj_secret']
-        assert legacy_schema['list_open']['items'] == {'enum': ['x', 'y']}
-        assert 'items' not in legacy_schema['list_secret']
-        assert 'LIVE-CRED' not in json.dumps(legacy_schema)
-        assert 's1' not in json.dumps(legacy_schema)
-        assert 'o1' not in json.dumps(legacy_schema)
-        assert 'k1' not in json.dumps(legacy_schema)
+        assert SelSchema.param.schema(mode='json') == safe_schema
 
 
 class TestSecretDiagnostics:
@@ -2130,14 +2114,13 @@ class TestJSONSchemaMapping:
             param.List, {'item_type': str, 'bounds': (0, 3)}
         )
 
-    def test_dict_and_legacy_schemas_share_numeric_bounds(self):
+    def test_json_and_dict_schemas_share_numeric_bounds(self):
         class P(param.Parameterized):
             x = param.Number(default=1, bounds=(0, 2), inclusive_bounds=(True, False))
 
-        legacy = P.param.schema()['x']
-        new = P.param.schema(mode='dict')['properties']['x']
-        for key in ('minimum', 'exclusiveMaximum'):
-            assert legacy[key] == new[key]
+        json_mode = P.param.schema()['properties']['x']
+        assert json_mode == P.param.schema(mode='dict')['properties']['x']
+        assert (json_mode['minimum'], json_mode['exclusiveMaximum']) == (0, 2)
 
 
 class TestSecretSelectorOptions:
@@ -2550,24 +2533,23 @@ class TestNumericBoundsFromSchema:
         assert kwargs['inclusive_bounds'] == inclusive
 
 
-class TestLegacySchemaCompatibility:
+class TestJSONModeSchema:
 
-    def test_safe_schema_keeps_the_flat_mapping(self):
+    def test_safe_schema_is_the_document(self):
         class S(param.Parameterized):
             x = param.Integer(default=1)
 
-        legacy = S.param.schema(safe=True)
-        assert '$schema' not in legacy
-        assert legacy == S.param.schema(safe=True, mode='json')
-        assert legacy['x']['type'] == 'integer'
+        schema = S.param.schema(safe=True)
+        assert schema['$schema'] == DRAFT_2020_12_SCHEMA
+        assert schema == S.param.schema(safe=True, mode='json') == S.param.schema(mode='dict')
+        assert schema['properties']['x']['type'] == 'integer'
 
-    def test_legacy_selector_types_follow_display_names(self):
+    def test_selector_options_keep_their_types(self):
         class S(param.Parameterized):
             x = param.Selector(objects=[1, '1'], default=1)
 
-        # Selector options with the same display name collapse in get_range.
-        assert S.param.schema()['x']['anyOf'] == [{'type': 'string'}]
-        assert S.param.schema()['x']['enum'] == [1, '1']
+        assert S.param.schema()['properties']['x']['enum'] == [1, '1']
+        assert 'anyOf' not in S.param.schema()['properties']['x']
 
 
 class TestJSONAndDictParity:
@@ -2798,7 +2780,7 @@ class TestOneShotSubsets:
     def test_json_serialize_and_schema_with_an_iterator_subset(self):
         b = self.B(x=1, y=2)
         assert json.loads(b.param.serialize_parameters(subset=iter(['x']))) == {'x': 1}
-        assert set(self.B.param.schema(subset=iter(['x']))) == {'x'}
+        assert set(self.B.param.schema(subset=iter(['x']))['properties']) == {'x'}
 
     def test_dict_mode_with_an_iterator_subset(self):
         b = self.B(x=1, y=2)

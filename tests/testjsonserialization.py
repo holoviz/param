@@ -53,7 +53,7 @@ class TestSet(param.Parameterized):
 
     numpy_params = ['r','y']
     pandas_params = ['s','t','u','z']
-    conditionally_unsafe = ['f', 'o']
+    conditionally_unsafe = ['o']
 
     a = param.Integer(default=5, doc='Example doc', bounds=(2,30), inclusive_bounds=(True, False))
     b = param.Number(default=4.3, allow_None=True)
@@ -287,42 +287,35 @@ class TestJSONSerialization(TestSerialization):
 
 class TestJSONSchema(unittest.TestCase):
 
+    a_schema = {
+        'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30, 'title': 'A', 'description': 'Example doc',
+    }
+
     def test_serialize_integer_schema_class(self):
         if validate is None:
             raise SkipTest('jsonschema needed for schema validation testing')
-        param_schema = TestSet.param.schema(safe=True, subset=['a'], mode='json')
-        schema = {"type" : "object", "properties" : param_schema}
+        schema = TestSet.param.schema(safe=True, subset=['a'], mode='json')
+        self.assertEqual(schema['$schema'], 'https://json-schema.org/draft/2020-12/schema')
+        self.assertEqual(schema['properties'], {'a': {**self.a_schema, 'default': 5}})
         serialized = json.loads(TestSet.param.serialize_parameters(subset=['a']))
-        self.assertEqual({'a':
-                          {'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30,
-                           'description': 'Example doc', 'title': 'A'}},
-                         param_schema)
         validate(instance=serialized, schema=schema)
 
     def test_serialize_integer_schema_class_invalid(self):
         if validate is None:
             raise SkipTest('jsonschema needed for schema validation testing')
-        param_schema = TestSet.param.schema(safe=True, subset=['a'], mode='json')
-        schema = {"type" : "object", "properties" : param_schema}
-        self.assertEqual({'a':
-                          {'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30,
-                           'description': 'Example doc', 'title': 'A'}},
-                         param_schema)
-
-        exception = "1 is not of type 'object'"
-        with self.assertRaisesRegex(ValidationError, exception):
+        schema = TestSet.param.schema(safe=True, subset=['a'], mode='json')
+        with self.assertRaisesRegex(ValidationError, "1 is not of type 'object'"):
             validate(instance=1, schema=schema)
+        with self.assertRaisesRegex(ValidationError, "30 is greater than or equal to the maximum of 30"):
+            validate(instance={'a': 30}, schema=schema)
 
     def test_serialize_integer_schema_instance(self):
         if validate is None:
             raise SkipTest('jsonschema needed for schema validation testing')
-        param_schema = test.param.schema(safe=True, subset=['a'], mode='json')
-        schema = {"type" : "object", "properties" : param_schema}
+        schema = test.param.schema(safe=True, subset=['a'], mode='json')
+        self.assertEqual(schema['properties'], {'a': {**self.a_schema, 'default': 5}})
         serialized = json.loads(test.param.serialize_parameters(subset=['a']))
-        self.assertEqual({'a':
-                          {'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30,
-                           'description': 'Example doc', 'title': 'A'}},
-                         param_schema)
+        self.assertEqual(serialized, {'a': 29})
         validate(instance=serialized, schema=schema)
 
     @np_skip
@@ -342,14 +335,16 @@ class TestJSONSchema(unittest.TestCase):
             raise SkipTest('jsonschema needed for schema validation testing')
 
         for param_name in list(test.param):
+            if param_name == 'name':
+                continue
             class_schema = TestSet.param.schema(safe=False, subset=[param_name], mode='json')
             instance_schema = test.param.schema(safe=False, subset=[param_name], mode='json')
-            self.assertEqual(class_schema, instance_schema)
+            self.assertEqual(class_schema['properties'], instance_schema['properties'])
 
-            instance_serialization_val = test.param.serialize_parameters(subset=[param_name])
+            instance_serialization_val = json.loads(test.param.serialize_parameters(subset=[param_name]))
             validate(instance=instance_serialization_val, schema=class_schema)
 
-            class_serialization_val = TestSet.param.serialize_parameters(subset=[param_name])
+            class_serialization_val = json.loads(TestSet.param.serialize_parameters(subset=[param_name]))
             validate(instance=class_serialization_val, schema=class_schema)
 
     def test_conditionally_unsafe(self):
@@ -357,19 +352,19 @@ class TestJSONSchema(unittest.TestCase):
             with self.assertRaisesRegex(param.serializer.UnsafeserializableException,''):
                 test.param.schema(safe=True, subset=[param_name], mode='json')
 
-    def test_open_non_secret_selector_keeps_enum_in_legacy_json_schema(self):
+    def test_open_selectors_accept_any_scalar(self):
         class OpenSelectors(param.Parameterized):
             sel = param.Selector(default='a', objects=['a', 'b'], check_on_set=False)
             obj_sel = param.ObjectSelector(default='a', objects=['a', 'b'], check_on_set=False)
             list_sel = param.ListSelector(default=['x'], objects=['x', 'y'], check_on_set=False)
 
-        for schema in (
-            OpenSelectors.param.schema(),
-            OpenSelectors.param.schema(safe=True, mode='json'),
-        ):
-            self.assertEqual(schema['sel']['enum'], ['a', 'b'])
-            self.assertEqual(schema['obj_sel']['enum'], ['a', 'b'])
-            self.assertEqual(schema['list_sel']['items'], {'enum': ['x', 'y']})
+        schema = OpenSelectors.param.schema()
+        self.assertEqual(schema, OpenSelectors.param.schema(safe=True, mode='json'))
+        props = schema['properties']
+        for name in ('sel', 'obj_sel'):
+            self.assertNotIn('enum', props[name])
+            self.assertEqual(props[name]['anyOf'][0], {'type': 'boolean'})
+        self.assertNotIn('enum', props['list_sel']['items'])
 
 
 # JSON values go through the dict serialization core with safe=False.
@@ -482,17 +477,87 @@ def test_json_deserialize_skips_keys_outside_subset():
     assert P.param.deserialize_parameters('{"a": 3, "b": "not an int"}', subset=['a']) == {'a': 3}
 
 
-def test_legacy_schema_is_deprecated():
-    with pytest.warns(param._utils.ParamDeprecationWarning, match=r"schema\(mode='dict'\)"):
-        legacy = TestSet.param.schema(subset=['a'])
-    with pytest.warns(param._utils.ParamDeprecationWarning):
-        assert TestSet.param.schema(safe=True, subset=['a'], mode='json') == legacy
-    assert legacy == {'a': {
-        'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30, 'description': 'Example doc', 'title': 'A',
-    }}
-    # The per-parameter schema hook used by extensions is not deprecated.
-    assert JSONSerialization.param_schema('String', param.String()) == {'type': 'string'}
-    assert 'properties' in TestSet.param.schema(subset=['a'], mode='dict')
+def test_schema_is_the_draft_2020_12_document():
+    schema = TestSet.param.schema(subset=['a'])
+    assert schema == TestSet.param.schema(safe=True, subset=['a'], mode='json')
+    assert schema == TestSet.param.schema(subset=['a'], mode='dict')
+    assert schema['type'] == 'object'
+    assert schema['properties']['a'] == {
+        'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30, 'title': 'A',
+        'description': 'Example doc', 'default': 5,
+    }
+    assert TestSet.param.a.schema() == schema['properties']['a']
+
+
+def test_param_schema_of_a_custom_parameter_type():
+    # A Parameter subclass may reuse the schema of another type by name.
+    class Multiline(param.String):
+        def schema(self, safe=False, subset=None, mode='json'):
+            return self._serializers[mode].param_schema('String', self, safe=safe, subset=subset)
+
+    class P(param.Parameterized):
+        text = Multiline(default='a', regex='^[a-z]*$', doc='Some text')
+
+    assert P.param.text.schema() == {
+        'type': 'string', 'pattern': '^[a-z]*$', 'title': 'Text', 'description': 'Some text', 'default': 'a',
+    }
+    assert JSONSerialization.param_schema('String', param.String(allow_None=True)) == {
+        'anyOf': [{'type': 'string'}, {'type': 'null'}], 'default': '',
+    }
+
+
+def test_custom_parameter_schema_follows_its_param_base_type():
+    class Percent(param.Number):
+        pass
+
+    class Opaque(param.Parameter):
+        pass
+
+    class P(param.Parameterized):
+        share = Percent(default=5, bounds=(0, 100))
+        blob = Opaque(default=object())
+
+    props = P.param.schema()['properties']
+    assert props['share'] == {'type': 'number', 'minimum': 0, 'maximum': 100, 'title': 'Share', 'default': 5}
+    # Any JSON value, and a default JSON cannot encode is left out.
+    assert props['blob'] == {'title': 'Blob'}
+    with pytest.raises(UnsafeserializableException):
+        P.param.schema(safe=True)
+
+
+def test_json_schema_describes_unregistered_nested_objects():
+    class Child(param.Parameterized):
+        x = param.Integer(default=1, bounds=(0, 5))
+
+    class P(param.Parameterized):
+        child = param.ClassSelector(class_=Child, default=Child(x=2))
+        items = param.List(item_type=Child, default=[Child(x=3)])
+        anything = param.ClassSelector(class_=param.Parameterized, default=None, allow_None=True)
+
+    props = P.param.schema()['properties']
+    assert props['child']['properties']['x'] == {
+        'type': 'integer', 'minimum': 0, 'maximum': 5, 'title': 'X', 'default': 1,
+    }
+    assert props['child']['default'] == {'x': 2}
+    assert props['items']['items']['properties']['x'] == props['child']['properties']['x']
+    assert props['anything']['anyOf'][0] == {'type': 'object'}
+    if validate is not None:
+        validate(instance=json.loads(P().param.serialize_parameters()), schema=P.param.schema())
+        with pytest.raises(ValidationError):
+            validate(instance={'child': {'x': 9}}, schema=P.param.schema())
+    with pytest.raises(UnsafeserializableException):
+        P.param.schema(safe=True)
+
+
+def test_json_schema_validates_every_parameter_type(tmp_path):
+    if validate is None:
+        pytest.skip('jsonschema needed for schema validation testing')
+    path = tmp_path / 'a.txt'
+    path.write_text('')
+    AllTypes = _all_types(str(path), str(tmp_path))
+    schema = AllTypes.param.schema()
+    validate(instance=json.loads(AllTypes().param.serialize_parameters()), schema=schema)
+    assert schema['properties']['date']['default'] == '2020-01-02T03:04:05.000006'
 
 
 @np_skip
@@ -521,22 +586,3 @@ def test_dataframe_and_array_dict_schema_match_their_wire_format():
         P.param.schema(mode='dict', subset=['array'])
     with pytest.raises(UnsafeserializableException):
         P.param.schema(mode='dict', subset=['frame'])
-
-
-def test_custom_schema_hook_on_a_mapped_subclass(monkeypatch):
-    class Percent(param.Number):
-        pass
-
-    def percent_schema(cls, p, safe=False):
-        return {'type': 'number', 'minimum': 0, 'maximum': 100, 'format': 'percent'}
-
-    monkeypatch.setattr(JSONSerialization, 'percent_schema', classmethod(percent_schema), raising=False)
-
-    class P(param.Parameterized):
-        share = Percent(default=5)
-        plain = param.Number(default=5)
-
-    legacy = P.param.schema(subset=['share'])['share']
-    dict_schema = P.param.schema(mode='dict', safe=False)['properties']
-    assert legacy['format'] == dict_schema['share']['format'] == 'percent'
-    assert 'format' not in dict_schema['plain']

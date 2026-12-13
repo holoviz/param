@@ -11,7 +11,6 @@ import math
 import re
 import textwrap
 import typing as t
-import warnings
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -23,7 +22,6 @@ if t.TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from .parameterized import Parameter, Parameterized
-    from .parameters import Tuple
 
 
 
@@ -147,11 +145,6 @@ def _is_redacted(p: Parameter, value: t.Any) -> bool:
     return p.secret and type(value) is str and value == REDACTED
 
 
-def JSONNullable(json_type):
-    """Express a JSON schema type as nullable to easily support Parameters that allow_None."""
-    return {'anyOf': [ json_type, {'type': 'null'}] }
-
-
 
 class Serialization:
     """Base class used to implement different types of serialization."""
@@ -214,26 +207,16 @@ class Serialization:
 
 class JSONSerialization(Serialization):
     """
-    Class responsible for specifying JSON serialization, deserialization
-    and JSON schemas for Parameters and Parameterized classes and
-    objects.
+    JSON serialization, deserialization and JSON Schemas for Parameters
+    and Parameterized classes and objects.
 
-    Values are converted by the :class:`DictSerialization` core with
-    ``safe=False`` and encoded with :meth:`dumps`, keeping the legacy
-    ``Date``/``DateRange`` wire format. Deserialization validates every
-    field and raises one aggregated :class:`ValidationError`.
-
-    The per-parameter ``<ptype>_schema`` methods build the legacy schema
-    returned by :meth:`schema`, which is deprecated in favour of
-    ``.param.schema(mode='dict')``.
+    A thin wrapper over the :class:`DictSerialization` core with
+    ``safe=False``: values are converted by the dict core, keeping the
+    legacy ``Date``/``DateRange`` wire format, and encoded with
+    :meth:`dumps`. Deserialization validates every field and raises one
+    aggregated :class:`ValidationError`. Schemas are the Draft 2020-12
+    schemas of the dict core, with defaults in the JSON wire format.
     """
-
-    unserializable_parameter_types = ['Callable']
-
-    json_schema_literal_types = {
-        int:'integer', float:'number', str:'string',
-        type(None): 'null'
-    }
 
     @classmethod
     def loads(cls, serialized: str) -> t.Any:
@@ -251,41 +234,13 @@ class JSONSerialization(Serialization):
         *,
         safe: bool = False
     ) -> dict[str, t.Any]:
-        """
-        Return the legacy flat mapping of parameter names to per-parameter schemas.
-
-        .. deprecated:: 2.6.0
-           Use ``.param.schema(mode='dict')`` for a Draft 2020-12 JSON Schema.
-        """
-        from ._utils import ParamDeprecationWarning, _find_stack_level
-        warnings.warn(
-            "The legacy JSON schema (schema() with mode='json') has been deprecated and will be "
-            "removed in a future version. Use schema(mode='dict') for a Draft 2020-12 JSON Schema.",
-            category=ParamDeprecationWarning,
-            stacklevel=_find_stack_level(),
-        )
-        return cls._legacy_schema(pobj, subset, safe=safe)
+        return _JSONValues.schema(pobj, subset, safe=safe)
 
     @classmethod
-    def _legacy_schema(
-        cls,
-        pobj: Parameterized | type[Parameterized],
-        subset: Iterable[str] | None = None,
-        *,
-        safe: bool = False
+    def param_schema(
+        cls, ptype: str, p: Parameter, safe: bool = False, subset: Iterable[str] | None = None
     ) -> dict[str, t.Any]:
-        schema: dict[str, t.Any] = {}
-        params = t.cast('t.Any', pobj).param
-        subset = _subset_names(subset)
-        for name, p in params.objects('existing').items():
-            if subset is not None and name not in subset:
-                continue
-            schema[name] = p.schema(safe=safe)
-            if p.doc:
-                schema[name]['description'] = textwrap.dedent(p.doc).replace('\n', ' ').strip()
-            if p.label:
-                schema[name]['title'] = p.label
-        return schema
+        return _JSONValues.param_schema(ptype, p, safe=safe, subset=subset)
 
     @classmethod
     def serialize_parameters(
@@ -307,27 +262,6 @@ class JSONSerialization(Serialization):
             data = {k: v for k, v in data.items() if k in subset}
         return _JSONValues.deserialize_parameters(pobj, data, subset)
 
-    # Parameter level methods
-
-    @classmethod
-    def _get_method(cls, ptype: str, suffix: str) -> Callable[..., t.Any] | None:
-        """Return specialized method if available, otherwise None."""
-        method_name = ptype.lower()+'_' + suffix
-        return getattr(cls, method_name, None)
-
-    @classmethod
-    def param_schema(
-        cls, ptype: str, p: Parameter, safe: bool = False, subset: Iterable[str] | None = None
-    ) -> dict[str, t.Any]:
-        if ptype in cls.unserializable_parameter_types:
-            raise UnserializableException
-        dispatch_method = cls._get_method(ptype, 'schema')
-        if dispatch_method:
-            schema = dispatch_method(p, safe=safe)
-        else:
-            schema = {'type': ptype.lower()}
-        return JSONNullable(schema) if p.allow_None else schema
-
     @classmethod
     def serialize_parameter_value(cls, pobj: Parameterized | type[Parameterized], pname: str) -> str:
         return cls.dumps(_JSONValues.serialize_parameter_value(pobj, pname))
@@ -338,191 +272,19 @@ class JSONSerialization(Serialization):
     ) -> t.Any:
         return _JSONValues.deserialize_parameter_value(pobj, pname, cls.loads(value))
 
-    # Custom Schemas
-
-    @classmethod
-    def class__schema(cls, class_: t.Any, safe: bool = False) -> dict[str, t.Any]:
-        from .parameterized import Parameterized
-        if isinstance(class_, tuple):
-            return {'anyOf': [cls.class__schema(cls_) for cls_ in class_]}
-        elif class_ in cls.json_schema_literal_types:
-            return {'type': cls.json_schema_literal_types[class_]}
-        elif issubclass(class_, Parameterized):
-            return {'type': 'object', 'properties': cls._legacy_schema(class_, safe=safe)}
-        else:
-            return {'type': 'object'}
-
-    @classmethod
-    def array_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        if safe is True:
-            msg = ('Array is not guaranteed to be safe for '
-                   'serialization as the dtype is unknown')
-            raise UnsafeserializableException(msg)
-        return {'type': 'array'}
-
-    @classmethod
-    def classselector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        return cls.class__schema(p.class_, safe=safe)
-
-    @classmethod
-    def dict_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        if safe is True:
-            msg = ('Dict is not guaranteed to be safe for '
-                   'serialization as the key and value types are unknown')
-            raise UnsafeserializableException(msg)
-        return {'type': 'object'}
-
-    @classmethod
-    def date_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        return {'type': 'string', 'format': 'date-time'}
-
-    @classmethod
-    def calendardate_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        return {'type': 'string', 'format': 'date'}
-
-    @classmethod
-    def tuple_schema(cls, p: Tuple, safe: bool = False) -> dict[str, t.Any]:
-        return _js.fixed_length({'type': 'array'}, p.length)
-
-    @classmethod
-    def number_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        schema: dict[str, object] = {'type': p.__class__.__name__.lower() }
-        return cls.declare_numeric_bounds(schema, p.bounds, p.inclusive_bounds)
-
-    @classmethod
-    def declare_numeric_bounds(
-        cls,
-        schema: dict[str, t.Any],
-        bounds: tuple[t.Any | None, t.Any | None] | None,
-        inclusive_bounds: tuple[bool, bool],
-    ) -> dict[str, t.Any]:
-        """Given an applicable numeric schema, augment with bounds information."""
-        return _js.numeric_bounds(schema, bounds, inclusive_bounds)
-
-    @classmethod
-    def integer_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        return cls.number_schema(p)
-
-    @classmethod
-    def numerictuple_schema(cls, p: Tuple, safe: bool = False) -> dict[str, t.Any]:
-        schema = cls.tuple_schema(p, safe=safe)
-        schema['additionalItems'] = {'type': 'number'}
-        return schema
-
-    @classmethod
-    def xycoordinates_schema(cls, p: Tuple, safe: bool = False) -> dict[str, t.Any]:
-        return cls.numerictuple_schema(p, safe=safe)
-
-    @classmethod
-    def range_schema(cls, p: Tuple, safe: bool = False) -> dict[str, t.Any]:
-        schema = cls.tuple_schema(p, safe=safe)
-        bounded_number = cls.declare_numeric_bounds(
-            {'type': 'number'}, p.bounds, p.inclusive_bounds)
-        schema['additionalItems'] = bounded_number
-        return schema
-
-    @classmethod
-    def list_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        schema: dict[str, object] = {'type': 'array'}
-        if safe is True and p.item_type is None:
-            msg = ('List without a class specified cannot be guaranteed '
-                   'to be safe for serialization')
-            raise UnsafeserializableException(msg)
-        if p.item_type is not None:
-            schema['items'] = cls.class__schema(p.item_type, safe=safe)
-        return schema
-
-    @classmethod
-    def objectselector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        try:
-            allowed_types = [{'type': cls.json_schema_literal_types[type(obj)]}
-                             for obj in p.objects]
-        except Exception:
-            if safe is True:
-                msg = ('ObjectSelector cannot be guaranteed to be safe for '
-                       'serialization due to unserializable type in objects')
-                raise UnsafeserializableException(msg)
-            return {}
-        if p.secret:
-            return {}
-        return {'anyOf': allowed_types, 'enum': list(p.objects)}
-
-    @classmethod
-    def selector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        try:
-            allowed_types = [{'type': cls.json_schema_literal_types[type(obj)]}
-                             for obj in p.objects.values()]
-        except Exception:
-            if safe is True:
-                msg = ('Selector cannot be guaranteed to be safe for '
-                       'serialization due to unserializable type in objects')
-                raise UnsafeserializableException(msg)
-            return {}
-        if p.secret:
-            return {}
-        return {'anyOf': allowed_types, 'enum': list(p.objects)}
-
-    @classmethod
-    def listselector_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        if p.objects is None:
-            if safe is True:
-                msg = ('ListSelector cannot be guaranteed to be safe for '
-                       'serialization as allowed objects unspecified')
-                raise UnsafeserializableException(msg)
-            return {'type': 'array'}
-        for obj in p.objects:
-            if type(obj) not in cls.json_schema_literal_types:
-                msg = 'ListSelector cannot serialize type %s' % type(obj)
-                raise UnserializableException(msg)
-        if p.secret:
-            return {'type': 'array'}
-        return {'type': 'array', 'items': {'enum': list(p.objects)}}
-
-    @classmethod
-    def dataframe_schema(cls, p: Parameter, safe: bool = False) -> dict[str, t.Any]:
-        schema: dict[str, object] = {'type': 'array'}
-        if safe is True:
-            msg = ('DataFrame is not guaranteed to be safe for '
-                   'serialization as the column dtypes are unknown')
-            raise UnsafeserializableException(msg)
-        if p.columns is None:
-            schema['items'] = {'type': 'object'}
-            return schema
-
-        mincols, maxcols = None, None
-        if isinstance(p.columns, int):
-            mincols, maxcols = p.columns, p.columns
-        elif isinstance(p.columns, tuple):
-            mincols, maxcols = p.columns
-
-        if isinstance(p.columns, int) or isinstance(p.columns, tuple):
-            schema['items'] =  {'type': 'object', 'minItems': mincols,
-                                'maxItems': maxcols}
-
-        if isinstance(p.columns, list) or isinstance(p.columns, set):
-            literal_types = [{'type':el} for el in cls.json_schema_literal_types.values()]
-            allowable_types = {'anyOf': literal_types}
-            properties = {name: allowable_types for name in p.columns}
-            schema['items'] =  {'type': 'object', 'properties': properties}
-
-        minrows, maxrows = None, None
-        if isinstance(p.rows, int):
-            minrows, maxrows = p.rows, p.rows
-        elif isinstance(p.rows, tuple):
-            minrows, maxrows = p.rows
-
-        if minrows is not None:
-            schema['minItems'] = minrows
-        if maxrows is not None:
-            schema['maxItems'] = maxrows
-
-        return schema
-
 
 _SAFE_SCALAR_TYPES = (type(None), bool, int, float, str)
 _SAFE_PRIMITIVE_TYPE_OBJECTS = tuple(_js.JSON_TYPES)
 
 DRAFT_2020_12_SCHEMA = _js.DRAFT_2020_12
+
+
+def _json_encodable(value: t.Any) -> bool:
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _is_rx(val: t.Any) -> bool:
@@ -983,8 +745,8 @@ class _Context:
     secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None = None
     reverse_registry: dict[type[Parameterized], str] = field(default_factory=dict)
     defs: dict[str, dict[str, t.Any]] = field(default_factory=dict)
-    def_names: dict[tuple[type[Parameterized], str, bool], str] = field(default_factory=dict)
-    visiting: set[tuple[type[Parameterized], str, bool]] = field(default_factory=set)
+    def_names: dict[tuple[type[Parameterized], str | None, bool], str] = field(default_factory=dict)
+    visiting: set[tuple[type[Parameterized], str | None, bool]] = field(default_factory=set)
     walk: _Walk = field(default_factory=_Walk)
     serializing: set[int] = field(default_factory=set)
 
@@ -1007,14 +769,17 @@ class _Context:
         """Whether plain dicts and registered Parameterized types share a parameter."""
         return dict in target_types and bool(self.matching(target_types))
 
-    def def_name(self, subcls: type[Parameterized], tag: str, require_tag: bool) -> str:
+    def def_name(self, subcls: type[Parameterized], tag: str | None, require_tag: bool) -> str:
         """Return a unique, stable JSON-Pointer-safe ``$defs`` key for ``(subcls, tag, require_tag)``."""
         key = (subcls, tag, require_tag)
         if key in self.def_names:
             return self.def_names[key]
         safe_cls = _DEF_NAME_UNSAFE_RE.sub('_', subcls.__name__).strip('_') or 'Parameterized'
-        safe_tag = _DEF_NAME_UNSAFE_RE.sub('_', tag).strip('_') or 'tag'
-        base = candidate = f'{safe_cls}__{safe_tag}'
+        if tag is None:
+            base = candidate = safe_cls
+        else:
+            safe_tag = _DEF_NAME_UNSAFE_RE.sub('_', tag).strip('_') or 'tag'
+            base = candidate = f'{safe_cls}__{safe_tag}'
         used = set(self.def_names.values())
         suffix = 2
         while candidate in used:
@@ -2118,14 +1883,8 @@ class DictSerialization(Serialization):
         if ctx.safe:
             _check_safe_parameter(p, ctx.registry)
 
-        legacy = p._serializers.get('json', JSONSerialization)
-        hook = cls._custom_schema_hook(p, legacy)
-        if hook is not None:
-            type_schema = hook(p, safe=False)
-        else:
-            type_schema = _js.document_schema(p, lambda types: cls._types_schema(types, ctx))
-        if type_schema is None:
-            type_schema = legacy.param_schema(ptype, p, safe=False, subset=subset)
+        # A Parameter type without a mapping accepts any JSON value.
+        type_schema = _js.document_schema(p, lambda types: cls._types_schema(types, ctx)) or {}
         if p.secret:
             type_schema = _js.allow_redacted(_js.hide_options(type_schema))
 
@@ -2146,27 +1905,15 @@ class DictSerialization(Serialization):
             prop_schema['readOnly'] = True
         if not (p.secret or _is_required or p.default_factory is not None or p.default is Undefined):
             try:
-                prop_schema['default'] = cls._value_to_dict(p, p.default, ctx, p.name or '')
+                default = cls._value_to_dict(p, p.default, ctx, p.name or '')
             except UnsafeserializableException:
                 if ctx.safe:
                     raise
+            else:
+                # Unsafe values are not checked, so only keep a default JSON can encode.
+                if ctx.safe or _json_encodable(default):
+                    prop_schema['default'] = default
         return prop_schema
-
-    @staticmethod
-    def _custom_schema_hook(p: Parameter, legacy: type[Serialization]) -> Callable[..., t.Any] | None:
-        """
-        Return the legacy ``<ptype>_schema`` hook of a custom Parameter type,
-        which takes precedence over the mapping of a Param type it subclasses.
-        """
-        mapped = (*_js._described_builders(), *_js._builders())
-        for klass in type(p).__mro__:
-            if klass in mapped:
-                return None
-            if klass.__module__.split('.')[0] != 'param':
-                hook = getattr(legacy, f'{klass.__name__.lower()}_schema', None)
-                if hook is not None:
-                    return hook
-        return None
 
     @classmethod
     def _types_schema(cls, types: tuple[type, ...], ctx: _Context) -> dict[str, t.Any] | None:
@@ -2190,13 +1937,23 @@ class DictSerialization(Serialization):
         force_require_tag: bool = False,
         subset: frozenset[str] | None = None,
     ) -> dict[str, t.Any]:
-        matching = ctx.matching(target_types)
+        matching: list[tuple[str | None, type[Parameterized]]] = list(ctx.matching(target_types))
         if not matching:
-            return {'type': 'object'}
+            from .parameterized import Parameterized
+            param_types, _ = _split_types(target_types)
+            # Without a registry the unsafe mode writes and reads a nested
+            # object untagged, as an instance of the declared class; the
+            # Parameterized base class says nothing about its fields.
+            declared = [
+                t.cast('type[Parameterized]', subcls) for subcls in param_types if subcls is not Parameterized
+            ]
+            if ctx.safe or not declared:
+                return {'type': 'object'}
+            matching = [(None, subcls) for subcls in declared]
         require_tag = force_require_tag or len(matching) > 1
         branches: list[dict[str, t.Any]] = []
         for tag, subcls in matching:
-            if subset is not None:
+            if subset is not None and tag is not None:
                 sub = cls._object_schema(subcls, ctx, subset)
                 sub['properties'] = {**sub.get('properties', {}), ctx.type_key: {'const': tag}}
                 sub['required'] = sorted({*sub.get('required', []), ctx.type_key})
@@ -2214,16 +1971,20 @@ class DictSerialization(Serialization):
                 sub = cls._object_schema(subcls, ctx)
             finally:
                 ctx.visiting.discard(visit_key)
-            sub['properties'] = {**sub.get('properties', {}), ctx.type_key: {'const': tag}}
-            if require_tag:
-                sub['required'] = sorted({*sub.get('required', []), ctx.type_key})
+            if tag is not None:
+                sub['properties'] = {**sub.get('properties', {}), ctx.type_key: {'const': tag}}
+                if require_tag:
+                    sub['required'] = sorted({*sub.get('required', []), ctx.type_key})
             # A recursive reference to this class was recorded: hoist it into $defs.
             if def_name in ctx.defs:
                 ctx.defs[def_name] = sub
                 branches.append(ref)
             else:
                 branches.append(sub)
-        return branches[0] if len(branches) == 1 else {'oneOf': branches}
+        if len(branches) == 1:
+            return branches[0]
+        # Untagged classes may accept the same object, so any of them may match.
+        return {'oneOf' if matching[0][0] is not None else 'anyOf': branches}
 
     @classmethod
     def _object_schema(

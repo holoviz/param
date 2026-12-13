@@ -2121,11 +2121,11 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         mode: str = 'json',
     ) -> dict[str, t.Any]:
         """
-        Generate a schema for the parameters of the :class:`Parameterized` object.
+        Generate a Draft 2020-12 JSON Schema for the values of this parameter.
 
-        This method returns a schema representation of the object's parameters,
-        including metadata such as types, default values, and documentation.
-        The schema format is determined by the specified serialization mode.
+        The schema includes the parameter's constraints and metadata such as
+        its default value, label and documentation, as produced by the
+        serializer registered for ``mode``.
 
         Parameters
         ----------
@@ -2156,7 +2156,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         Get the schema in JSON format:
 
         >>> instance.param.a.schema()
-        {'type': 'number', 'minimum': 0, 'maximum': 10}
+        {'type': 'number', 'minimum': 0, 'maximum': 10, 'title': 'A', 'description': 'A numeric parameter.', 'default': 1}
         """
         if mode not in  self._serializers:
             raise KeyError(f'Mode {mode!r} not in available serialization formats {list(self._serializers.keys())!r}')
@@ -4505,21 +4505,23 @@ class Parameters:
         unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
     ) -> dict[str, t.Any]:
         """
-        Generate a schema for the parameters on this :class:`Parameterized` object.
+        Generate a Draft 2020-12 JSON Schema for the parameters on this :class:`Parameterized` object.
 
-        With the default ``mode='json'`` this returns the legacy flat mapping
-        of parameter names to per-parameter schemas from
-        :class:`~param.serializer.JSONSerialization`.
-
-        .. deprecated:: 2.6.0
-           ``mode='json'`` emits a deprecation warning; use ``mode='dict'``.
-
-        With ``mode='dict'`` this returns a full Draft 2020-12 JSON Schema
-        document for the serializable parameters, as accepted by
-        :meth:`from_dict` and produced by :meth:`to_dict`: ``anyOf`` for
+        The schema describes the serializable parameters as accepted by
+        :meth:`deserialize_parameters` and :meth:`from_dict` and produced by
+        :meth:`serialize_parameters` and :meth:`to_dict`: ``anyOf`` for
         nullable parameters, bounds, ``enum``, ``items``, nested
         ``properties``/``required``, ``default``, ``title``, ``description``,
-        and ``writeOnly`` for ``secret=True`` parameters.
+        ``readOnly`` and ``writeOnly`` for ``secret=True`` parameters.
+
+        ``mode='json'`` (the default) gives defaults in the JSON wire format
+        and does not refuse unsafe parameters unless ``safe=True``;
+        ``mode='dict'`` refuses them by default and accepts a ``registry``
+        of nested :class:`Parameterized` classes.
+
+        .. versionchanged:: 2.6.0
+           The ``'json'`` mode returns a Draft 2020-12 JSON Schema document
+           instead of a flat mapping of parameter names to schemas.
 
         Parameters
         ----------
@@ -4566,7 +4568,7 @@ class Parameters:
 
         Generate the schema for all parameters:
 
-        >>> schema = p.param.schema(mode='dict')
+        >>> schema = p.param.schema()
         >>> schema['properties']['a']
         {'type': 'number', 'minimum': 0, 'maximum': 10, 'title': 'A', 'description': 'A numeric parameter', 'default': 1}
         """

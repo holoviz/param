@@ -4463,8 +4463,10 @@ class Parameters:
         ValidationError
             If any field is invalid, nothing is constructed or modified. If
             every field is valid but the constructor or the update itself
-            fails (for example in a watcher), the error has code
-            ``'apply_error'`` and the instance's previous parameter values,
+            fails (for example in a watcher) with a ``ValueError``, a
+            ``TypeError`` or any failure involving a secret, the error has
+            code ``'apply_error'``; other exceptions are re-raised. In both
+            cases the instance's previous parameter values,
             reference bindings and ``constant``/``readonly`` settings are
             restored without notifying watchers again. Values that still
             cannot be restored are named in the error; side effects of

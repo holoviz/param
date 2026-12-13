@@ -2282,6 +2282,37 @@ class TestNestedInstancePolicy:
         assert 'sentinel' not in str(excinfo.value)
         assert [c.token for c in root.children] == ['a', 'b']
 
+    def test_replacing_protected_child_with_other_class_is_rejected(self):
+        Child, Root, reg = self._classes()
+
+        class Sub(Child):
+            pass
+
+        reg = {**reg, 's': Sub}
+        root = Root(child=Child(token='orig'))
+        root.child.param.token.secret = True
+        with pytest.raises(param.ValidationError) as excinfo:
+            root.param.from_dict({'child': {'type': 's', 'token': 'LEAK'}}, registry=reg)
+        assert {e['code'] for e in excinfo.value.errors} == {'secret_error'}
+        assert 'LEAK' not in str(excinfo.value)
+        assert root.child.token == 'orig'
+        assert type(root.child) is Child
+
+    def test_replacing_protected_list_child_with_other_class_is_rejected(self):
+        Child, Root, reg = self._classes()
+
+        class Sub(Child):
+            pass
+
+        reg = {**reg, 's': Sub}
+        root = Root(children=[Child(token='k1')])
+        root.children[0].param.token.secret = True
+        with pytest.raises(param.ValidationError) as excinfo:
+            root.param.from_dict({'children': [{'type': 's', 'token': 'LEAK2'}]}, registry=reg)
+        assert {e['code'] for e in excinfo.value.errors} == {'secret_error'}
+        assert 'LEAK2' not in str(excinfo.value)
+        assert [c.token for c in root.children] == ['k1']
+
 
 class TestLegacyJSONSecretErrors:
 

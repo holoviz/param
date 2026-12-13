@@ -1465,8 +1465,9 @@ class DictSerialization(Serialization):
     ) -> t.Any:
         """
         Run a constructor or update, which may call application code, and
-        report its failure as a :class:`ValidationError` with code
-        ``'apply_error'``. When a secret is involved the message is generic,
+        report a ``ValueError``, a ``TypeError`` or any failure involving a
+        secret as a :class:`ValidationError` with code ``'apply_error'``;
+        other exceptions are re-raised after the rollback. When a secret is involved the message is generic,
         names the enclosing secret field when there is one, and the original
         exception is not chained, since it may contain the secret.
         """
@@ -1810,9 +1811,10 @@ class DictSerialization(Serialization):
             cls._existing_list_candidates(existing, raw, targets, ctx, loc, errors)
             if has_existing else [None] * len(raw)
         )
-        protected = {
-            type(ex) for ex in existing if isinstance(ex, Parameterized) and _has_instance_policy(ex)
-        } if has_existing and isinstance(existing, list) else set()
+        protected = (
+            has_existing and isinstance(existing, list)
+            and any(isinstance(ex, Parameterized) and _has_instance_policy(ex) for ex in existing)
+        )
         items: list[t.Any] = []
         for i, elem in enumerate(raw):
             if ctx.walk.exhausted:
@@ -1820,7 +1822,7 @@ class DictSerialization(Serialization):
             # Parsing an item the instance settings cannot be carried over to
             # could reveal confidential options in its errors, so it is refused first.
             tcls = targets[i]
-            if tcls is not None and candidates[i] is None and tcls in protected:
+            if tcls is not None and candidates[i] is None and protected:
                 _add_error(
                     errors, (*loc, i),
                     f'Cannot replace a {tcls.__name__} with instance-level secret or serializable '
@@ -1934,6 +1936,14 @@ class DictSerialization(Serialization):
         if target_cls is None or error is not None:
             err_loc, reason, code = error or ((), 'Cannot resolve nested Parameterized class.', 'type_error')
             _add_error(errors, (*loc, *err_loc), reason, code)
+            return None
+        if existing is not None and type(existing) is not target_cls and _has_instance_policy(existing):
+            _add_error(
+                errors, loc,
+                f'Cannot replace a {type(existing).__name__} with instance-level secret or serializable '
+                'settings by a different class.',
+                'secret_error',
+            )
             return None
         if ctx.walk.objects >= _MAX_NESTED_OBJECTS:
             _add_error(errors, loc, f'Objects are nested more than {_MAX_NESTED_OBJECTS} levels deep.', 'value_error')

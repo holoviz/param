@@ -605,7 +605,9 @@ class _Holder(param.Parameterized):
     child = param.ClassSelector(class_=_A, default=None)
     either = param.ClassSelector(class_=(_A, _B), default=None)
     rec = param.ClassSelector(class_=param.Parameterized, default=None)
+    withdict = param.ClassSelector(class_=(_A, dict), default=None)
     items = param.List(default=[], item_type=_A)
+    mixed_items = param.List(default=[], item_type=(_A, dict))
 
 
 def test_nested_exact_declared_class_round_trips_in_json_mode():
@@ -620,6 +622,8 @@ def test_nested_exact_declared_class_round_trips_in_json_mode():
     {'child': _SubZ(x=2, z=5)},
     {'either': _A(x=2)},
     {'rec': _A(x=4)},
+    {'withdict': _A(x=2)},
+    {'mixed_items': [_A(x=3)]},
     {'items': [_SubA(x=2)]},
 ])
 def test_nested_unresolvable_instance_is_refused_in_json_mode(kwargs):
@@ -628,6 +632,12 @@ def test_nested_unresolvable_instance_is_refused_in_json_mode(kwargs):
         h.param.serialize_parameters()
     with pytest.raises(param.serializer.UnserializableException):
         h.param.to_dict(safe=False)
+
+
+@pytest.mark.parametrize('registry', [{'a': _A}, {'b': _B}])
+def test_nested_unregistered_subclass_is_refused_with_registry(registry):
+    with pytest.raises(param.serializer.UnserializableException):
+        _Holder(child=_SubA(x=2)).param.to_dict(safe=False, registry=registry)
 
 
 def test_nested_schema_describes_only_a_single_declared_class():

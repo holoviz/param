@@ -956,7 +956,7 @@ class DictSerialization(Serialization):
                 f"Nested Parameterized instance of {type(val).__name__!r} at {path!r} "
                 "is not in the closed registry."
             )
-        if tag is None and not ctx.registry and not cls._untagged_target(val, types):
+        if tag is None and not cls._untagged_target(val, types, ctx):
             raise UnserializableException(
                 f"Nested Parameterized instance of {type(val).__name__!r} at {path!r} cannot be "
                 "written untagged: the loader could not resolve it back to the same class."
@@ -980,11 +980,16 @@ class DictSerialization(Serialization):
         return {ctx.type_key: tag, **nested}
 
     @staticmethod
-    def _untagged_target(val: Parameterized, types: tuple[type, ...]) -> bool:
+    def _untagged_target(val: Parameterized, types: tuple[type, ...], ctx: _Context) -> bool:
         """Whether an untagged object is read back as exactly ``type(val)``."""
         from .parameterized import Parameterized
-        param_types, _ = _split_types(types)
-        return len(param_types) == 1 and param_types[0] is not Parameterized and type(val) is param_types[0]
+        if ctx.matching(types):
+            return False
+        param_types, prim_types = _split_types(types)
+        return (
+            dict not in prim_types and len(param_types) == 1
+            and param_types[0] is not Parameterized and type(val) is param_types[0]
+        )
 
     @classmethod
     def _item_to_dict(cls, value: t.Any, types: tuple[type, ...], ctx: _Context, path: str) -> t.Any:
@@ -1959,12 +1964,12 @@ class DictSerialization(Serialization):
         matching: list[tuple[str | None, type[Parameterized]]] = list(ctx.matching(target_types))
         if not matching:
             from .parameterized import Parameterized
-            param_types, _ = _split_types(target_types)
+            param_types, prim_types = _split_types(target_types)
             # Without a registry the unsafe mode writes and reads a nested
             # object untagged, only for a single declared class other than
             # Parameterized itself, which says nothing about its fields.
             declared = [t.cast('type[Parameterized]', subcls) for subcls in param_types]
-            if ctx.safe or len(declared) != 1 or declared[0] is Parameterized:
+            if ctx.safe or dict in prim_types or len(declared) != 1 or declared[0] is Parameterized:
                 return {'type': 'object'}
             matching = [(None, subcls) for subcls in declared]
         require_tag = force_require_tag or len(matching) > 1

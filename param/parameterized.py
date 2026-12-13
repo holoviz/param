@@ -4464,8 +4464,10 @@ class Parameters:
             If any field is invalid, nothing is constructed or modified. If
             every field is valid but the constructor or the update itself
             fails (for example in a watcher), the error has code
-            ``'apply_error'`` and the instance's previous parameter values
-            are restored without notifying watchers again; side effects of
+            ``'apply_error'`` and the instance's previous parameter values,
+            reference bindings and ``constant``/``readonly`` settings are
+            restored without notifying watchers again. Values that still
+            cannot be restored are named in the error; side effects of
             watchers that already ran are not undone.
         UnsafeserializableException
             If ``safe=True`` and the class has a ``serializable=True``

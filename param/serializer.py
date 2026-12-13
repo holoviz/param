@@ -124,6 +124,13 @@ def _secret_reason(name: str) -> str:
     return f'Invalid value for secret parameter {name!r}.'
 
 
+def _subset_names(subset: Iterable[str] | None) -> frozenset[str] | None:
+    """Materialize a ``subset`` once; an iterator would be exhausted by its first use."""
+    if subset is None or isinstance(subset, frozenset):
+        return subset
+    return frozenset(subset)
+
+
 def _selected_fields(
     params: Mapping[str, Parameter],
     subset: Iterable[str] | None,
@@ -131,7 +138,7 @@ def _selected_fields(
     subset_overrides_serializable: bool = False,
 ) -> dict[str, Parameter]:
     """Return the parameters a (de)serialization call reads or writes."""
-    subset_set = set(subset) if subset is not None else None
+    subset_set = _subset_names(subset)
     selected: dict[str, Parameter] = {}
     for name, p in params.items():
         if subset_set is not None and name not in subset_set:
@@ -263,6 +270,7 @@ class JSONSerialization(Serialization):
     ) -> dict[str, t.Any]:
         schema: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
+        subset = _subset_names(subset)
         for name, p in params.objects('existing').items():
             if subset is not None and name not in subset:
                 continue
@@ -279,6 +287,7 @@ class JSONSerialization(Serialization):
     ) -> str:
         components: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
+        subset = _subset_names(subset)
         fields = _selected_fields(params.objects('existing'), subset, subset_overrides_serializable=True)
         for name, p in fields.items():
             components[name] = cls._serialize_value(p, params.get_value_generator(name))
@@ -298,6 +307,7 @@ class JSONSerialization(Serialization):
         deserialized = cls.loads(serialized)
         components: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
+        subset = _subset_names(subset)
         fields = _selected_fields(params.objects('existing'), subset, subset_overrides_serializable=True)
         for name, value in deserialized.items():
             if subset is not None and name not in subset:
@@ -601,6 +611,8 @@ def _sanitize_primitive_to_dict(val: t.Any, path: str, _active: set[int] | None 
 # Limits for walking untrusted input, which may come from YAML with aliases.
 _MAX_DEPTH = 200
 _MAX_NODES = 1_000_000
+# Every level of nested objects adds several stack frames, so it has a lower limit.
+_MAX_NESTED_OBJECTS = 50
 
 
 @dataclass
@@ -610,6 +622,7 @@ class _Walk:
     active: set[int] = field(default_factory=set)
     depth: int = 0
     nodes: int = 0
+    objects: int = 0
     exhausted: bool = False
 
     def enter(self, val: t.Any, loc: tuple[str | int, ...], errors: list[dict[str, t.Any]]) -> bool:
@@ -906,6 +919,58 @@ class _Deferred:
     preserved: dict[str, t.Any]
     policy: dict[str, tuple[bool, bool]]
     loc: tuple[str | int, ...]
+    # Location of the outermost secret field this object is nested in.
+    secret_loc: tuple[str | int, ...] | None = None
+
+
+def _rebase(value: t.Any, prefix: tuple[str | int, ...]) -> t.Any:
+    """Move the locations of deferred objects from a nested frame to its parent's."""
+    if isinstance(value, _Deferred):
+        return replace(
+            value,
+            values={k: _rebase(v, prefix) for k, v in value.values.items()},
+            loc=(*prefix, *value.loc),
+            secret_loc=None if value.secret_loc is None else (*prefix, *value.secret_loc),
+        )
+    if _has_deferred(value):
+        return [_rebase(v, prefix) for v in value]
+    return value
+
+
+def _mark_secret(value: t.Any, loc: tuple[str | int, ...]) -> t.Any:
+    """Record that deferred objects sit inside the secret field at ``loc``."""
+    if isinstance(value, _Deferred):
+        return replace(
+            value, values={k: _mark_secret(v, loc) for k, v in value.values.items()}, secret_loc=loc,
+        )
+    if _has_deferred(value):
+        return [_mark_secret(v, loc) for v in value]
+    return value
+
+
+def _has_instance_policy(root: t.Any) -> bool:
+    """Whether ``root`` or any Parameterized below it has instance-level secret/serializable settings."""
+    from .parameterized import Parameterized
+    from .parameters import ClassSelector, List as ParamList
+
+    stack = [root]
+    seen: set[int] = set()
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, Parameterized):
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if _instance_policy(obj):
+                return True
+            params = obj.param.objects('existing')
+            stack.extend(
+                obj.param.get_value_generator(name, params)
+                for name, p in params.items() if isinstance(p, (ClassSelector, ParamList))
+            )
+        elif isinstance(obj, (list, tuple)):
+            stack.extend(obj)
+    return False
 
 
 def _has_deferred(value: t.Any) -> bool:
@@ -1042,7 +1107,7 @@ class DictSerialization(Serialization):
             safe, registry, type_key, exclude_defaults=exclude_defaults,
             secret_handler=secret_handler, include_preserved=include_preserved,
         )
-        return cls._to_dict(pobj, ctx, subset)
+        return cls._to_dict(pobj, ctx, _subset_names(subset))
 
     @classmethod
     def _to_dict(
@@ -1250,7 +1315,7 @@ class DictSerialization(Serialization):
         parameter of an unsafe type.
         """
         ctx = _Context.create(safe, registry, type_key, unknown=unknown, secret_resolver=secret_resolver)
-        return cls._from_dict(pobj, data, ctx, subset)
+        return cls._from_dict(pobj, data, ctx, _subset_names(subset))
 
     @classmethod
     def _from_dict(
@@ -1280,7 +1345,9 @@ class DictSerialization(Serialization):
         """Construct the nested objects of a validated value."""
         if isinstance(value, _Deferred):
             values = {k: cls._materialize(v, ctx) for k, v in value.values.items()}
-            return cls._construct(value.cls, values, value.preserved, value.policy, ctx, value.loc)
+            return cls._construct(
+                value.cls, values, value.preserved, value.policy, ctx, value.loc, value.secret_loc,
+            )
         if _has_deferred(value):
             return [cls._materialize(v, ctx) for v in value]
         return value
@@ -1294,15 +1361,39 @@ class DictSerialization(Serialization):
         policy: dict[str, tuple[bool, bool]],
         ctx: _Context,
         loc: tuple[str | int, ...],
+        secret_loc: tuple[str | int, ...] | None = None,
     ) -> Parameterized:
+        from .parameters import Selector
+
+        # An open selector adds new values to its options, which every
+        # instance shares, so a confidential value is assigned only once the
+        # instance's own secret settings are in place.
+        held = [
+            name for name, cp in target_cls.param.objects('existing').items()
+            if name in values and isinstance(cp, Selector) and not cp.check_on_set
+            and (secret_loc is not None or policy.get(name, (False, True))[0])
+        ]
+
+        def build() -> Parameterized:
+            instance = target_cls(**{k: v for k, v in values.items() if k not in held})
+            # Keep the secret/serializable settings of the instance this replaces.
+            for name, (secret, serializable) in policy.items():
+                ip = instance.param[name]
+                ip.secret = secret
+                ip.serializable = serializable
+            for name in held:
+                ip = instance.param[name]
+                was_secret = ip.secret
+                ip.secret = True
+                try:
+                    setattr(instance, name, values[name])
+                finally:
+                    ip.secret = was_secret
+            return instance
+
         instance = cls._run_application_code(
-            lambda: target_cls(**values), 'construct', target_cls, target_cls, values, policy, ctx, loc,
+            build, 'construct', target_cls, target_cls, values, policy, ctx, loc, secret_loc,
         )
-        # Keep the secret/serializable settings of the instance this replaces.
-        for name, (secret, serializable) in policy.items():
-            ip = instance.param[name]
-            ip.secret = secret
-            ip.serializable = serializable
         if preserved:
             instance._param__private.unknown_values = dict(preserved)
         return instance
@@ -1311,12 +1402,19 @@ class DictSerialization(Serialization):
     def _apply(cls, pobj: Parameterized, values: dict[str, t.Any], ctx: _Context) -> None:
         """
         Update ``pobj``. If the update fails (for example in a watcher), the
-        previous parameter values are restored without notifying watchers;
-        side effects of watchers that already ran are not undone.
+        previous parameter values, reference bindings and ``constant`` /
+        ``readonly`` settings of the updated parameters are restored without
+        notifying watchers; side effects of watchers that already ran are not
+        undone. Values that still could not be restored are named in the error.
         """
-        from .parameterized import discard_events
+        from .parameterized import Comparator, discard_events
         params = t.cast('t.Any', pobj).param
+        priv = pobj._param__private
         originals = {k: params.get_value_generator(k) for k in values}
+        refs = {k: priv.refs[k] for k in values if k in priv.refs}
+        current = params.objects('existing')
+        flags = {k: (current[k].constant, current[k].readonly) for k in values}
+        unrestored: list[str] = []
 
         def update() -> None:
             try:
@@ -1324,14 +1422,32 @@ class DictSerialization(Serialization):
             except Exception:
                 with discard_events(pobj):
                     for k, v in originals.items():
-                        # Best effort: the original error is what gets reported.
+                        ip = priv.params.get(k)
+                        if ip is not None:
+                            # A watcher may have flagged the parameter after the
+                            # update; these slots are set directly so that
+                            # Parameter watchers do not fire.
+                            object.__setattr__(ip, 'constant', flags[k][0])
+                            object.__setattr__(ip, 'readonly', flags[k][1])
                         try:
                             setattr(pobj, k, v)
                         except Exception:
                             pass
+                    for k in values:
+                        if priv.refs.get(k) is not refs.get(k):
+                            if k in refs:
+                                params._update_ref(k, refs[k])
+                            else:
+                                params._remove_ref(k)
+                unrestored.extend(
+                    k for k, v in originals.items()
+                    if not Comparator.is_equal(params.get_value_generator(k), v)
+                )
                 raise
 
-        cls._run_application_code(update, 'update', type(pobj), pobj, values, {}, ctx, ())
+        cls._run_application_code(
+            update, 'update', type(pobj), pobj, values, {}, ctx, (), unrestored=unrestored,
+        )
 
     @classmethod
     def _run_application_code(
@@ -1344,31 +1460,41 @@ class DictSerialization(Serialization):
         policy: dict[str, tuple[bool, bool]],
         ctx: _Context,
         loc: tuple[str | int, ...],
+        secret_loc: tuple[str | int, ...] | None = None,
+        unrestored: list[str] | None = None,
     ) -> t.Any:
         """
         Run a constructor or update, which may call application code, and
         report its failure as a :class:`ValidationError` with code
-        ``'apply_error'``. When a secret is involved the message is generic
-        and the original exception is not chained, since it may contain the
-        secret.
+        ``'apply_error'``. When a secret is involved the message is generic,
+        names the enclosing secret field when there is one, and the original
+        exception is not chained, since it may contain the secret.
         """
         sensitive_err: ValidationError | None = None
         try:
             return fn()
         except Exception as exc:
+            note = (
+                f' The previous values of {", ".join(map(repr, unrestored))} could not be restored.'
+                if unrestored else ''
+            )
             if (
-                ctx.secret_resolver is not None or any(secret for secret, _ in policy.values())
+                secret_loc is not None or ctx.secret_resolver is not None
+                or any(secret for secret, _ in policy.values())
                 or _contains_secret_parameter(pobj, target_cls, values)
             ):
-                reason = f'Failed to {action} {target_cls.__name__} ({type(exc).__name__}).'
+                reason = f'Failed to {action} {target_cls.__name__} ({type(exc).__name__}).{note}'
                 sensitive_err = ValidationError(
-                    [{'loc': loc, 'reason': reason, 'code': 'apply_error'}], cls_name=target_cls.__name__,
+                    [{'loc': loc if secret_loc is None else secret_loc, 'reason': reason, 'code': 'apply_error'}],
+                    cls_name=target_cls.__name__,
                 )
             elif isinstance(exc, (ValueError, TypeError)):
                 raise ValidationError(
-                    [{'loc': loc, 'reason': str(exc), 'code': 'apply_error'}], cls_name=target_cls.__name__,
+                    [{'loc': loc, 'reason': f'{exc}{note}', 'code': 'apply_error'}], cls_name=target_cls.__name__,
                 ) from exc
             else:
+                if note and hasattr(exc, 'add_note'):
+                    exc.add_note(note.strip())
                 raise
         raise sensitive_err
 
@@ -1526,6 +1652,8 @@ class DictSerialization(Serialization):
                 _redact_secret_errors(errors, err_before, key)
             if parsed is _INVALID:
                 continue
+            if p.secret:
+                parsed = _mark_secret(parsed, (key,))
 
             if p.readonly or (is_instance and p.constant):
                 current = p.default if (p.readonly and not is_instance) else getattr(pobj, key)
@@ -1677,24 +1805,33 @@ class DictSerialization(Serialization):
         if not isinstance(raw, list):
             raise TypeError(f'Expected a list, got {type(raw).__name__}.')
         has_existing = existing is not _NO_EXISTING
+        targets = cls._item_targets(raw, param_types, dict in prim_types, ctx)
         candidates = (
-            cls._existing_list_candidates(existing, raw, param_types, dict in prim_types, ctx)
+            cls._existing_list_candidates(existing, raw, targets, ctx, loc, errors)
             if has_existing else [None] * len(raw)
         )
         protected = {
-            type(ex) for ex in existing if isinstance(ex, Parameterized) and _instance_policy(ex)
+            type(ex) for ex in existing if isinstance(ex, Parameterized) and _has_instance_policy(ex)
         } if has_existing and isinstance(existing, list) else set()
-        items = []
+        items: list[t.Any] = []
         for i, elem in enumerate(raw):
-            item = cls._item_from_dict(elem, param_types, prim_types, ctx, (*loc, i), errors, candidates[i], has_existing)
-            if isinstance(item, _Deferred) and candidates[i] is None and item.cls in protected:
+            if ctx.walk.exhausted:
+                break
+            # Parsing an item the instance settings cannot be carried over to
+            # could reveal confidential options in its errors, so it is refused first.
+            tcls = targets[i]
+            if tcls is not None and candidates[i] is None and tcls in protected:
                 _add_error(
                     errors, (*loc, i),
-                    f'Cannot replace a {item.cls.__name__} with instance-level secret or serializable '
+                    f'Cannot replace a {tcls.__name__} with instance-level secret or serializable '
                     'settings without an unambiguous matching existing item.',
                     'secret_error',
                 )
-            items.append(item)
+                items.append(None)
+                continue
+            items.append(
+                cls._item_from_dict(elem, param_types, prim_types, ctx, (*loc, i), errors, candidates[i], has_existing)
+            )
         return items
 
     @classmethod
@@ -1736,9 +1873,11 @@ class DictSerialization(Serialization):
                 _add_error(errors, loc, f'Expected a mapping for nested object, got {type(raw).__name__}.', 'type_error')
                 return None
             type_errors = _js.check(_js.types_schema(prim_types), raw, loc)
-            for err_loc, reason, code in type_errors:
-                _add_error(errors, err_loc, reason, code)
             if type_errors:
+                # Aliased invalid values must not produce unbounded errors.
+                if ctx.walk.count(loc, errors):
+                    for err_loc, reason, code in type_errors:
+                        _add_error(errors, err_loc, reason, code)
                 return None
             raw = _int_to_float(raw, prim_types)
             if ctx.safe:
@@ -1788,13 +1927,20 @@ class DictSerialization(Serialization):
         require_existing_for_redacted: bool,
         require_tag: bool,
     ) -> _Deferred | None:
+        # The budget is charged before dispatch so that aliased invalid items stop at the limit.
+        if not ctx.walk.count(loc, errors):
+            return None
         target_cls, error = cls._nested_target(raw, target_types, ctx, require_tag)
         if target_cls is None or error is not None:
             err_loc, reason, code = error or ((), 'Cannot resolve nested Parameterized class.', 'type_error')
             _add_error(errors, (*loc, *err_loc), reason, code)
             return None
-        if not ctx.walk.count(loc, errors) or not ctx.walk.enter(raw, loc, errors):
+        if ctx.walk.objects >= _MAX_NESTED_OBJECTS:
+            _add_error(errors, loc, f'Objects are nested more than {_MAX_NESTED_OBJECTS} levels deep.', 'value_error')
             return None
+        if not ctx.walk.enter(raw, loc, errors):
+            return None
+        ctx.walk.objects += 1
         try:
             data = {k: v for k, v in raw.items() if k != ctx.type_key or not ctx.matching(target_types)}
             match = existing if type(existing) is target_cls else None
@@ -1809,8 +1955,10 @@ class DictSerialization(Serialization):
                     _add_error(errors, (*loc, *sub_err['loc']), sub_err['reason'], sub_err['code'])
                 return None
         finally:
+            ctx.walk.objects -= 1
             ctx.walk.leave(raw)
         policy = _instance_policy(match) if match is not None else {}
+        values = {k: _rebase(v, loc) for k, v in values.items()}
         return _Deferred(target_cls, values, preserved, policy, loc)
 
     @classmethod
@@ -1841,48 +1989,61 @@ class DictSerialization(Serialization):
         )
 
     @classmethod
+    def _item_targets(
+        cls, raw_list: list[t.Any], param_types: tuple[type, ...], has_plain_dict: bool, ctx: _Context,
+    ) -> list[type[Parameterized] | None]:
+        """Return the registered class each incoming list item is dispatched to, if it is an object."""
+        return [
+            cls._nested_target(elem, param_types, ctx, has_plain_dict)[0]
+            if isinstance(elem, Mapping) and (not has_plain_dict or ctx.type_key in elem) else None
+            for elem in raw_list
+        ]
+
+    @classmethod
     def _existing_list_candidates(
         cls,
         existing_list: t.Any,
         raw_list: list[t.Any],
-        param_types: tuple[type, ...],
-        has_plain_dict: bool,
+        targets: list[type[Parameterized] | None],
         ctx: _Context,
+        loc: tuple[str | int, ...],
+        errors: list[dict[str, t.Any]],
     ) -> list[Parameterized | None]:
         """
         Pair incoming list items with existing children, to carry over redacted
         secrets and instance settings. An item pairs with the only child of its
         class when the class appears once in both lists, and otherwise with the
         one child whose serialized state it matches, provided no other item
-        matches that child too.
+        matches that child too. Each comparison counts against the input budget.
         """
         from .parameterized import Parameterized
         n = len(raw_list)
         if not isinstance(existing_list, list):
             return [None] * n
-        targets = [
-            cls._nested_target(elem, param_types, ctx, has_plain_dict)[0]
-            if isinstance(elem, Mapping) and (not has_plain_dict or ctx.type_key in elem) else None
-            for elem in raw_list
-        ]
         existing_counts = Counter(type(ex) for ex in existing_list if isinstance(ex, Parameterized))
         incoming_counts = Counter(tcls for tcls in targets if tcls is not None)
         states: dict[int, tuple[dict[str, t.Any], dict[str, t.Any]] | None] = {}
+        # Only whether an item matches none, one or several children matters.
         matches: list[list[int]] = [[] for _ in range(n)]
+        claimed: Counter[int] = Counter()
         for i, (elem, tcls) in enumerate(zip(raw_list, targets)):
             if tcls is None:
                 continue
             same_cls = [j for j, ex in enumerate(existing_list) if type(ex) is tcls]
             if existing_counts[tcls] == 1 and incoming_counts[tcls] == 1:
                 matches[i] = same_cls
+                claimed.update(same_cls)
                 continue
             for j in same_cls:
+                if not ctx.walk.count(loc, errors):
+                    return [None] * n
                 if j not in states:
                     states[j] = cls._public_state(existing_list[j], ctx)
                 state = states[j]
                 if state is not None and cls._matches_state(state, elem, tcls.__name__, ctx):
-                    matches[i].append(j)
-        claimed = Counter(j for m in matches for j in m)
+                    claimed[j] += 1
+                    if len(matches[i]) < 2:
+                        matches[i].append(j)
         return [
             existing_list[m[0]] if len(m) == 1 and claimed[m[0]] == 1 else None
             for m in matches
@@ -1903,34 +2064,46 @@ class DictSerialization(Serialization):
     ) -> dict[str, t.Any]:
         """Generate a Draft 2020-12 JSON Schema for a Parameterized class or instance."""
         ctx = _Context.create(safe, registry, type_key, unknown=unknown, include_preserved=False)
+        subset = _subset_names(subset)
         result = cls._object_schema(pobj, ctx, subset, include_meta_schema=True)
-        result = cls._root_dispatch_schema(pobj, result, ctx)
+        result = cls._root_dispatch_schema(pobj, result, ctx, subset)
         if ctx.defs:
             result['$defs'] = ctx.defs
         return result
 
     @classmethod
     def _root_dispatch_schema(
-        cls, pobj: Parameterized | type[Parameterized], schema: dict[str, t.Any], ctx: _Context,
+        cls,
+        pobj: Parameterized | type[Parameterized],
+        schema: dict[str, t.Any],
+        ctx: _Context,
+        subset: frozenset[str] | None = None,
     ) -> dict[str, t.Any]:
         """
         Add the ``type_key`` dispatch ``from_dict`` accepts at the top level: a
         class also accepts the tagged form of each registered subclass, an
-        instance accepts the tags of its own class.
+        instance accepts the tags of its own class. With a registry any other
+        use of the key is rejected, so the untagged form forbids it.
         """
         target_cls = pobj if isinstance(pobj, type) else type(pobj)
-        if ctx.type_key in target_cls.param:
+        if not ctx.registry or ctx.type_key in target_cls.param:
             return schema
+        forbid = {'not': {'required': [ctx.type_key]}}
         if not isinstance(pobj, type):
             tags = [tag for tag, sub in ctx.registry.items() if sub is target_cls]
             if tags:
                 schema['properties'][ctx.type_key] = {'enum': tags}
+            else:
+                schema.update(forbid)
             return schema
         if not ctx.matching((target_cls,)):
+            schema.update(forbid)
             return schema
-        tagged = cls._nested_schema((target_cls,), ctx, force_require_tag=True)
+        # The tagged forms honour the caller's subset, so they are inlined
+        # rather than shared with nested uses of the same classes.
+        tagged = cls._nested_schema((target_cls,), ctx, force_require_tag=True, subset=subset)
         header: dict[str, t.Any] = {k: schema.pop(k) for k in ('$schema', 'title', 'description') if k in schema}
-        return {**header, 'anyOf': [schema, tagged]}
+        return {**header, 'anyOf': [{**schema, **forbid}, tagged]}
 
     @classmethod
     def param_schema(
@@ -1999,7 +2172,11 @@ class DictSerialization(Serialization):
 
     @classmethod
     def _nested_schema(
-        cls, target_types: tuple[type, ...], ctx: _Context, force_require_tag: bool = False
+        cls,
+        target_types: tuple[type, ...],
+        ctx: _Context,
+        force_require_tag: bool = False,
+        subset: frozenset[str] | None = None,
     ) -> dict[str, t.Any]:
         matching = ctx.matching(target_types)
         if not matching:
@@ -2007,6 +2184,12 @@ class DictSerialization(Serialization):
         require_tag = force_require_tag or len(matching) > 1
         branches: list[dict[str, t.Any]] = []
         for tag, subcls in matching:
+            if subset is not None:
+                sub = cls._object_schema(subcls, ctx, subset)
+                sub['properties'] = {**sub.get('properties', {}), ctx.type_key: {'const': tag}}
+                sub['required'] = sorted({*sub.get('required', []), ctx.type_key})
+                branches.append(sub)
+                continue
             visit_key = (subcls, tag, require_tag)
             def_name = ctx.def_name(subcls, tag, require_tag)
             ref = {'$ref': f'#/$defs/{def_name}'}
@@ -2079,7 +2262,7 @@ class DictSerialization(Serialization):
         subset: Iterable[str] | None = None,
     ) -> dict[str, t.Any]:
         ctx = _Context.create(True, None, 'type')
-        _, deserialized, _ = cls._validate_dict(pobj, serialized, ctx, subset)
+        _, deserialized, _ = cls._validate_dict(pobj, serialized, ctx, _subset_names(subset))
         return {k: cls._materialize(v, ctx) for k, v in deserialized.items()}
 
     @classmethod

@@ -338,15 +338,23 @@ def _tuple(p, nested):
 def _dict(p, nested):
     return {'type': 'object'}
 
+# An open selector adds new values to its options, so only scalars are accepted.
+_OPEN_SCALARS = (bool, int, float, str)
+
 def _listselector(p, nested):
     schema: dict[str, t.Any] = {'type': 'array'}
     if p.check_on_set and p.objects:
         schema['items'] = enum(p.objects)
+    elif not p.check_on_set:
+        schema['items'] = types_schema((*_OPEN_SCALARS, type(None)))
     return schema
 
 def _selector(p, nested):
     if p.check_on_set and p.objects:
         return enum(p.objects)
+    if not p.check_on_set:
+        null = (type(None),) if None in p.objects else ()
+        return types_schema((*_OPEN_SCALARS, *null))
     return {}
 
 def _list(p, nested):

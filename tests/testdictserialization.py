@@ -1343,7 +1343,7 @@ class TestSelectorMetadataAndSchema:
         assert 'enum' not in props['closed_secret']
         assert 'enum' not in props['open_secret']
         assert 'enum' not in props['obj_secret']
-        assert 'items' not in props['list_open']
+        assert 'enum' not in props['list_open']['items']
         assert 'items' not in props['list_secret']
         assert 'LIVE-CRED' not in json.dumps(safe_schema)
         assert 's1' not in json.dumps(safe_schema)
@@ -2566,3 +2566,286 @@ class TestJSONAndDictParity:
         p = self._Fields()
         assert json.loads(p.param.serialize_parameters(subset=['hidden'])) == {'hidden': 2}
         assert p.param.to_dict(subset=['hidden']) == {}
+
+
+class TestNestedSecretBoundaries:
+
+    def _open_classes(self, selector=True, secret_parent=False):
+        if selector:
+            field = param.Selector(default='a', objects=['a'], check_on_set=False)
+        else:
+            field = param.ListSelector(default=['a'], objects=['a'], check_on_set=False)
+
+        class Child(param.Parameterized):
+            token = field
+
+        class Root(param.Parameterized):
+            child = param.ClassSelector(class_=Child, default=None, allow_None=True, secret=secret_parent)
+
+        return Child, Root, {'c': Child}
+
+    @pytest.mark.parametrize('selector', [True, False])
+    def test_instance_secret_open_selector_options_stay_private(self, selector):
+        Child, Root, reg = self._open_classes(selector)
+        root = Root(child=Child())
+        root.child.param.token.secret = True
+        value = 'sentinel' if selector else ['sentinel']
+        root.param.from_dict({'child': {'type': 'c', 'token': value}}, registry=reg)
+        assert root.child.token == value
+        assert 'sentinel' not in str(Child().param.token.get_range())
+        assert 'sentinel' not in str(Child.param.token.objects)
+        assert root.child.param.token.secret
+        assert 'sentinel' not in str(root.param.to_dict(registry=reg))
+
+    @pytest.mark.parametrize('selector', [True, False])
+    def test_secret_ancestor_keeps_open_options_private(self, selector):
+        Child, Root, reg = self._open_classes(selector, secret_parent=True)
+        value = 'sentinel' if selector else ['sentinel']
+        root = Root.param.from_dict({'child': {'type': 'c', 'token': value}}, registry=reg)
+        assert root.child.token == value
+        assert 'sentinel' not in str(Child().param.token.get_range())
+        assert not root.child.param.token.secret
+
+    def _list_classes(self):
+        class Leaf(param.Parameterized):
+            token = param.Selector(default='a', objects=['a', 'b'])
+
+        class Node(param.Parameterized):
+            token = param.Selector(default='a', objects=['a', 'b'])
+            leaf = param.ClassSelector(class_=Leaf, default=None, allow_None=True)
+
+        class Root(param.Parameterized):
+            nodes = param.List(default=[], item_type=Node)
+
+        return Leaf, Node, Root, {'leaf': Leaf, 'node': Node}
+
+    def test_unmatched_protected_item_is_refused_before_parsing(self):
+        _, Node, Root, reg = self._list_classes()
+        root = Root(nodes=[Node(), Node()])
+        for n in root.nodes:
+            n.param.token.secret = True
+        with pytest.raises(param.ValidationError) as excinfo:
+            root.param.from_dict({'nodes': [{'type': 'node', 'token': 'sentinel'}]}, registry=reg)
+        assert {e['code'] for e in excinfo.value.errors} == {'secret_error'}
+        assert 'sentinel' not in str(excinfo.value)
+
+    def test_unmatched_item_with_protected_grandchild_is_refused(self):
+        Leaf, Node, Root, reg = self._list_classes()
+        root = Root(nodes=[Node(leaf=Leaf()), Node(leaf=Leaf())])
+        for n in root.nodes:
+            n.leaf.param.token.secret = True
+        with pytest.raises(param.ValidationError) as excinfo:
+            root.param.from_dict(
+                {'nodes': [{'type': 'node', 'leaf': {'type': 'leaf', 'token': 'b'}}]}, registry=reg,
+            )
+        assert {e['code'] for e in excinfo.value.errors} == {'secret_error'}
+        assert 'b' not in [n.leaf.token for n in root.nodes]
+        assert all(n.leaf.param.token.secret for n in root.nodes)
+
+    def test_failed_construction_inside_a_secret_field_is_generic(self):
+        class Child(param.Parameterized):
+            value = param.String(default='')
+
+            def __init__(self, **kw):
+                if kw.get('value'):
+                    raise ValueError('rejected ' + kw['value'])
+                super().__init__(**kw)
+
+        class Root(param.Parameterized):
+            child = param.ClassSelector(class_=Child, default=None, allow_None=True, secret=True)
+
+        with pytest.raises(param.ValidationError) as excinfo:
+            Root.param.from_dict({'child': {'type': 'c', 'value': 'sentinel'}}, registry={'c': Child})
+        exc = excinfo.value
+        assert 'sentinel' not in str(exc)
+        assert exc.errors[0]['loc'] == ('child',)
+        assert exc.errors[0]['code'] == 'apply_error'
+        assert exc.__cause__ is None and exc.__context__ is None
+
+    def test_failed_nested_construction_reports_the_full_path(self):
+        class Leaf(param.Parameterized):
+            value = param.String(default='')
+
+            def __init__(self, **kw):
+                if kw.get('value'):
+                    raise ValueError('rejected')
+                super().__init__(**kw)
+
+        class Mid(param.Parameterized):
+            children = param.List(default=[], item_type=Leaf)
+
+        class Root(param.Parameterized):
+            mid = param.ClassSelector(class_=Mid, default=None, allow_None=True)
+
+        data = {'mid': {'type': 'mid', 'children': [{'type': 'leaf', 'value': 'x'}]}}
+        with pytest.raises(param.ValidationError) as excinfo:
+            Root.param.from_dict(data, registry={'mid': Mid, 'leaf': Leaf})
+        assert excinfo.value.errors[0]['path'] == 'mid.children[0]'
+
+
+class TestRollbackOfBindingsAndFlags:
+
+    def test_watcher_that_freezes_the_parameter_is_rolled_back(self):
+        class W(param.Parameterized):
+            key = param.String(default='old', secret=True)
+
+            @param.depends('key', watch=True)
+            def _freeze(self):
+                self.param.key.constant = True
+                raise RuntimeError('rejected')
+
+        w = W()
+        with pytest.raises(param.ValidationError) as excinfo:
+            w.param.from_dict({'key': 'new-credential'})
+        assert w.key == 'old'
+        assert not w.param.key.constant
+        assert 'new-credential' not in str(excinfo.value)
+        assert 'could not be restored' not in str(excinfo.value)
+
+    def test_rollback_keeps_the_reference_binding(self):
+        class Source(param.Parameterized):
+            key = param.String(default='s0')
+
+        class W(param.Parameterized):
+            key = param.String(default='old', allow_refs=True)
+            v = param.Integer(default=0)
+
+            @param.depends('v', watch=True)
+            def _check(self):
+                if self.v == 2:
+                    raise ValueError('rejected')
+
+        src = Source()
+        w = W(key=src.param.key)
+        assert w.key == 's0'
+        with pytest.raises(param.ValidationError):
+            w.param.from_dict({'key': 'other', 'v': 2})
+        assert w.key == 's0'
+        src.key = 's1'
+        assert w.key == 's1'
+
+    def test_unrestorable_values_are_reported_without_leaking(self):
+        class Stuck(param.String):
+            def _validate(self, val):
+                if val == 'old-credential':
+                    raise ValueError('cannot restore ' + val)
+                super()._validate(val)
+
+        class W(param.Parameterized):
+            key = Stuck(default='start')
+            v = param.Integer(default=0)
+
+            @param.depends('v', watch=True)
+            def _check(self):
+                raise ValueError('rejected')
+
+        w = W()
+        w._param__private.values['key'] = 'old-credential'
+        with pytest.raises(param.ValidationError) as excinfo:
+            w.param.from_dict({'key': 'new-credential', 'v': 1}, safe=False)
+        message = str(excinfo.value)
+        assert "could not be restored" in message and "'key'" in message
+        assert 'old-credential' not in message and 'new-credential' not in message
+
+
+class _TwoInts(param.Parameterized):
+    x = param.Integer(default=0)
+    y = param.Integer(default=0)
+
+
+class TestOneShotSubsets:
+
+    B = _TwoInts
+
+    def test_json_deserialize_with_an_iterator_subset(self):
+        assert self.B.param.deserialize_parameters('{"x": 1, "y": 2}', subset=iter(['x'])) == {'x': 1}
+
+    def test_json_serialize_and_schema_with_an_iterator_subset(self):
+        b = self.B(x=1, y=2)
+        assert json.loads(b.param.serialize_parameters(subset=iter(['x']))) == {'x': 1}
+        assert set(self.B.param.schema(subset=iter(['x']))) == {'x'}
+
+    def test_dict_mode_with_an_iterator_subset(self):
+        b = self.B(x=1, y=2)
+        assert b.param.to_dict(subset=iter(['x'])) == {'x': 1}
+        assert self.B.param.from_dict({'x': 3}, subset=iter(['x'])).x == 3
+        assert set(self.B.param.schema(mode='dict', subset=iter(['x']))['properties']) == {'x'}
+
+
+@needs_jsonschema
+class TestRootSchemaRestrictions:
+
+    def _classes(self):
+        class Base(param.Parameterized):
+            x = param.Integer(default=0)
+
+        class Sub(Base):
+            y = param.Integer(default=0)
+            fn = param.Callable(default=None, allow_None=True)
+
+        return Base, Sub, {'b': Base, 'c': Sub}
+
+    def test_tagged_branches_honour_the_subset(self):
+        Base, Sub, reg = self._classes()
+        schema = Base.param.schema(mode='dict', subset=['x'], registry=reg)
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid({'type': 'c', 'x': 1})
+        assert not validator.is_valid({'type': 'c', 'y': 1})
+        with pytest.raises(param.ValidationError):
+            Base.param.from_dict({'type': 'c', 'y': 1}, subset=['x'], registry=reg)
+
+    @pytest.mark.parametrize('unknown', ['error', 'ignore'])
+    def test_a_bogus_tag_is_rejected_by_schema_and_loader(self, unknown):
+        Base, Sub, reg = self._classes()
+        schema = Base.param.schema(mode='dict', registry=reg, unknown=unknown, subset=['x'])
+        assert not Draft202012Validator(schema).is_valid({'type': 'nope', 'x': 1})
+        with pytest.raises(param.ValidationError):
+            Base.param.from_dict({'type': 'nope', 'x': 1}, registry=reg, unknown=unknown, subset=['x'])
+        assert Draft202012Validator(schema).is_valid({'x': 1})
+
+
+@needs_jsonschema
+class TestOpenSelectorContainerSchema:
+
+    class _Open(param.Parameterized):
+        choice = param.Selector(default='a', objects=['a'], check_on_set=False)
+        opts = param.ListSelector(default=['a'], objects=['a'], check_on_set=False)
+
+    def test_containers_are_rejected_and_primitives_accepted(self):
+        validator = Draft202012Validator(self._Open.param.schema(mode='dict'))
+        assert not validator.is_valid({'choice': {}})
+        assert not validator.is_valid({'choice': ['x']})
+        assert not validator.is_valid({'opts': [{}]})
+        assert validator.is_valid({'choice': 'new', 'opts': ['new', 1, True]})
+        for bad in ({'choice': {}}, {'opts': [{}]}):
+            with pytest.raises(param.ValidationError):
+                self._Open.param.from_dict(bad)
+
+
+class TestRegisteredInputLimits:
+
+    def test_deeply_nested_registered_input_is_a_validation_error(self):
+        class Node(param.Parameterized):
+            child = param.ClassSelector(class_=param.Parameterized, default=None, allow_None=True)
+
+        data: dict = {}
+        for _ in range(205):
+            data = {'type': 'n', 'child': data}
+        with pytest.raises(param.ValidationError, match='nested more than'):
+            Node.param.from_dict(data, registry={'n': Node})
+
+    def test_aliases_of_an_invalid_item_stop_at_the_budget(self, monkeypatch):
+        from param import serializer
+
+        class Node(param.Parameterized):
+            pass
+
+        class Root(param.Parameterized):
+            items = param.List(default=[], item_type=Node)
+
+        monkeypatch.setattr(serializer, '_MAX_NODES', 5)
+        bad = {'type': 'missing'}
+        with pytest.raises(param.ValidationError) as excinfo:
+            Root.param.from_dict({'items': [bad] * 20}, registry={'n': Node})
+        assert len(excinfo.value.errors) <= 6
+        assert any('more than 5 values' in e['reason'] for e in excinfo.value.errors)

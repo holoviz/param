@@ -1938,8 +1938,9 @@ class DictSerialization(Serialization):
             prop_schema = _js.nullable(type_schema)
         else:
             prop_schema = dict(type_schema)
-        if p.label:
-            prop_schema['title'] = p.label
+        # Parameter.label runs the label formatter on every access.
+        if label := p.label:
+            prop_schema['title'] = label
         if p.doc:
             prop_schema['description'] = textwrap.dedent(p.doc).replace('\n', ' ').strip()
         if p.secret:

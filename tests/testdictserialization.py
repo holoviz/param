@@ -28,6 +28,9 @@ except ModuleNotFoundError:
     Draft202012Validator = None
     FormatChecker = None
 
+# The legacy schema (mode='json') is deprecated; testjsonserialization checks the warning.
+pytestmark = pytest.mark.filterwarnings("ignore:The legacy JSON schema:DeprecationWarning")
+
 try:
     import numpy as np
 except ModuleNotFoundError:
@@ -1033,7 +1036,7 @@ class TestSecretRoundTrip:
             cache = param.Integer(default=2, serializable=False)
 
         assert 'cache' not in C().param.serialize_parameters()
-        assert '"cache": 2' in C().param.serialize_parameters(subset=['cache'])
+        assert C().param.serialize_parameters(subset=['cache']) == '{}'
 
 
 class TestAutoNames:
@@ -1996,9 +1999,9 @@ class TestEntryPointConsistency:
         parsed_new = c.param.deserialize_parameters(json.dumps({'host': 'dev', 'api_key': 'sk-new'}))
         assert parsed_new == {'host': 'dev', 'api_key': 'sk-new'}
 
-        # serializable=False in incoming JSON is skipped when subset is None
-        parsed_with_cache = c.param.deserialize_parameters(json.dumps({'host': 'dev', 'cache': 5}))
-        assert parsed_with_cache == {'host': 'dev'}
+        # serializable=False in incoming JSON is rejected as in dict mode
+        with pytest.raises(param.ValidationError, match="'cache' is not serializable"):
+            c.param.deserialize_parameters(json.dumps({'host': 'dev', 'cache': 5}))
 
     def test_single_value_entry_points_handle_redactions_exclusions_and_auto_names(self):
         class C(param.Parameterized):
@@ -2322,7 +2325,8 @@ class TestLegacyJSONSecretErrors:
 
     def _assert_generic(self, exc):
         assert 'sentinel' not in str(exc)
-        assert str(exc) == "Invalid value for secret parameter 'x'."
+        assert isinstance(exc, param.ValidationError)
+        assert [e['reason'] for e in exc.errors] == ["Invalid value for secret parameter 'x'."]
         assert exc.__cause__ is None
         assert exc.__context__ is None
         assert 'sentinel' not in ''.join(traceback.format_exception_only(exc))
@@ -2587,15 +2591,15 @@ class TestJSONAndDictParity:
         class D(param.Parameterized):
             x = param.Date(default=None, allow_None=True, secret=True)
 
-        with pytest.raises(ValueError) as json_exc:
+        with pytest.raises(param.ValidationError) as json_exc:
             D.param.deserialize_value('x', '"sentinel"')
         with pytest.raises(param.ValidationError) as dict_exc:
             D.param.deserialize_value('x', 'sentinel', mode='dict')
-        assert str(json_exc.value) == dict_exc.value.errors[0]['reason']
+        assert json_exc.value.errors == dict_exc.value.errors
 
-    def test_explicit_json_subset_may_name_opted_out_fields(self):
+    def test_subset_never_names_opted_out_fields(self):
         p = self._Fields()
-        assert json.loads(p.param.serialize_parameters(subset=['hidden'])) == {'hidden': 2}
+        assert json.loads(p.param.serialize_parameters(subset=['hidden'])) == {}
         assert p.param.to_dict(subset=['hidden']) == {}
 
 

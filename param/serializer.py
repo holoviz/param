@@ -11,6 +11,7 @@ import math
 import re
 import textwrap
 import typing as t
+import warnings
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -116,10 +117,6 @@ def _redact_secret_errors(
     errors[start:] = [{'loc': (name,), 'reason': _secret_reason(name), 'code': code}]
 
 
-# Field selection, redaction and secret handling shared by the JSON and dict
-# serializers. The modes differ only where noted: an explicit JSON ``subset``
-# may name ``serializable=False`` parameters, the dict mode never does.
-
 def _secret_reason(name: str) -> str:
     return f'Invalid value for secret parameter {name!r}.'
 
@@ -131,22 +128,13 @@ def _subset_names(subset: Iterable[str] | None) -> frozenset[str] | None:
     return frozenset(subset)
 
 
-def _selected_fields(
-    params: Mapping[str, Parameter],
-    subset: Iterable[str] | None,
-    *,
-    subset_overrides_serializable: bool = False,
-) -> dict[str, Parameter]:
-    """Return the parameters a (de)serialization call reads or writes."""
+def _selected_fields(params: Mapping[str, Parameter], subset: Iterable[str] | None) -> dict[str, Parameter]:
+    """Return the ``serializable=True`` parameters a (de)serialization call reads or writes."""
     subset_set = _subset_names(subset)
-    selected: dict[str, Parameter] = {}
-    for name, p in params.items():
-        if subset_set is not None and name not in subset_set:
-            continue
-        if not p.serializable and not (subset_overrides_serializable and subset_set is not None):
-            continue
-        selected[name] = p
-    return selected
+    return {
+        name: p for name, p in params.items()
+        if p.serializable and (subset_set is None or name in subset_set)
+    }
 
 
 def _redacted(value: t.Any) -> t.Any:
@@ -157,20 +145,6 @@ def _redacted(value: t.Any) -> t.Any:
 def _is_redacted(p: Parameter, value: t.Any) -> bool:
     """Whether an incoming value is the redaction marker for a secret parameter."""
     return p.secret and type(value) is str and value == REDACTED
-
-
-def _deserialize_field(p: Parameter, name: str, fn: Callable[[], t.Any]) -> t.Any:
-    """
-    Run ``fn`` for one field; for a secret, replace any error with a generic
-    one that carries neither the value nor an exception chain.
-    """
-    if not p.secret:
-        return fn()
-    try:
-        return fn()
-    except Exception:
-        pass
-    raise ValueError(_secret_reason(name))
 
 
 def JSONNullable(json_type):
@@ -243,6 +217,15 @@ class JSONSerialization(Serialization):
     Class responsible for specifying JSON serialization, deserialization
     and JSON schemas for Parameters and Parameterized classes and
     objects.
+
+    Values are converted by the :class:`DictSerialization` core with
+    ``safe=False`` and encoded with :meth:`dumps`, keeping the legacy
+    ``Date``/``DateRange`` wire format. Deserialization validates every
+    field and raises one aggregated :class:`ValidationError`.
+
+    The per-parameter ``<ptype>_schema`` methods build the legacy schema
+    returned by :meth:`schema`, which is deprecated in favour of
+    ``.param.schema(mode='dict')``.
     """
 
     unserializable_parameter_types = ['Callable']
@@ -268,6 +251,29 @@ class JSONSerialization(Serialization):
         *,
         safe: bool = False
     ) -> dict[str, t.Any]:
+        """
+        Return the legacy flat mapping of parameter names to per-parameter schemas.
+
+        .. deprecated:: 2.6.0
+           Use ``.param.schema(mode='dict')`` for a Draft 2020-12 JSON Schema.
+        """
+        from ._utils import ParamDeprecationWarning, _find_stack_level
+        warnings.warn(
+            "The legacy JSON schema (schema() with mode='json') has been deprecated and will be "
+            "removed in a future version. Use schema(mode='dict') for a Draft 2020-12 JSON Schema.",
+            category=ParamDeprecationWarning,
+            stacklevel=_find_stack_level(),
+        )
+        return cls._legacy_schema(pobj, subset, safe=safe)
+
+    @classmethod
+    def _legacy_schema(
+        cls,
+        pobj: Parameterized | type[Parameterized],
+        subset: Iterable[str] | None = None,
+        *,
+        safe: bool = False
+    ) -> dict[str, t.Any]:
         schema: dict[str, t.Any] = {}
         params = t.cast('t.Any', pobj).param
         subset = _subset_names(subset)
@@ -285,17 +291,7 @@ class JSONSerialization(Serialization):
     def serialize_parameters(
         cls, pobj: Parameterized | type[Parameterized], subset: Iterable[str] | None = None
     ) -> str:
-        components: dict[str, t.Any] = {}
-        params = t.cast('t.Any', pobj).param
-        subset = _subset_names(subset)
-        fields = _selected_fields(params.objects('existing'), subset, subset_overrides_serializable=True)
-        for name, p in fields.items():
-            components[name] = cls._serialize_value(p, params.get_value_generator(name))
-        return cls.dumps(components)
-
-    @classmethod
-    def _serialize_value(cls, p: Parameter, value: t.Any) -> t.Any:
-        return _redacted(value) if p.secret else p.serialize(value)
+        return cls.dumps(_JSONValues.serialize_parameters(pobj, subset))
 
     @classmethod
     def deserialize_parameters(
@@ -304,19 +300,12 @@ class JSONSerialization(Serialization):
         serialized: str,
         subset: Iterable[str] | None = None
     ) -> dict[str, t.Any]:
-        deserialized = cls.loads(serialized)
-        components: dict[str, t.Any] = {}
-        params = t.cast('t.Any', pobj).param
+        data = cls.loads(serialized)
         subset = _subset_names(subset)
-        fields = _selected_fields(params.objects('existing'), subset, subset_overrides_serializable=True)
-        for name, value in deserialized.items():
-            if subset is not None and name not in subset:
-                continue
-            p = params[name]
-            if name not in fields or _is_redacted(p, value):
-                continue
-            components[name] = _deserialize_field(p, name, functools.partial(p.deserialize, value))
-        return components
+        # Keys outside an explicit subset are skipped rather than rejected.
+        if subset is not None and isinstance(data, Mapping):
+            data = {k: v for k, v in data.items() if k in subset}
+        return _JSONValues.deserialize_parameters(pobj, data, subset)
 
     # Parameter level methods
 
@@ -341,25 +330,13 @@ class JSONSerialization(Serialization):
 
     @classmethod
     def serialize_parameter_value(cls, pobj: Parameterized | type[Parameterized], pname: str) -> str:
-        params = t.cast('t.Any', pobj).param
-        p = params[pname]
-        if not p.serializable:
-            raise UnserializableException(f'Parameter {pname!r} is marked serializable=False.')
-        value = params.get_value_generator(pname)
-        return cls.dumps(cls._serialize_value(p, value))
+        return cls.dumps(_JSONValues.serialize_parameter_value(pobj, pname))
 
     @classmethod
     def deserialize_parameter_value(
         cls, pobj: Parameterized | type[Parameterized], pname: str, value: str
     ) -> t.Any:
-        loaded = cls.loads(value)
-        params = t.cast('t.Any', pobj).param
-        p = params[pname]
-        if not p.serializable:
-            raise ValueError(f'Parameter {pname!r} is not serializable.')
-        if _is_redacted(p, loaded):
-            raise ValueError(f'Cannot deserialize redacted value for secret parameter {pname!r}.')
-        return _deserialize_field(p, pname, functools.partial(p.deserialize, loaded))
+        return _JSONValues.deserialize_parameter_value(pobj, pname, cls.loads(value))
 
     # Custom Schemas
 
@@ -371,7 +348,7 @@ class JSONSerialization(Serialization):
         elif class_ in cls.json_schema_literal_types:
             return {'type': cls.json_schema_literal_types[class_]}
         elif issubclass(class_, Parameterized):
-            return {'type': 'object', 'properties': class_.param.schema(safe, mode='json')}
+            return {'type': 'object', 'properties': cls._legacy_schema(class_, safe=safe)}
         else:
             return {'type': 'object'}
 
@@ -1075,6 +1052,9 @@ class DictSerialization(Serialization):
     audited by the caller.
     """
 
+    # Whether the Serialization interface methods below run in safe mode.
+    _safe: t.ClassVar[bool] = True
+
     @classmethod
     def _hook(cls, p: Parameter, suffix: str) -> Callable[..., t.Any]:
         for klass in type(p).__mro__:
@@ -1715,7 +1695,8 @@ class DictSerialization(Serialization):
                     p._validate_bounds(parsed, p.bounds)
             else:
                 p._validate(parsed)
-        except (ValueError, TypeError) as exc:
+        # Path parameters raise OSError for a missing file or folder.
+        except (ValueError, TypeError, OSError) as exc:
             _add_error(errors, loc, str(exc), 'type_error' if isinstance(exc, TypeError) else 'value_error')
             return _INVALID
         return parsed
@@ -2137,9 +2118,14 @@ class DictSerialization(Serialization):
         if ctx.safe:
             _check_safe_parameter(p, ctx.registry)
 
-        type_schema = _js.parameter_schema(p, lambda types: cls._types_schema(types, ctx))
+        legacy = p._serializers.get('json', JSONSerialization)
+        hook = cls._custom_schema_hook(p, legacy)
+        if hook is not None:
+            type_schema = hook(p, safe=False)
+        else:
+            type_schema = _js.document_schema(p, lambda types: cls._types_schema(types, ctx))
         if type_schema is None:
-            type_schema = JSONSerialization.param_schema(ptype, p, safe=False, subset=subset)
+            type_schema = legacy.param_schema(ptype, p, safe=False, subset=subset)
         if p.secret:
             type_schema = _js.allow_redacted(_js.hide_options(type_schema))
 
@@ -2165,6 +2151,22 @@ class DictSerialization(Serialization):
                 if ctx.safe:
                     raise
         return prop_schema
+
+    @staticmethod
+    def _custom_schema_hook(p: Parameter, legacy: type[Serialization]) -> Callable[..., t.Any] | None:
+        """
+        Return the legacy ``<ptype>_schema`` hook of a custom Parameter type,
+        which takes precedence over the mapping of a Param type it subclasses.
+        """
+        mapped = (*_js._described_builders(), *_js._builders())
+        for klass in type(p).__mro__:
+            if klass in mapped:
+                return None
+            if klass.__module__.split('.')[0] != 'param':
+                hook = getattr(legacy, f'{klass.__name__.lower()}_schema', None)
+                if hook is not None:
+                    return hook
+        return None
 
     @classmethod
     def _types_schema(cls, types: tuple[type, ...], ctx: _Context) -> dict[str, t.Any] | None:
@@ -2262,7 +2264,7 @@ class DictSerialization(Serialization):
     def serialize_parameters(
         cls, pobj: Parameterized | type[Parameterized], subset: Iterable[str] | None = None
     ) -> dict[str, t.Any]:
-        return cls.to_dict(pobj, subset=subset)
+        return cls.to_dict(pobj, safe=cls._safe, subset=subset)
 
     @classmethod
     def deserialize_parameters(
@@ -2271,7 +2273,7 @@ class DictSerialization(Serialization):
         serialized: Mapping[str, t.Any],
         subset: Iterable[str] | None = None,
     ) -> dict[str, t.Any]:
-        ctx = _Context.create(True, None, 'type')
+        ctx = _Context.create(cls._safe, None, 'type')
         _, deserialized, _ = cls._validate_dict(pobj, serialized, ctx, _subset_names(subset))
         return {k: cls._materialize(v, ctx) for k, v in deserialized.items()}
 
@@ -2281,11 +2283,12 @@ class DictSerialization(Serialization):
         p = params[pname]
         if not p.serializable:
             raise UnserializableException(f'Parameter {pname!r} is marked serializable=False.')
-        ctx = _Context.create(True, None, 'type')
-        _check_safe_parameter(p, ctx.registry)
+        ctx = _Context.create(cls._safe, None, 'type')
+        if ctx.safe:
+            _check_safe_parameter(p, ctx.registry)
         value = params.get_value_generator(pname)
         if p.secret:
-            return None if value is None else REDACTED
+            return _redacted(value)
         return cls._value_to_dict(p, value, ctx, pname)
 
     @classmethod
@@ -2297,9 +2300,10 @@ class DictSerialization(Serialization):
             raise ValidationError([{
                 'loc': (pname,), 'reason': f'Parameter {pname!r} is not serializable.', 'code': 'unknown_field',
             }])
-        ctx = _Context.create(True, None, 'type')
-        _check_safe_parameter(p, ctx.registry)
-        if p.secret and type(value) is str and value == REDACTED:
+        ctx = _Context.create(cls._safe, None, 'type')
+        if ctx.safe:
+            _check_safe_parameter(p, ctx.registry)
+        if _is_redacted(p, value):
             raise ValidationError([{
                 'loc': (pname,),
                 'reason': f'Cannot deserialize redacted value for secret parameter {pname!r}.',
@@ -2312,3 +2316,15 @@ class DictSerialization(Serialization):
         if errors:
             raise ValidationError(errors)
         return parsed
+
+
+class _JSONValues(DictSerialization):
+    """The dict core used by :class:`JSONSerialization`: unsafe, with the legacy date wire format."""
+
+    _safe = False
+
+    @classmethod
+    def date_to_dict(cls, p: Parameter, value: t.Any, ctx: _Context, path: str) -> t.Any:
+        return p.serialize(value)
+
+    calendardate_to_dict = daterange_to_dict = calendardaterange_to_dict = date_to_dict

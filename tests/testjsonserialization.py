@@ -6,6 +6,9 @@ import unittest
 from unittest import SkipTest, skipIf
 
 import param
+import pytest
+
+from param.serializer import JSONSerialization, UnsafeserializableException
 
 try:
     from jsonschema import validate, ValidationError
@@ -27,6 +30,9 @@ except ModuleNotFoundError:
     np, ndarray, npdt1, npdt2 = None, None, None, None
 
 np_skip = skipIf(np is None, "NumPy is not available")
+
+# The legacy schema (mode='json') is deprecated; test_legacy_schema_is_deprecated checks the warning.
+pytestmark = pytest.mark.filterwarnings("ignore:The legacy JSON schema:DeprecationWarning")
 
 try:
     import pandas as pd
@@ -208,8 +214,17 @@ class TestSerialization(unittest.TestCase):
         parameters = [p for p in test.param if p not in test.numpy_params + test.pandas_params]
         serialized = test.param.serialize_parameters(subset=parameters, mode=self.mode)
         deserialized = TestSet.param.deserialize_parameters(serialized, mode=self.mode)
+        # The auto-generated name is not configuration, so it is not serialized.
+        self.assertNotIn('name', deserialized)
         for pname in parameters:
-            self.assertEqual(deserialized[pname], getattr(test, pname))
+            if pname != 'name':
+                self.assertEqual(deserialized[pname], getattr(test, pname))
+
+    def test_explicit_name_round_trips(self):
+        named = TestSet(name='custom')
+        serialized = named.param.serialize_parameters(subset=['name', 'a'], mode=self.mode)
+        deserialized = TestSet.param.deserialize_parameters(serialized, mode=self.mode)
+        self.assertEqual(deserialized, {'name': 'custom', 'a': 5})
 
     @np_skip
     def test_numpy_instance_serialization(self):
@@ -355,3 +370,173 @@ class TestJSONSchema(unittest.TestCase):
             self.assertEqual(schema['sel']['enum'], ['a', 'b'])
             self.assertEqual(schema['obj_sel']['enum'], ['a', 'b'])
             self.assertEqual(schema['list_sel']['items'], {'enum': ['x', 'y']})
+
+
+# JSON values go through the dict serialization core with safe=False.
+
+def _all_types(path, folder):
+    class AllTypes(param.Parameterized):
+        boolean = param.Boolean(default=True)
+        bytes_ = param.Bytes(default=None, allow_None=True)
+        calendardate = param.CalendarDate(default=datetime.date(2020, 1, 2))
+        calendardaterange = param.CalendarDateRange(
+            default=(datetime.date(2020, 1, 2), datetime.date(2020, 2, 3)))
+        classselector = param.ClassSelector(default=3, class_=int)
+        color = param.Color(default='#ff0000')
+        date = param.Date(default=datetime.datetime(2020, 1, 2, 3, 4, 5, 6))
+        daterange = param.DateRange(
+            default=(datetime.datetime(2020, 1, 2, 3), datetime.datetime(2020, 2, 3, 4)))
+        dict_ = param.Dict(default={'a': [1, 2], 'b': {'c': None}})
+        dynamic = param.Dynamic(default=5)
+        event = param.Event()
+        filename = param.Filename(default=path)
+        foldername = param.Foldername(default=folder)
+        hooklist = param.HookList(default=[])
+        integer = param.Integer(default=3, bounds=(0, 10))
+        list_ = param.List(default=[1, 'a', None])
+        listselector = param.ListSelector(default=[1, 3], objects=[1, 2, 3])
+        magnitude = param.Magnitude(default=0.5)
+        number = param.Number(default=1.5)
+        numerictuple = param.NumericTuple(default=(1, 2.5))
+        objectselector = param.ObjectSelector(default='a', objects=['a', 'b'])
+        parameter = param.Parameter(default=[1, {'a': 2}])
+        path_ = param.Path(default=path)
+        range_ = param.Range(default=(1, 2))
+        selector = param.Selector(default=2, objects=[1, 2])
+        string = param.String(default='s', allow_None=True)
+        tuple_ = param.Tuple(default=(1, 'a'))
+        xycoordinates = param.XYCoordinates(default=(1.0, 2.0))
+        none_date = param.Date(default=None, allow_None=True)
+
+    return AllTypes
+
+
+def test_json_round_trip_every_parameter_type(tmp_path):
+    path = tmp_path / 'a.txt'
+    path.write_text('')
+    AllTypes = _all_types(str(path), str(tmp_path))
+    # The wire format of every type, including the legacy date format.
+    expected = {
+        'boolean': True, 'bytes_': None, 'calendardate': '2020-01-02',
+        'calendardaterange': ['2020-01-02', '2020-02-03'], 'classselector': 3, 'color': '#ff0000',
+        'date': '2020-01-02T03:04:05.000006',
+        'daterange': ['2020-01-02T03:00:00.000000', '2020-02-03T04:00:00.000000'],
+        'dict_': {'a': [1, 2], 'b': {'c': None}}, 'dynamic': 5, 'event': False,
+        'filename': str(path), 'foldername': str(tmp_path), 'hooklist': [], 'integer': 3,
+        'list_': [1, 'a', None], 'listselector': [1, 3], 'magnitude': 0.5, 'number': 1.5,
+        'numerictuple': [1, 2.5], 'objectselector': 'a', 'parameter': [1, {'a': 2}],
+        'path_': str(path), 'range_': [1, 2], 'selector': 2, 'string': 's', 'tuple_': [1, 'a'],
+        'xycoordinates': [1.0, 2.0], 'none_date': None,
+    }
+    obj = AllTypes()
+    serialized = obj.param.serialize_parameters()
+    assert json.loads(serialized) == expected
+    assert list(json.loads(serialized)) == list(expected)
+    for name, value in expected.items():
+        assert obj.param.serialize_value(name) == json.dumps(value)
+
+    deserialized = AllTypes.param.deserialize_parameters(serialized)
+    assert set(deserialized) == set(expected)
+    for name in expected:
+        assert deserialized[name] == getattr(obj, name), name
+        assert AllTypes.param.deserialize_value(name, json.dumps(expected[name])) == getattr(obj, name), name
+
+    named = AllTypes(name='explicit')
+    assert json.loads(named.param.serialize_parameters())['name'] == 'explicit'
+
+
+@pytest.mark.parametrize('ptype', [param.Path, param.Filename, param.Foldername])
+def test_json_invalid_path_is_a_field_error(ptype):
+    class P(param.Parameterized):
+        target = ptype(default=None, allow_None=True)
+        n = param.Integer(default=0)
+
+    missing = json.dumps('/does/not/exist/anywhere')
+    with pytest.raises(param.ValidationError) as excinfo:
+        P.param.deserialize_parameters(f'{{"target": {missing}, "n": "x"}}')
+    assert [e['loc'] for e in excinfo.value.errors] == [('target',), ('n',)]
+    with pytest.raises(param.ValidationError) as excinfo:
+        P.param.deserialize_value('target', missing)
+    assert excinfo.value.errors[0]['loc'] == ('target',)
+
+
+def test_json_deserialize_aggregates_errors_and_applies_nothing():
+    class P(param.Parameterized):
+        a = param.Integer(default=1, bounds=(0, 10))
+        b = param.String(default='x')
+        c = param.Number(default=0.5)
+
+    p = P()
+    with pytest.raises(param.ValidationError) as excinfo:
+        p.param.deserialize_parameters('{"a": 20, "b": 3, "c": 1.0}')
+    assert isinstance(excinfo.value, ValueError)
+    assert sorted(e['loc'] for e in excinfo.value.errors) == [('a',), ('b',)]
+    assert (p.a, p.b, p.c) == (1, 'x', 0.5)
+
+
+def test_json_deserialize_skips_keys_outside_subset():
+    class P(param.Parameterized):
+        a = param.Integer(default=1)
+        b = param.Integer(default=2)
+
+    assert P.param.deserialize_parameters('{"a": 3, "b": "not an int"}', subset=['a']) == {'a': 3}
+
+
+def test_legacy_schema_is_deprecated():
+    with pytest.warns(param._utils.ParamDeprecationWarning, match=r"schema\(mode='dict'\)"):
+        legacy = TestSet.param.schema(subset=['a'])
+    with pytest.warns(param._utils.ParamDeprecationWarning):
+        assert TestSet.param.schema(safe=True, subset=['a'], mode='json') == legacy
+    assert legacy == {'a': {
+        'type': 'integer', 'minimum': 2, 'exclusiveMaximum': 30, 'description': 'Example doc', 'title': 'A',
+    }}
+    # The per-parameter schema hook used by extensions is not deprecated.
+    assert JSONSerialization.param_schema('String', param.String()) == {'type': 'string'}
+    assert 'properties' in TestSet.param.schema(subset=['a'], mode='dict')
+
+
+@np_skip
+@pd_skip
+def test_dataframe_and_array_dict_schema_match_their_wire_format():
+    class P(param.Parameterized):
+        array = param.Array(default=np.array([[1, 2], [3, 4]]))
+        frame = param.DataFrame(default=pd.DataFrame({'a': [1, 2], 'b': ['x', 'y']}), rows=(1, 5))
+        cols = param.DataFrame(default=pd.DataFrame({'a': [1], 'b': [2]}), columns=2, allow_None=True)
+        named = param.DataFrame(default=pd.DataFrame({'a': [1], 'b': [2]}), columns=['a', 'b'])
+
+    props = P.param.schema(mode='dict', safe=False)['properties']
+    assert props['array']['type'] == 'array'
+    assert {k: v for k, v in props['frame'].items() if k not in ('default', 'title')} == {
+        'type': 'array', 'items': {'type': 'object'}, 'minItems': 1, 'maxItems': 5,
+    }
+    assert props['cols']['anyOf'][0]['items'] == {'type': 'object', 'minProperties': 2, 'maxProperties': 2}
+    assert props['named']['items'] == {
+        'type': 'object', 'properties': {'a': {}, 'b': {}}, 'required': ['a', 'b'],
+        'additionalProperties': False,
+    }
+    if validate is not None:
+        schema = P.param.schema(mode='dict', safe=False)
+        validate(instance=P().param.to_dict(safe=False), schema=schema)
+    with pytest.raises(UnsafeserializableException):
+        P.param.schema(mode='dict', subset=['array'])
+    with pytest.raises(UnsafeserializableException):
+        P.param.schema(mode='dict', subset=['frame'])
+
+
+def test_custom_schema_hook_on_a_mapped_subclass(monkeypatch):
+    class Percent(param.Number):
+        pass
+
+    def percent_schema(cls, p, safe=False):
+        return {'type': 'number', 'minimum': 0, 'maximum': 100, 'format': 'percent'}
+
+    monkeypatch.setattr(JSONSerialization, 'percent_schema', classmethod(percent_schema), raising=False)
+
+    class P(param.Parameterized):
+        share = Percent(default=5)
+        plain = param.Number(default=5)
+
+    legacy = P.param.schema(subset=['share'])['share']
+    dict_schema = P.param.schema(mode='dict', safe=False)['properties']
+    assert legacy['format'] == dict_schema['share']['format'] == 'percent'
+    assert 'format' not in dict_schema['plain']

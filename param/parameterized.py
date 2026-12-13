@@ -4118,8 +4118,11 @@ class Parameters:
             ``'dict'`` (returns a plain Python dict via
             :class:`~param.serializer.DictSerialization` with ``safe=True``;
             use :meth:`to_dict` for ``registry``, ``exclude_defaults``, or
-            ``secret_handler``). Parameters with ``secret=True`` are redacted
-            to ``'***'`` in both modes. Default is ``'json'``.
+            ``secret_handler``). Both modes share the same conversion: the
+            JSON mode is the dict mode with ``safe=False``, keeping the legacy
+            ``Date``/``DateRange`` string format. Parameters with
+            ``secret=True`` are redacted to ``'***'`` and auto-generated
+            instance names are omitted in both modes. Default is ``'json'``.
 
         Returns
         -------
@@ -4149,7 +4152,7 @@ class Parameters:
 
         >>> serialized_data = p.param.serialize_parameters()
         >>> serialized_data
-        '{"name": "P00002", "a": 1, "b": "hello"}'
+        '{"a": 1, "b": "hello"}'
         """
         if mode not in Parameter._serializers:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')
@@ -4233,9 +4236,11 @@ class Parameters:
             mode, values are validated safely without mutating the object and
             without nested registry dispatch; use :meth:`from_dict` when you
             need a ``registry``, ``unknown`` policy, or ``secret_resolver``.
-            Redacted ``'***'`` values for ``secret=True`` parameters are
-            skipped from the returned dict in both modes so applying the
-            result does not overwrite a live credential. Default is ``'json'``.
+            The ``'json'`` mode validates with ``safe=False`` and skips keys
+            outside an explicit ``subset``. Redacted ``'***'`` values for
+            ``secret=True`` parameters are skipped from the returned dict in
+            both modes so applying the result does not overwrite a live
+            credential. Default is ``'json'``.
 
         Returns
         -------
@@ -4246,6 +4251,9 @@ class Parameters:
         ------
         ValueError
             If the specified serialization mode is not supported.
+        ValidationError
+            If any field is invalid, listing every invalid field; no value
+            is returned for the valid ones.
 
         References
         ----------
@@ -4499,9 +4507,12 @@ class Parameters:
         """
         Generate a schema for the parameters on this :class:`Parameterized` object.
 
-        With the default ``mode='json'`` this returns the flat mapping of
-        parameter names to per-parameter schemas from
+        With the default ``mode='json'`` this returns the legacy flat mapping
+        of parameter names to per-parameter schemas from
         :class:`~param.serializer.JSONSerialization`.
+
+        .. deprecated:: 2.6.0
+           ``mode='json'`` emits a deprecation warning; use ``mode='dict'``.
 
         With ``mode='dict'`` this returns a full Draft 2020-12 JSON Schema
         document for the serializable parameters, as accepted by
@@ -4555,13 +4566,9 @@ class Parameters:
 
         Generate the schema for all parameters:
 
-        >>> schema = p.param.schema()
-        >>> schema
-        {'name': {'anyOf': [{'type': 'string'}, {'type': 'null'}],
-         'description': "String identifier for this object. Default is the object's class name plus a unique integer",
-         'title': 'Name'},
-        'a': {'type': 'number',...
-        }
+        >>> schema = p.param.schema(mode='dict')
+        >>> schema['properties']['a']
+        {'type': 'number', 'minimum': 0, 'maximum': 10, 'title': 'A', 'description': 'A numeric parameter', 'default': 1}
         """
         if mode not in Parameter._serializers:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')

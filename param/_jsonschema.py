@@ -385,6 +385,38 @@ def _builders() -> dict[type, Callable[[t.Any, t.Any], dict[str, t.Any]]]:
     }
 
 
+def _array(p, nested):
+    return {'type': 'array'}
+
+def _count_bounds(spec: t.Any) -> tuple[int | None, int | None] | None:
+    if isinstance(spec, int):
+        return (spec, spec)
+    return spec if isinstance(spec, tuple) else None
+
+def _dataframe(p, nested):
+    row: dict[str, t.Any] = {'type': 'object'}
+    if isinstance(p.columns, (list, set)):
+        names = sorted(map(str, p.columns))
+        row['properties'] = dict.fromkeys(names, {})
+        row['required'] = names
+        if p.ordered or (p.ordered is None and isinstance(p.columns, list)):
+            row['additionalProperties'] = False
+    elif (columns := _count_bounds(p.columns)) is not None:
+        low, high = columns
+        if low is not None and low > 0:
+            row['minProperties'] = low
+        if high is not None:
+            row['maxProperties'] = high
+    return length_bounds({'type': 'array', 'items': row}, _count_bounds(p.rows))
+
+
+@functools.cache
+def _described_builders() -> dict[type, Callable[[t.Any, t.Any], dict[str, t.Any]]]:
+    # Described in the schema but not enforced on input, where a file path is also accepted.
+    from . import parameters as ps
+    return {ps.Array: _array, ps.DataFrame: _dataframe}
+
+
 def type_tuple(spec: t.Any) -> tuple[type, ...]:
     """``List.item_type`` or ``ClassSelector.class_`` as a tuple of types."""
     return spec if isinstance(spec, tuple) else (spec,)
@@ -409,6 +441,24 @@ def parameter_schema(
     """
     builders = _builders()
     for klass in type(p).__mro__:
+        if klass in builders:
+            return builders[klass](p, nested)
+    return None
+
+
+def document_schema(
+    p: Parameter,
+    nested: Callable[[tuple[type, ...]], dict[str, t.Any] | None] = primitive_types_schema,
+) -> dict[str, t.Any] | None:
+    """
+    Like :func:`parameter_schema`, but also describes the ``Array`` (nested
+    lists) and ``DataFrame`` (records) wire formats for a schema document.
+    """
+    described = _described_builders()
+    builders = _builders()
+    for klass in type(p).__mro__:
+        if klass in described:
+            return described[klass](p, nested)
         if klass in builders:
             return builders[klass](p, nested)
     return None

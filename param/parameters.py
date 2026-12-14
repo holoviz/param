@@ -3199,18 +3199,48 @@ class ClassSelector(SelectorBase[_T]):
 
         Only classes from modules that have been imported are added
         (see :func:`param.parameterized.descendents`).
+        When several classes have the same short name, the previously selected
+        class keeps it. Other classes use their module and qualified name.
+        Repeated definitions at the same module and qualified name share one
+        entry in the range.
         """
         classes = self.class_ if isinstance(self.class_, tuple) else (self.class_,)
-        all_classes = {}
-        for cls in classes:
-            desc = _descendents(cls, concrete=True)
-            # This will clobber separate classes with identical names.
-            # Known historical issue, see https://github.com/holoviz/param/pull/1035
-            all_classes.update({c.__name__: c for c in desc})
-        d: dict[str, type | NoneType] = OrderedDict((name, class_) for name,class_ in all_classes.items())
+        branches = [_descendents(root, concrete=True) for root in classes]
+        short_names = {}
+        by_qualified_name = {}
+        seen_ids = set()
+        for branch in branches:
+            seen_in_branch = set()
+            for cls in branch:
+                key = (cls.__module__, cls.__qualname__)
+                short_names[cls.__name__] = key
+                # A later root may revisit an old definition. Its traversal
+                # can establish a new order only when it sees both versions.
+                if id(cls) not in seen_ids or id(by_qualified_name[key]) in seen_in_branch:
+                    by_qualified_name[key] = cls
+                seen_ids.add(id(cls))
+                seen_in_branch.add(id(cls))
+
+        choices: OrderedDict[str, type | NoneType] = OrderedDict(
+            (name, by_qualified_name[key]) for name, key in short_names.items()
+        )
         if self.allow_None:
-            d['None'] = None
-        return d
+            choices['None'] = None
+
+        for (module, qualname), cls in by_qualified_name.items():
+            if choices[cls.__name__] is cls:
+                continue
+            # A dynamically created class may already own the dotted short key.
+            name = label = f"{module}.{qualname}"
+            suffix = 2
+            while label in choices and choices[label] is not cls:
+                label = f"{name} ({suffix})"
+                suffix += 1
+            choices[label] = cls
+
+        if self.allow_None:
+            choices.move_to_end('None')
+        return choices
 
 
 class Dict(ClassSelector[_T]):

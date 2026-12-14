@@ -6,6 +6,7 @@ import math
 import operator
 import re
 import sys
+import threading
 import time
 import weakref
 
@@ -13,7 +14,7 @@ import param
 import pytest
 
 from param.parameterized import Comparator, Skip, batch
-from param.reactive import Collected, bind, collect, current_node, rx
+from param.reactive import Collected, bind, collect, current_node, rx, _upstream_awaiting
 from typing import Any, Callable
 
 from .utils import async_wait_until
@@ -193,6 +194,74 @@ class TestLazyDefault:
             c = root.rx.pipe(lambda v: calls.append(v) or v) + 1
             assert calls == []
             assert c.rx.value == 2
+
+    def test_reactive_lazy_default_bound_root_not_called_at_construction(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        bound = param.bind(f, src).rx()
+        plus = bound + 1
+        times = bound * 2
+        assert calls == []
+        assert plus.rx.value == 11
+        assert times.rx.value == 20
+        assert calls == [1]
+
+    def test_reactive_lazy_default_bound_root_changed_before_first_read(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        plus = param.bind(f, src).rx() + 1
+        src.rx.value = 2
+        assert calls == []
+        assert plus.rx.value == 21
+        n = len(calls)
+        assert plus.rx.value == 21
+        assert len(calls) == n
+
+    def test_reactive_lazy_nested_rx(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        assert (rx(rx(1), lazy=True) + 1).rx.value == 2
+        plus = rx(param.bind(f, src).rx(), lazy=True) + 1
+        assert calls == []
+        assert plus.rx.value == 11
+        src.rx.value = 2
+        assert plus.rx.value == 21
+
+    def test_reactive_lazy_parameter_and_method_roots(self, lazy_default):
+        calls = []
+
+        class P(param.Parameterized):
+            x = param.Integer(1)
+
+            @param.depends('x')
+            def m(self):
+                calls.append(self.x)
+                return self.x
+
+        p = P()
+        from_param = rx(p.param.x, lazy=True) + 1
+        from_method = rx(p.m, lazy=True) + 1
+        assert calls == []
+        assert from_param.rx.value == 2
+        assert from_method.rx.value == 2
+        p.x = 5
+        assert from_param.rx.value == 6
+        assert from_method.rx.value == 6
 
     def test_reactive_lazy_default_read_at_construction(self, lazy_default):
         a = rx(1)
@@ -1707,6 +1776,166 @@ class TestAwaiting:
         assert expr.rx.awaiting
         await async_wait_until(lambda: not expr.rx.awaiting)
         assert expr.rx.value == 2
+
+
+class TestUpstreamAwaitingCache:
+    """The memoised answer of ``_upstream_awaiting`` follows the graph."""
+
+    def test_follows_awaiting_flips(self):
+        root = rx(1)
+        mid = root + 1
+        tail = mid * 2
+        assert not _upstream_awaiting(tail)
+        root._resolve_generation += 1
+        assert _upstream_awaiting(tail)
+        root._finished_generation = root._resolve_generation
+        assert not _upstream_awaiting(tail)
+
+    def test_follows_reader_changes(self):
+        busy = rx(1)
+        busy._resolve_generation += 1
+        node = rx(2) + rx(3)
+        assert not _upstream_awaiting(node)
+        node.rx.overrides[0] = busy
+        assert _upstream_awaiting(node)
+        del node.rx.overrides[0]
+        assert not _upstream_awaiting(node)
+
+    def test_follows_reader_added_without_drop(self):
+        busy = rx(1)
+        busy._resolve_generation += 1
+        node = rx(2).rx.pipe(lambda v, y: v + y, 3)
+        assert not _upstream_awaiting(node)
+        # Overriding a constant registers a reader but drops none.
+        node.rx.overrides[1] = busy
+        assert _upstream_awaiting(node)
+
+    def test_pending_answer_not_visible_to_other_threads(self, monkeypatch):
+        root = rx(1)
+        mid = root + 1
+        tail = mid * 2
+        root._resolve_generation += 1
+        orig = rx._ref_inputs
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_ref_inputs(self):
+            if self is mid and threading.current_thread().name == 'walker':
+                entered.set()
+                release.wait(5)
+            return orig(self)
+
+        monkeypatch.setattr(rx, '_ref_inputs', slow_ref_inputs)
+        results = {}
+        walker = threading.Thread(
+            target=lambda: results.__setitem__('walker', _upstream_awaiting(tail)),
+            name='walker',
+        )
+        walker.start()
+        assert entered.wait(5)
+        results['concurrent'] = _upstream_awaiting(tail)
+        release.set()
+        walker.join()
+        assert results == {'concurrent': True, 'walker': True}
+
+    def test_walk_raising_leaves_no_partial_answer(self, monkeypatch):
+        root = rx(1)
+        mid = root + 1
+        tail = mid * 2
+        root._resolve_generation += 1
+        orig = rx._ref_inputs
+        state = {'raise': True}
+
+        def failing_ref_inputs(self):
+            if self is mid and state.pop('raise', False):
+                raise RuntimeError
+            return orig(self)
+
+        monkeypatch.setattr(rx, '_ref_inputs', failing_ref_inputs)
+        with pytest.raises(RuntimeError):
+            _upstream_awaiting(tail)
+        assert _upstream_awaiting(mid)
+        assert _upstream_awaiting(tail)
+
+    def test_diamond_with_awaiting_shared_input(self):
+        a = rx(1)
+        shared = a + 1
+        left = shared * 2
+        right = shared - 1
+        joined = left + right
+        assert not any(_upstream_awaiting(n) for n in (a, shared, left, right, joined))
+        shared._resolve_generation += 1
+        assert [_upstream_awaiting(n) for n in (a, shared, left, right, joined)] == [
+            False, True, True, True, True
+        ]
+
+    def test_collect_stops_the_walk(self):
+        a = rx(1)
+        b = a + 1
+        collected = collect(a, b)
+        a._resolve_generation += 1
+        assert _upstream_awaiting(b)
+        assert not _upstream_awaiting(collected)
+
+    def test_follows_ref_changes(self):
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        busy = rx(1)
+        busy._resolve_generation += 1
+        p = P(x=rx(0))
+        node = p.param.x.rx() + 1
+        assert not _upstream_awaiting(node)
+        p.x = busy
+        assert _upstream_awaiting(node)
+
+
+class TestComputeParams:
+    """``_internal_params`` matches walking every ancestor along ``_prev``."""
+
+    @staticmethod
+    def _walk(node):
+        ps = list(node._fn_params)
+        if node._trigger:
+            ps.append(node._trigger.param.value)
+        prev = node._prev
+        while prev is not None:
+            for p in prev._params:
+                if p not in ps:
+                    ps.append(p)
+            prev = prev._prev
+        if node._operation is not None:
+            for ref in param.parameterized.resolve_ref(node._operation['fn']):
+                if ref not in ps:
+                    ps.append(ref)
+            for arg in (*node._operation.get('args', ()), *node._operation.get('kwargs', {}).values()):
+                for ref in param.parameterized.resolve_ref(arg, recursive=True):
+                    if ref not in ps:
+                        ps.append(ref)
+        return ps
+
+    def test_trigger_filtered_from_parent_params(self):
+        class P(param.Parameterized):
+            cond = param.Boolean(default=True)
+            x = param.Integer(default=1)
+            y = param.Integer(default=2)
+
+        p = P()
+        where = rx(p.param.cond).rx.where(p.param.x, p.param.y)
+        grand = rx(0).rx.pipe(lambda _, w: w, where)
+        parent = grand.rx.pipe(lambda v, x, y: v + x + y, p.param.x, p.param.y)
+        node = parent + 1
+        for n in (grand, parent, node):
+            assert n._internal_params == self._walk(n)
+
+    def test_duplicate_bind_arguments_kept(self):
+        class P(param.Parameterized):
+            x = param.Integer(default=1)
+
+        p = P()
+        node = rx(param.bind(lambda a, b: a + b, p.param.x, p.param.x)) + 1
+        assert node._internal_params == self._walk(node)
+        assert [q.name for q in node._internal_params] == ['x', 'x']
+
 
 class TestStale:
     """``.rx.stale``."""

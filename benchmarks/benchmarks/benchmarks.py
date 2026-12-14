@@ -681,6 +681,23 @@ class WatcherRegistrySuite:
         _remove_watchers([watchers[i] for i in self.indices])
 
 
+class WatcherDuplicateSuite:
+    """Register one watcher for the same parameter many times and remove it."""
+
+    params = [1000, 10000]
+    param_names = ['n']
+
+    def setup(self, n):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.p = P()
+
+    def time_watch_remove_repeated_name(self, n):
+        watcher = self.p.param.watch_values(lambda **kwargs: None, ['x'] * n)
+        watcher.remove()
+
+
 class WatcherMembershipSuite:
     """Check whether removed watchers are still registered."""
 

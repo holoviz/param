@@ -29,7 +29,7 @@ import weakref
 from contextlib import contextmanager, ExitStack
 from inspect import getfullargspec
 
-from collections import defaultdict, namedtuple, OrderedDict
+from collections import defaultdict, deque, namedtuple, OrderedDict
 from functools import cached_property, partial, wraps, reduce
 from itertools import chain, count
 from operator import itemgetter, attrgetter
@@ -1752,7 +1752,7 @@ class _WatcherList(list):
     __slots__ = ('_slots', '_more', '_dead', '_len', '_exposed')
 
     _slots: dict[int, int] | None
-    _more: dict[int, list[int]]
+    _more: dict[int, deque[int]]
     _dead: int
     _len: int
     _exposed: bool
@@ -1798,7 +1798,7 @@ class _WatcherList(list):
                 for i in range(self._len, n):
                     key = id(self[i])
                     if key in slots:
-                        more.setdefault(key, []).append(i)
+                        more.setdefault(key, deque()).append(i)
                     else:
                         slots[key] = i
                 self._len = n
@@ -1812,7 +1812,7 @@ class _WatcherList(list):
                 continue
             key = id(w)
             if key in slots:
-                more.setdefault(key, []).append(i)
+                more.setdefault(key, deque()).append(i)
             else:
                 slots[key] = i
         self._slots, self._more, self._dead = slots, more, dead
@@ -1826,15 +1826,15 @@ class _WatcherList(list):
                 if w is watcher:
                     return i
             return -1
-        i = self._index().get(id(watcher))
-        if i is None:
+        pos = self._index().get(id(watcher))
+        if pos is None:
             return -1
-        if self[i] is watcher:
-            return i
+        if self[pos] is watcher:
+            return pos
         # Moved by a change the index did not see.
         self._slots = None
-        i = self._index().get(id(watcher))
-        return -1 if i is None else i
+        pos = self._index().get(id(watcher))
+        return -1 if pos is None else pos
 
     def _remove_at(self, i: int, watcher: Watcher) -> None:
         """Remove the item at ``i``, the first occurrence of ``watcher``."""
@@ -1849,7 +1849,7 @@ class _WatcherList(list):
             return
         more = self._more.get(key)
         if more:
-            slots[key] = more.pop(0)
+            slots[key] = more.popleft()
             if not more:
                 del self._more[key]
         else:
@@ -3031,13 +3031,18 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             # param.watchers setter also accepts other iterables.
             if obj_param is None:
                 obj_param = obj.param
-            wtype = type(watchers)
-            if wtype is _WatcherList:
+            if type(watchers) is _WatcherList:
                 if watchers._dead:
                     watchers._live()
                 ordered = watchers[:]
-                ordered.sort(key=_watcher_precedence)
-            elif wtype is list:
+                try:
+                    ordered.sort(key=_watcher_precedence)
+                except AttributeError:
+                    # A removal on another thread left a tombstone between
+                    # the compaction and the copy.
+                    ordered = [w for w in ordered if w is not None]
+                    ordered.sort(key=_watcher_precedence)
+            elif type(watchers) is list:
                 ordered = watchers[:]
                 ordered.sort(key=_watcher_precedence)
             else:

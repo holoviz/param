@@ -818,3 +818,103 @@ def test_unexposed_removal_leaves_order_and_dispatch(order):
     assert contents(lst) == keep
     assert dispatch(p, log) == [w.fn.label for w in keep]
     assert not lst._dead
+
+
+class R(param.Parameterized):
+    a = param.Parameter(0)
+
+
+def _set_code():
+    import inspect
+    # Parameter.__set__ is wrapped by instance_descriptor.
+    fn = next(
+        c.cell_contents for c in param.Parameter.__set__.__closure__
+        if inspect.isfunction(c.cell_contents)
+    )
+    lines, start = inspect.getsourcelines(fn)
+    offset = next(i for i, line in enumerate(lines) if 'ordered = watchers[:]' in line)
+    return fn.__code__, start + offset
+
+
+@pytest.mark.parametrize('tombstone', [False, True])
+def test_removal_before_dispatch_copy_keeps_other_watchers(tombstone):
+    # Removes a watcher at the point where another thread could run between
+    # the compaction and the copy of the list in Parameter.__set__.
+    r = R()
+    log, ws = watch_labels(r, range(12))
+    if tombstone:
+        ws[7].remove()
+    code, line = _set_code()
+    hits = []
+
+    def local(frame, event, arg):
+        if event == 'line' and frame.f_lineno == line and not hits:
+            hits.append(line)
+            ws[3].remove()
+        return local
+
+    def tracer(frame, event, arg):
+        return local if frame.f_code is code else None
+
+    old = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        r.a = 1
+    finally:
+        sys.settrace(old)
+    assert hits
+    assert r.a == 1
+    assert log == [i for i in range(12) if i != 3 and not (tombstone and i == 7)]
+
+
+def test_concurrent_set_and_remove_delivers_to_survivors():
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for _ in range(50):
+            r = R()
+            log, ws = watch_labels(r, range(40))
+            keep = set(range(0, 40, 2))
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def remove():
+                barrier.wait()
+                for w in ws[1::2]:
+                    w.remove()
+
+            def setter():
+                barrier.wait()
+                try:
+                    for i in range(20):
+                        r.a = i + 1
+                except Exception as e:
+                    errors.append(e)
+
+            threads = [threading.Thread(target=f) for f in (remove, setter)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not errors
+            assert keep <= set(log)
+            assert log.count(0) == 20
+    finally:
+        sys.setswitchinterval(interval)
+
+
+def test_duplicate_handle_removal_matches_plain_list():
+    p = P()
+    log, (w0, w1, w2) = watch_labels(p, ['w0', 'w1', 'w2'])
+    for w in [w0, w1, w0, w2, w0, w1, w0, w2, w0, w0]:
+        p.param._register_watcher('append', w)
+    lst = value_list(p)
+    ws = contents(lst)
+    p.param.unwatch(w2)
+    ws.remove(w2)
+    assert lst._slots is not None
+    for w in [w0, w0, w1, w0, w0, w2, w0, w1]:
+        p.param.unwatch(w)
+        ws.remove(w)
+        assert contents(lst) == ws
+        assert dispatch(p, log) == [x.fn.label for x in ws]

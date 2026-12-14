@@ -1450,7 +1450,7 @@ def _parse_dependency_spec(spec):
     return obj or None, attr, what or 'value'
 
 
-def _params_depended_on(minfo, dynamic=True, intermediate=True):
+def _params_depended_on(minfo, dynamic=True, intermediate=True, local=False):
     """
     Resolve dependencies declared on a Parameterized method.
 
@@ -1463,18 +1463,22 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True):
 
     Returns lists of concrete dependencies on available parameters
     and dynamic dependencies specifications which have to resolved
-    if the referenced sub-objects are defined.
+    if the referenced sub-objects are defined. ``local`` resolves
+    references through their local dependencies, for installing watchers
+    (see `resolve_ref`).
     """
     deps, dynamic_deps = [], []
     dinfo = getattr(minfo.method, "_dinfo", {})
     for d in dinfo.get('dependencies', list(minfo.cls.param)):
-        ddeps, ddynamic_deps = (minfo.cls if minfo.inst is None else minfo.inst).param._spec_to_obj(d, dynamic, intermediate)
+        ddeps, ddynamic_deps = (minfo.cls if minfo.inst is None else minfo.inst).param._spec_to_obj(
+            d, dynamic, intermediate, local
+        )
         dynamic_deps += ddynamic_deps
         for dep in ddeps:
             if isinstance(dep, PInfo):
                 deps.append(dep)
             else:
-                method_deps, method_dynamic_deps = _params_depended_on(dep, dynamic, intermediate)
+                method_deps, method_dynamic_deps = _params_depended_on(dep, dynamic, intermediate, local)
                 deps += method_deps
                 dynamic_deps += method_dynamic_deps
     return deps, dynamic_deps
@@ -4838,7 +4842,8 @@ class Parameters:
         return outputs
 
     def _spec_to_obj(
-        self_, spec: str | Parameter, dynamic: bool = True, intermediate: bool = True
+        self_, spec: str | Parameter, dynamic: bool = True, intermediate: bool = True,
+        local: bool = False,
     ) -> tuple[list[PInfo | MInfo], list[DInfo]]:
         """
         Resolve a dependency specification into lists of explicit
@@ -4866,9 +4871,10 @@ class Parameters:
         """
         if not isinstance(spec, (str, Parameter)) and hasattr(transform_reference(spec), '_dinfo'):
             # A reference (rx expression, bound function) is watched through
-            # its local dependencies, see `resolve_ref(local=True)`.
+            # its local dependencies, see `resolve_ref(local=True)`, but
+            # introspected through the parameters it reads.
             infos: list[PInfo | MInfo] = []
-            for ref_param in resolve_ref(spec, local=True):
+            for ref_param in resolve_ref(spec, local=local):
                 infos += self_._spec_to_obj(ref_param, dynamic, intermediate)[0]
             return infos, []
         if isinstance(spec, Parameter):
@@ -5664,7 +5670,7 @@ class ParameterizedMetaclass(type):
             watch = dinfo.get('watch', False)
             on_init = dinfo.get('on_init', False)
             minfo = MInfo(inst=None, cls=mcs, name=dname, method=method)
-            deps, dynamic_deps = _params_depended_on(minfo, dynamic=False)
+            deps, dynamic_deps = _params_depended_on(minfo, dynamic=False, local=bool(watch))
             if watch:
                 _watch.append((dname, watch == 'queued', on_init, deps, dynamic_deps))
 

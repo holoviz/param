@@ -264,12 +264,16 @@ def test_depends_method_on_rx(p):
                 self.calls.append(expr.rx.value)
 
     q = Q()
-    assert q.param.method_dependencies('record') == [
-        param.parameterized.PInfo(
-            inst=expr._change_trigger, cls=type(expr._change_trigger), name='value',
-            pobj=expr._change_trigger.param.value, what='value',
-        )
+    # Only the watcher goes through the change trigger.
+    assert [d.pobj for d in q.param.method_dependencies('record')] == resolve_ref(expr)
+    assert 'record' in [
+        getattr(w.fn, '_watcher_name', None)
+        for w in expr._change_trigger._param__private.watchers['value']['value']
     ]
+    assert not any(
+        getattr(w.fn, '_watcher_name', None) == 'record'
+        for w in p._param__private.watchers.get('a', {}).get('value', [])
+    )
     p.a = 3
     assert q.calls == [5]
     with param.batch():
@@ -453,3 +457,18 @@ def test_unwatched_node_with_trigger_is_collected(p):
     del expr
     gc.collect()
     assert ref() is None
+
+
+def test_method_depends_on_rx_introspects_source_params(p):
+    expr = p.param.a.rx() + 1
+
+    class Q(param.Parameterized):
+        @param.depends(expr)
+        def m(self):
+            return expr.rx.value
+
+    q = Q()
+    expected = [p.param.a, expr._override_channel.param.value]
+    assert [d.pobj for d in q.param.method_dependencies('m')] == expected
+    assert rx(q.m)._params == expected
+    assert expr._change_trigger is None

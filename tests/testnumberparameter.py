@@ -1,4 +1,5 @@
 """Unit test for Number parameters and their subclasses."""
+import math
 import unittest
 import pytest
 
@@ -10,6 +11,37 @@ try:
     import numpy as np
 except ModuleNotFoundError:
     np = None
+
+
+@pytest.mark.parametrize("parameter, lower, upper", [
+    (param.Number, math.nextafter(0, math.inf), math.nextafter(10, -math.inf)),
+    (param.Integer, 1, 9),
+])
+def test_crop_exclusive_bounds(parameter, lower, upper):
+    class P(param.Parameterized):
+        value = parameter(default=5, bounds=(0, 10), inclusive_bounds=(False, False))
+
+    p = P()
+    for value, expected in [(-1, lower), (0, lower), (5, 5), (10, upper), (11, upper)]:
+        assert p.param.value.crop_to_bounds(value) == expected
+        p.param.value.set_in_bounds(p, value)
+        assert p.value == expected
+
+
+def test_crop_large_exclusive_integer_bound():
+    lower = 2**60
+    number = param.Number(
+        default=lower + 1, bounds=(lower, lower + 2), inclusive_bounds=(False, False)
+    )
+    assert number.crop_to_bounds(lower) == lower + 1
+
+
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+def test_crop_exclusive_numpy_bound():
+    upper = np.float32(1)
+    number = param.Number(bounds=(None, upper), inclusive_bounds=(True, False))
+    assert number.crop_to_bounds(upper) < upper
+
 
 class TestNumberParameters(unittest.TestCase):
 

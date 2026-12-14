@@ -117,7 +117,7 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator
+    _watch_ref_change, _WeakInvalidator, _remove_watchers
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
@@ -2240,8 +2240,7 @@ class reactive_ops:
         >>> rx_value.rx.value = 20  # No longer prints anything.
         """
         watchers = watcher if isinstance(watcher, list) else [watcher]
-        for w in watchers:
-            w.remove()
+        _remove_watchers(watchers)
         reactive = self._reactive
         if isinstance(reactive, rx) and reactive._watchers:
             for w in watchers:

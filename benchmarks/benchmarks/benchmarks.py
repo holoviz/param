@@ -1,6 +1,8 @@
 # Write the benchmarking functions here.
 # See "Writing benchmarks" in the asv docs for more information.
 
+import random
+
 import param
 
 
@@ -635,6 +637,66 @@ class WatcherSuite:
 
     def time_trigger(self):
         self.p.x0 += 1
+
+
+def _remove_watchers(watchers):
+    # Bulk removal is private API; fall back to removing one by one on
+    # versions without it so the suite also runs against older commits.
+    bulk = getattr(param.parameterized, '_remove_watchers', None)
+    if bulk is None:
+        for w in watchers:
+            w.remove()
+    else:
+        bulk(watchers)
+
+
+class WatcherRegistrySuite:
+    """Register and remove many watchers on one parameter of one owner."""
+
+    params = [['registration', 'reverse', 'random']]
+    param_names = ['order']
+
+    def setup(self, order):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.p = P()
+        self.fns = [lambda *events: None for _ in range(1000)]
+        indices = list(range(1000))
+        if order == 'reverse':
+            indices.reverse()
+        elif order == 'random':
+            random.Random(0).shuffle(indices)
+        self.indices = indices
+
+    def time_watch_unwatch_1000(self, order):
+        p = self.p
+        watchers = [p.param.watch(fn, 'x') for fn in self.fns]
+        for i in self.indices:
+            p.param.unwatch(watchers[i])
+
+    def time_watch_bulk_remove_1000(self, order):
+        p = self.p
+        watchers = [p.param.watch(fn, 'x') for fn in self.fns]
+        _remove_watchers([watchers[i] for i in self.indices])
+
+
+class WatcherDispatchSuite:
+    """Set a parameter value that has 1 or 50 watchers."""
+
+    params = [1, 50]
+    param_names = ['watchers']
+
+    def setup(self, n):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.p = P()
+        for _ in range(n):
+            self.p.param.watch(lambda event: None, 'x')
+
+    def time_set(self, n):
+        self.p.x += 1
 
 
 # Parameter types exercised by the value get/set suites below, as

@@ -1,0 +1,502 @@
+"""Tests for the identity-indexed watcher lists behind ``param.watchers``."""
+import copy
+import pickle
+import random
+
+import param
+import pytest
+
+from param.parameterized import (
+    Watcher, _WatcherList, _remove_watchers, _watcher_registered,
+)
+
+
+class P(param.Parameterized):
+    a = param.Number(0)
+    b = param.Number(0)
+
+
+class Recorder:
+    """Callable that appends its label to a shared log when called."""
+
+    def __init__(self, log, label):
+        self.log = log
+        self.label = label
+
+    def __call__(self, *events):
+        self.log.append(self.label)
+
+    def __repr__(self):
+        return f'Recorder({self.label!r})'
+
+
+def watch_labels(obj, labels, name='a', **kwargs):
+    log = []
+    return log, [obj.param.watch(Recorder(log, label), name, **kwargs) for label in labels]
+
+
+def dispatch(obj, log, name='a'):
+    log.clear()
+    setattr(obj, name, getattr(obj, name) + 1)
+    return list(log)
+
+
+def value_list(obj, name='a'):
+    return obj.param.watchers[name]['value']
+
+
+class FalseyOwner(P):
+
+    def __bool__(self):
+        return False
+
+    def __len__(self):
+        return 0
+
+
+class OddEqOwner(P):
+
+    def __eq__(self, other):
+        raise TypeError('ambiguous comparison')
+
+    __hash__ = P.__hash__
+
+
+def test_registry_lists_are_lists():
+    p = P()
+    w = p.param.watch(print, 'a')
+    lst = value_list(p)
+    assert isinstance(lst, list)
+    assert type(lst) is _WatcherList
+    assert lst == [w]
+    assert p.param.watchers == {'a': {'value': [w]}}
+
+
+def test_class_and_what_watchers_use_registry():
+    w = P.param.watch(print, 'a')
+    try:
+        assert type(P.param['a'].watchers['value']) is _WatcherList
+        assert _watcher_registered(w)
+    finally:
+        P.param.unwatch(w)
+    assert not _watcher_registered(w)
+
+    p = P()
+    w = p.param.watch(print, 'a', what='bounds')
+    assert type(p.param['a'].watchers['bounds']) is _WatcherList
+    assert _watcher_registered(w)
+    p.param.unwatch(w)
+    assert p.param['a'].watchers['bounds'] == []
+
+
+def test_order_preserved_through_removals():
+    p = P()
+    log, ws = watch_labels(p, range(10))
+    for i in (0, 9, 4, 5):
+        p.param.unwatch(ws[i])
+    assert dispatch(p, log) == [1, 2, 3, 6, 7, 8]
+    ws.append(p.param.watch(Recorder(log, 10), 'a'))
+    p.param.unwatch(ws[2])
+    assert dispatch(p, log) == [1, 3, 6, 7, 8, 10]
+
+
+def test_precedence_sort_is_stable():
+    p = P()
+    log = []
+    for label, prec in [('x', 2), ('y', 1), ('z', 2), ('u', 0), ('v', 1)]:
+        p.param.watch(Recorder(log, label), 'a', precedence=prec)
+    assert dispatch(p, log) == ['u', 'y', 'v', 'x', 'z']
+
+
+def test_duplicate_registration():
+    p = P()
+    log, (w1, w2) = watch_labels(p, ['x', 'y'])
+    p.param._register_watcher('append', w1)
+    assert value_list(p) == [w1, w2, w1]
+    assert dispatch(p, log) == ['x', 'y', 'x']
+    p.param.unwatch(w1)
+    assert value_list(p) == [w2, w1]
+    assert _watcher_registered(w1)
+    p.param.unwatch(w1)
+    assert value_list(p) == [w2]
+    assert not _watcher_registered(w1)
+    p.param.unwatch(w1)
+    assert value_list(p) == [w2]
+
+
+def test_duplicate_after_index_built():
+    p = P()
+    log, ws = watch_labels(p, range(5))
+    p.param.unwatch(ws[4])
+    p.param._register_watcher('append', ws[1])
+    p.param._register_watcher('append', ws[3])
+    assert dispatch(p, log) == [0, 1, 2, 3, 1, 3]
+    p.param.unwatch(ws[1])
+    assert dispatch(p, log) == [0, 2, 3, 1, 3]
+    p.param.unwatch(ws[3])
+    p.param.unwatch(ws[3])
+    assert dispatch(p, log) == [0, 2, 1]
+
+
+def test_unwatch_removes_that_object_not_an_equal_one():
+    p = P()
+    log, (w1, x) = watch_labels(p, ['w', 'x'])
+    w2 = Watcher(*w1)
+    assert w2 == w1 and w2 is not w1
+    p.param._register_watcher('append', w2)
+    p.param.unwatch(w2)
+    assert value_list(p)[0] is w1
+    assert value_list(p) == [w1, x]
+
+
+def test_unwatch_matches_rebuilt_watcher_by_fields():
+    p = P()
+    _, (w,) = watch_labels(p, ['w'])
+    p.param.unwatch(Watcher(*w))
+    assert value_list(p) == []
+
+
+def test_unwatch_missing_is_noop():
+    p = P()
+    _, (w, x) = watch_labels(p, ['w', 'x'])
+    p.param.unwatch(w)
+    p.param.unwatch(w)
+    assert value_list(p) == [x]
+
+
+@pytest.mark.parametrize('owner_cls', [FalseyOwner, OddEqOwner])
+def test_unusual_owner_removal(owner_cls):
+    o = owner_cls()
+    log, ws = watch_labels(o, range(4))
+    ws[2].remove()
+    o.param.unwatch(ws[0])
+    assert dispatch(o, log) == [1, 3]
+    _remove_watchers(ws)
+    assert dispatch(o, log) == []
+    assert not any(_watcher_registered(w) for w in ws)
+
+
+def test_unwatch_foreign_watcher_never_compares_owners():
+    a, b = OddEqOwner(), OddEqOwner()
+    wa = a.param.watch(print, 'a')
+    wb = b.param.watch(print, 'a')
+    b.param.unwatch(wa)
+    assert value_list(b) == [wb]
+    assert value_list(a) == [wa]
+
+
+@pytest.mark.parametrize('owner_cls', [FalseyOwner, OddEqOwner])
+def test_unusual_owner_class_watcher(owner_cls):
+    w = owner_cls.param.watch(print, 'a')
+    w.remove()
+    assert owner_cls.param['a'].watchers['value'] == []
+
+
+def test_reverse_changes_dispatch_order():
+    p = P()
+    log, ws = watch_labels(p, range(4))
+    p.param.unwatch(ws[3])  # build the index
+    value_list(p).reverse()
+    assert dispatch(p, log) == [2, 1, 0]
+    p.param.unwatch(ws[1])
+    assert dispatch(p, log) == [2, 0]
+    assert _watcher_registered(ws[2]) and not _watcher_registered(ws[1])
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda lst, ws, extra: lst.reverse(),
+    lambda lst, ws, extra: list.reverse(lst),
+    lambda lst, ws, extra: lst.__setitem__(slice(1, 3), [extra]),
+    lambda lst, ws, extra: list.__setitem__(lst, 1, extra),
+    lambda lst, ws, extra: list.__setitem__(lst, slice(None), [extra, *ws[::-1]]),
+    lambda lst, ws, extra: lst.insert(0, extra),
+    lambda lst, ws, extra: list.insert(lst, 2, extra),
+    lambda lst, ws, extra: list.append(lst, extra),
+    lambda lst, ws, extra: lst.extend([extra]),
+    lambda lst, ws, extra: lst.__iadd__([extra]),
+    lambda lst, ws, extra: lst.remove(ws[2]),
+    lambda lst, ws, extra: list.remove(lst, ws[2]),
+    lambda lst, ws, extra: lst.pop(0),
+    lambda lst, ws, extra: list.pop(lst, 1),
+    lambda lst, ws, extra: lst.__delitem__(slice(0, 2)),
+    lambda lst, ws, extra: list.__delitem__(lst, 0),
+    lambda lst, ws, extra: lst.sort(key=lambda w: -w.fn.label),
+    lambda lst, ws, extra: list.sort(lst, key=lambda w: -w.fn.label),
+    lambda lst, ws, extra: lst.clear(),
+    lambda lst, ws, extra: list.clear(lst),
+    lambda lst, ws, extra: lst.__imul__(2),
+    lambda lst, ws, extra: lst.__imul__(0),
+    lambda lst, ws, extra: (list.insert(lst, 0, extra), list.pop(lst)),
+], ids=lambda f: None)
+@pytest.mark.parametrize('index_built', [False, True])
+def test_external_mutation(mutate, index_built):
+    p = P()
+    log, ws = watch_labels(p, range(5))
+    extra = Watcher(*ws[0])._replace(fn=Recorder(log, 99))
+    lst = value_list(p)
+    if index_built:
+        assert lst._contains(ws[4])
+    mutate(lst, ws, extra)
+    model = list(lst)
+    assert dispatch(p, log) == [w.fn.label for w in model]
+    for w in [extra, *ws]:
+        assert _watcher_registered(w) is any(x is w for x in model)
+    for w in [ws[3], extra, ws[0], ws[4]]:
+        p.param.unwatch(w)
+        for i, x in enumerate(model):
+            if x is w:
+                del model[i]
+                break
+        assert list(lst) == model
+    assert dispatch(p, log) == [w.fn.label for w in model]
+
+
+def test_random_operations_match_plain_list():
+    rng = random.Random(1234)
+    p = P()
+    log = []
+    lst = None
+    model = []
+    live = []
+    for step in range(3000):
+        op = rng.random()
+        if op < 0.45 or not live:
+            w = p.param.watch(Recorder(log, step), 'a')
+            model.append(w)
+            live.append(w)
+        elif op < 0.9:
+            w = live.pop(rng.randrange(len(live)))
+            p.param.unwatch(w)
+            model.remove(w)
+        elif op < 0.95:
+            p.param.unwatch(Watcher(*model[0])._replace(fn=Recorder(log, -1)))
+        elif op < 0.97:
+            lst = value_list(p)
+            lst.reverse()
+            model.reverse()
+        else:
+            w = rng.choice(live)
+            assert _watcher_registered(w)
+        lst = value_list(p)
+        assert len(lst) == len(model)
+    assert all(a is b for a, b in zip(lst, model))
+    assert dispatch(p, log) == [w.fn.label for w in model]
+
+
+def test_bulk_removal():
+    p, q = P(), P()
+    log, ws = watch_labels(p, range(50))
+    qlog, qs = watch_labels(q, range(20), name='b')
+    both = p.param.watch(Recorder(log, 'ab'), ['a', 'b'])
+    drop = ws[::3] + qs[1::2] + [both, both, Watcher(*ws[1])]
+    _remove_watchers(drop)
+    expected = [w for i, w in enumerate(ws) if i % 3 and i != 1]
+    assert value_list(p) == expected
+    assert value_list(p, 'b') == []
+    assert value_list(q, 'b') == qs[::2]
+    assert dispatch(p, log) == [w.fn.label for w in expected]
+    _remove_watchers(ws)
+    assert value_list(p) == []
+
+
+def test_bulk_removal_with_duplicates():
+    p = P()
+    log, ws = watch_labels(p, range(10))
+    p.param._register_watcher('append', ws[2])
+    _remove_watchers(ws[:9])
+    assert value_list(p) == [ws[9], ws[2]]
+    assert dispatch(p, log) == [9, 2]
+
+
+def test_rx_unwatch_list():
+    p = P()
+    calls = []
+    expr = p.param.a.rx() + p.param.b.rx()
+    watchers = expr.rx.watch(calls.append)
+    p.a = 1
+    expr.rx.unwatch(watchers)
+    p.a = 2
+    assert calls == [1]
+
+
+def test_dynamic_dependency_rewatch():
+    class Sub(param.Parameterized):
+        x = param.Number(0)
+
+    class Outer(param.Parameterized):
+        sub = param.ClassSelector(class_=Sub)
+        count = param.Integer(0)
+
+        @param.depends('sub.x', watch=True)
+        def _bump(self):
+            self.count += 1
+
+    s1, s2 = Sub(), Sub()
+    o = Outer(sub=s1)
+    o.sub = s2
+    s1.x = 1
+    assert o.count == 0
+    assert value_list(s1, 'x') == []
+    s2.x = 1
+    assert o.count == 1
+
+
+def test_ref_rewatch():
+    class Target(param.Parameterized):
+        a = param.Number(0, allow_refs=True)
+        b = param.Number(0, allow_refs=True)
+
+    src, other = P(), P()
+    tgt = Target(a=src.param.a, b=src.param.b)
+    src.a = 3
+    assert tgt.a == 3
+    tgt.a = other.param.a
+    assert value_list(src) == []
+    assert value_list(src, 'b') != []
+    src.b = 2
+    assert tgt.b == 2
+    other.a = 5
+    assert tgt.a == 5
+
+
+def test_deepcopy_and_pickle_keep_watchers_and_registry():
+    p = PickleOwner()
+    w = p.param.watch(p.cb, 'a')
+    for clone in (copy.deepcopy(p), pickle.loads(pickle.dumps(p))):
+        lst = value_list(clone)
+        assert type(lst) is _WatcherList
+        assert len(lst) == 1 and lst[0].inst is clone
+        clone.a = 1
+        assert clone.calls == 1
+        clone.param.unwatch(lst[0])
+        assert value_list(clone) == []
+    assert value_list(p) == [w]
+
+
+def test_pickle_stores_plain_lists():
+    p = PickleOwner()
+    p.param.watch(p.cb, 'a')
+    data = pickle.dumps(p)
+    assert b'_WatcherList' not in data
+    assert type(copy.copy(value_list(p))) is list
+    assert type(copy.deepcopy(value_list(p))) is list
+    assert type(pickle.loads(pickle.dumps(value_list(p)))) is list
+
+
+class PickleOwner(P):
+    calls = param.Integer(0)
+
+    def cb(self, event):
+        self.calls += 1
+
+
+def test_setstate_upgrades_plain_lists():
+    p = PickleOwner()
+    p.param.watch(p.cb, 'a')
+    state = p.__getstate__()
+    state['_param__private'].watchers = {'a': {'value': list(value_list(p))}}
+    clone = PickleOwner.__new__(PickleOwner)
+    clone.__setstate__(state)
+    assert type(value_list(clone)) is _WatcherList
+
+
+def test_watchers_setter_and_plain_lists():
+    p = P()
+    log, (w,) = watch_labels(p, ['w'])
+    p.param.watchers = {'a': {'value': [w]}}
+    assert dispatch(p, log) == ['w']
+    x = p.param.watch(Recorder(log, 'x'), 'a')
+    assert type(value_list(p)) is list
+    assert _watcher_registered(x)
+    p.param.unwatch(w)
+    assert dispatch(p, log) == ['x']
+    _remove_watchers([x])
+    assert p.param.watchers == {'a': {'value': []}}
+    p.param.watchers = {}
+    p.param.watch(Recorder(log, 'y'), 'a')
+    assert dispatch(p, log) == ['y']
+
+
+def test_unwatch_creates_entries_like_before():
+    p = P()
+    w = p.param.watch(print, 'a')
+    p.param.unwatch(w)
+    q = P()
+    q.param.unwatch(w)
+    assert p.param.watchers == {'a': {'value': []}}
+    assert q.param.watchers == {'a': {'value': []}}
+
+
+# Downstream patterns: each mirrors how a HoloViz package reads or
+# mutates the structure directly.
+
+def test_panel_config_get_and_call():
+    # panel/config.py: self.param.watchers.get(attr, {}).get('value', [])
+    p = P()
+    log, _ = watch_labels(p, ['x', 'y'])
+    for w in p.param.watchers.get('a', {}).get('value', []):
+        w.fn()
+    assert log == ['x', 'y']
+    assert p.param.watchers.get('b', {}).get('value', []) == []
+
+
+def test_panel_pane_iterates_all_watchers():
+    # panel/pane/base.py, panel/io/embed.py, panel-flowdash editor.py
+    p = P()
+    wa = p.param.watch(print, 'a')
+    wb = p.param.watch(print, 'b', what='value')
+    found = [w for pwatchers in p.param.watchers.values()
+             for awatchers in pwatchers.values() for w in awatchers]
+    assert found == [wa, wb]
+
+
+def test_panel_embed_value_membership():
+    # panel/io/embed.py: Watcher(*link[:-4]) in widget.param.watchers[pname]['value']
+    p = P()
+    w = p.param.watch(print, 'a')
+    assert Watcher(*w) in p.param.watchers['a']['value']
+
+
+def test_pmui_reverse_in_place_changes_dispatch():
+    # panel-material-ui layout/base.py and panel layout/base.py:
+    # self.param.watchers['objects']['value'].reverse()
+    p = P()
+    log, ws = watch_labels(p, ['first', 'second', 'third'])
+    p.param.watchers['a']['value'].reverse()
+    assert dispatch(p, log) == ['third', 'second', 'first']
+    p.param.unwatch(ws[2])
+    assert dispatch(p, log) == ['second', 'first']
+
+
+def test_lumen_name_membership():
+    # lumen/views/base.py: 'selection_expr' in self.param.watchers
+    p = P()
+    assert 'a' not in p.param.watchers
+    p.param.watch(print, 'a')
+    assert 'a' in p.param.watchers
+
+
+def test_holoviews_assigns_parameters_watchers_attribute():
+    # holoviews/annotators.py: self.param._watchers = []
+    p = P()
+    log, _ = watch_labels(p, ['x'])
+    p.param._watchers = []
+    assert dispatch(p, log) == ['x']
+
+
+def test_panel_document_resets_watchers():
+    # panel/io/document.py: pane.param.watchers = {}
+    p = P()
+    log, _ = watch_labels(p, ['x'])
+    p.param.watchers = {}
+    assert dispatch(p, log) == []
+    assert p.param.watchers == {}
+
+
+def test_counting_watchers_for_leak_checks():
+    # pmui, panel-flowdash and lumen tests count watchers this way.
+    p = P()
+    ws = [p.param.watch(print, 'a') for _ in range(5)]
+    _remove_watchers(ws[:2])
+    assert len(p.param.watchers.get('a', {}).get('value', [])) == 3
+    assert sum(len(w) for kinds in p.param.watchers.values() for w in kinds.values()) == 3

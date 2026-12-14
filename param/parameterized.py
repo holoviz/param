@@ -652,6 +652,41 @@ _param_batch: contextvars.ContextVar[_Batch | None] = contextvars.ContextVar(
     'param_batch', default=None
 )
 
+# `rx` change triggers fired outside a `batch()`, whose queued consumers wait
+# until the write that fired them has finished invalidating, see
+# `_defer_change`.
+_pending_changes: contextvars.ContextVar[list[t.Any] | None] = contextvars.ContextVar(
+    'param_pending_changes', default=None
+)
+
+
+def _defer_change(trigger) -> None:
+    """Flush ``trigger``'s queued watchers with those of the write that fired it."""
+    pending = _pending_changes.get()
+    if pending is None:
+        _pending_changes.set([trigger])
+    elif trigger not in pending:
+        pending.append(trigger)
+
+
+def _flush_changes(obj=None) -> None:
+    """
+    Run the watchers queued on the deferred change triggers, and on ``obj``,
+    as one `_BatchPass`, so a callback watching several of them runs once
+    and only after every cache the write affects is dirty. No `batch()` is
+    opened, so what those watchers set still notifies inline, as it would
+    have without the deferral.
+    """
+    pending = _pending_changes.get()
+    if not pending:
+        return
+    _pending_changes.set(None)
+    objects = pending if obj is None else [obj, *pending]
+    flush = _BatchPass(objects)
+    for o in objects:
+        flush.gather(o)
+    flush.run(None)
+
 
 def _is_batched(obj) -> bool:
     """Whether ``obj`` should defer watcher notification right now, and
@@ -4172,6 +4207,9 @@ class Parameters:
         Batch call a set of watchers based on the parameter value
         settings in kwargs using the queued Event and watcher objects.
         """
+        if _pending_changes.get():
+            _flush_changes(self_.self_or_cls)
+            return
         while self_._events:
             event_dict = OrderedDict([((event.name, event.what), event)
                                       for event in self_._events])

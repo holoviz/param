@@ -340,3 +340,40 @@ def test_late_trigger_watches_current_inputs(p):
     assert c.value == 11
     p.a = 20
     assert c.value == 21
+
+
+def test_cached_read_inside_batch_is_current(p):
+    node = rx(bind(lambda x: x * 10, p.param.a.rx() + 1))
+    assert node.rx.value == 20
+    with param.batch():
+        p.a = 2
+        assert node.rx.value == 30
+
+
+def test_cached_read_inside_batch_call_watchers_is_current(p):
+    node = rx(bind(lambda x: x * 10, p.param.a.rx() + 1))
+    assert node.rx.value == 20
+    with param.parameterized.batch_call_watchers(p):
+        p.a = 2
+        assert node.rx.value == 30
+
+
+def test_source_watcher_sees_relayed_allow_refs_value_in_batch(p):
+    c = Consumer(value=p.param.a.rx() + 1)
+    seen = []
+    p.param.watch(lambda e: seen.append(c.value), 'a')
+    with param.batch():
+        p.a = 3
+    assert seen == [4]
+
+
+def test_fan_in_sees_every_sibling_updated(p):
+    """A sibling cache must be dirty before any consumer of the write runs."""
+    a = p.param.a.rx() + 10
+    a.rx.watch(lambda v: None)
+    b = p.param.a.rx() * 2
+    assert b.rx.value == 2
+    calls = []
+    bind(lambda x, y: calls.append((x, y)), a, b, watch=True)
+    p.a = 3
+    assert calls == [(13, 6)]

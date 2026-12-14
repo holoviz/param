@@ -117,7 +117,8 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _unregister_weak_listener, _warn_bare_async_ref, _ref_epoch,
-    _watch_async_ref_settle_change, _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence, _param_batch,
+    _watch_async_ref_settle_change, _watch_ref_change, _WeakInvalidator, _watcher_precedence, _param_batch,
+    _defer_change, _flush_changes,
     Event as _Event,
 )
 from .parameters import Boolean, Event, String
@@ -3678,16 +3679,17 @@ class rx:
         """
         Return this node's change trigger, creating it on first use.
 
-        It is fired by a *batched* watcher on the node's inputs, so a consumer
-        watching it is deferred by the same batch as the input write instead
-        of seeing a partially applied ``.param.update()``.
+        It is fired by an *unbatched* watcher on the node's inputs, so the
+        caches of nodes reading it are marked dirty during the write, while
+        its consumers are queued into the same batch pass as the input's own
+        watchers (see ``_fire_change``).
         """
         trigger = self._change_trigger
         if trigger is None:
             trigger = self._change_trigger = Trigger(internal=True)
             for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner)):
                 self._watch_invalidation(
-                    params[0].owner, self._fire_change, [p.name for p in params]
+                    params[0].owner, self._fire_change, [p.name for p in params], unbatched=True
                 )
         return trigger
 
@@ -3702,15 +3704,24 @@ class rx:
         watchers = trigger._param__private.watchers.get('value', {}).get('value')
         if not watchers:
             return
-        trigger_param = trigger.param
-        event = _Event('value', 'value', trigger, type(trigger), False, True, None)
-        trigger_param._TRIGGER = True
+        current = _param_batch.get()
+        # Outside a `batch()` the consumers wait for the write to finish
+        # invalidating; a sibling node it also dirties may not be yet.
+        deferred = current is None or current.closed
+        state = trigger._param__private.parameters_state
+        batch_watch = state['BATCH_WATCH']
+        state['TRIGGER'] = True
+        if deferred:
+            state['BATCH_WATCH'] = True
         try:
-            trigger_param._dispatch_event(sorted(watchers, key=_watcher_precedence), event)
+            trigger.param._dispatch_event(sorted(watchers, key=_watcher_precedence), _Event(
+                'value', 'value', trigger, type(trigger), False, True, None
+            ))
         finally:
-            trigger_param._TRIGGER = False
-        if not _is_batched(trigger):
-            trigger_param._batch_call_watchers()
+            state['TRIGGER'] = False
+            state['BATCH_WATCH'] = batch_watch
+        if deferred and state['events']:
+            _defer_change(trigger)
 
     def _invalidate_obj(self, *events):
         t.cast('t.Any', self._root)._dirty_obj = True
@@ -3831,6 +3842,7 @@ class rx:
                 channel.param.trigger('value')
             # Param's own consumers watch the change trigger, not the channel.
             node._fire_change()
+        _flush_changes()
 
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""

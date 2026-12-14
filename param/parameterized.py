@@ -319,26 +319,32 @@ def _notify_ref_changes(owner, name, ref_changed, settle_changed):
 class _FlatRefs(Mapping[str, 'Parameter']):
     """Read-only keyword dependencies, with the names used by HoloViews streams."""
 
-    __slots__ = ('refs', '_bound', '_cache')
+    __slots__ = ('_refs', '_bound', '_cache')
 
     def __init__(self, refs, bound=False):
-        self.refs = refs
+        self._refs = refs
         self._bound = bound
         self._cache = None
 
     def parameters(self):
-        return [p for ref in self.refs.values() for p in resolve_ref(ref)]
+        return [p for ref in self._refs.values() for p in resolve_ref(ref)]
+
+    def _dynamic(self):
+        return any(_has_dotted_spec(ref) for ref in self._refs.values())
 
     def _flatten(self):
         flat = {}
-        for key, ref in self.refs.items():
-            if isinstance(ref, Parameter):
+        for key, ref in self._refs.items():
+            if isinstance(ref, (Parameter, str)):
                 flat[key] = ref
                 continue
             if not self._bound or key == '__fn':
+                # A name that passed for the argument itself would make
+                # HoloViews call the function with the wrong value.
+                base = key if self._bound else f'__kwarg_{key}'
                 for i, p in enumerate(resolve_ref(ref)):
-                    name = key if not i else f'{key}_arg{i}'
-                    while i and name in self.refs:
+                    name = base if not i else f'{base}_arg{i}'
+                    while i and name in self._refs:
                         name += '_'
                     flat[name] = p
                 continue
@@ -357,7 +363,10 @@ class _FlatRefs(Mapping[str, 'Parameter']):
         epoch = _ref_epoch[0]
         cache = self._cache
         if cache is None or cache[0] != epoch:
-            self._cache = cache = (epoch, self._flatten())
+            # A dotted spec follows values that no epoch bump announces, so
+            # views over one are recomputed on every read.
+            dynamic = self._dynamic()
+            self._cache = cache = (None if dynamic else epoch, self._flatten())
         return cache[1]
 
     def __getitem__(self, key):
@@ -368,6 +377,24 @@ class _FlatRefs(Mapping[str, 'Parameter']):
 
     def __len__(self):
         return len(self._flat())
+
+
+def _has_dotted_spec(ref) -> bool:
+    """Whether resolving ``ref`` follows a dotted string spec such as ``'sub.a'``."""
+    ref = transform_reference(ref)
+    info = getattr(ref, '_dinfo', None)
+    if info is None:
+        return False
+    if isinstance(info, _LiveDependencyInfo):
+        if info['kw']._dynamic():
+            return True
+        nested = info.args
+    else:
+        nested = (*info.get('dependencies', ()), *info.get('kw', {}).values())
+    return any(
+        ('.' in dep) if isinstance(dep, str) else _has_dotted_spec(dep)
+        for dep in nested
+    )
 
 
 class _LiveDependencyInfo(dict):
@@ -383,7 +410,7 @@ class _LiveDependencyInfo(dict):
 
     @property
     def refs(self):
-        return self['kw'].refs
+        return self['kw']._refs
 
 
 def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
@@ -2680,9 +2707,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                     except KeyError:
                         _old = self.default
                     values[name] = val
-            # A dotted method dependency may now resolve to another owner.
-            if isinstance(val, Parameterized) or isinstance(_old, Parameterized):
-                _bump_ref_epoch()
             self._post_setter(obj, val)
 
             if obj is None:

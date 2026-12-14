@@ -84,8 +84,13 @@ def depends(
     if (
         dependencies and callable(dependencies[0])
         and not isinstance(dependencies[0], (str, Parameter))
-        # Both rx and bind are callable dependencies.
-        and not hasattr(dependencies[0], '__bound_function__')
+        # A bound function (param.bind) alone or followed by string specs is
+        # a reference to depend on; followed by other dependencies it is
+        # the function to wrap, as in `depends(func, *deps)`.
+        and not (
+            hasattr(dependencies[0], '__bound_function__') and not kw
+            and all(isinstance(dep, str) for dep in dependencies[1:])
+        )
         and transform_reference(dependencies[0]) is dependencies[0]
     ):
         func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dependencies[0])

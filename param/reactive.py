@@ -4749,8 +4749,11 @@ class _RxRefs(_FlatRefs):
     __slots__ = ()
 
     def parameters(self):
-        node = self.refs['__node']
+        node = self._refs['__node']
         return [*node._params, node._ensure_override_channel().param.value]
+
+    def _dynamic(self):
+        return False
 
     def _flatten(self):
         return {f'__arg{i}': p for i, p in enumerate(self.parameters())}

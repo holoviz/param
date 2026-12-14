@@ -8,12 +8,12 @@ from functools import wraps
 
 from .parameterized import (
     Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, resolve_ref,
-    resolve_value, transform_reference,
+    resolve_value, transform_reference, _LiveDependencyInfo,
 )
 from ._utils import iscoroutinefunction
 
 if t.TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Mapping
 
     _Y = t.TypeVar("_Y")
     _T = t.TypeVar("_T")
@@ -25,8 +25,8 @@ _S = t.TypeVar("_S")
 Dependency = Parameter | str
 
 class DependencyInfo(t.TypedDict):
-    dependencies: tuple[Dependency, ...]
-    kw: dict[str, Dependency]
+    dependencies: Collection[Dependency]
+    kw: Mapping[str, Dependency]
     watch: bool
     on_init: bool
 
@@ -84,7 +84,8 @@ def depends(
     if (
         dependencies and callable(dependencies[0])
         and not isinstance(dependencies[0], (str, Parameter))
-        # An rx expression is callable but is a dependency, not the function.
+        # Both rx and bind are callable dependencies.
+        and not hasattr(dependencies[0], '__bound_function__')
         and transform_reference(dependencies[0]) is dependencies[0]
     ):
         func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dependencies[0])
@@ -137,11 +138,13 @@ def _depends_impl(
 
     deps = list(dependencies)+list(kw.values())
     string_specs = False
+    bound = hasattr(func, '__bound_function__')
+    live = bound
     for dep in deps:
         if isinstance(dep, str):
             string_specs = True
         elif hasattr(dep, '_dinfo'):
-            pass
+            live = True
         elif not isinstance(dep, Parameter):
             raise ValueError('The depends decorator only accepts string '
                              'types referencing a parameter or parameter '
@@ -166,9 +169,11 @@ def _depends_impl(
                              'or function is not supported when referencing '
                              'parameters by name.')
 
-    _dinfo = t.cast("DependencyInfo", dict(getattr(func, '_dinfo', {})))
-    _dinfo.update({'dependencies': dependencies,
-                   'kw': kw, 'watch': watch, 'on_init': on_init})
+    info = getattr(func, '_dinfo', {})
+    if live:
+        _dinfo = t.cast("DependencyInfo", _LiveDependencyInfo(info, dependencies, kw, watch, on_init, bound))
+    else:
+        _dinfo = t.cast("DependencyInfo", dict(info, dependencies=dependencies, kw=kw, watch=watch, on_init=on_init))
 
     typed_depends = t.cast("_DepsFn[_FullP, _R]", _depends)
     typed_depends._dinfo = _dinfo
@@ -186,6 +191,11 @@ def _depends_impl(
         p for dep in (*param_args, *param_kwargs.values())
         for p in resolve_ref(dep)
     ]
+
+    if bound:
+        # bind reads its arguments itself. Evaluating them here would call
+        # nested functions twice on each event.
+        param_kwargs = {n: dep for n, dep in param_kwargs.items() if isinstance(dep, Parameter)}
 
     def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []

@@ -1447,8 +1447,6 @@ class TestParamDependsReferences:
         bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
         calls = []
 
-        # Keyword, since a bound function passed first is taken as the
-        # function being decorated in `depends(func, *deps)`.
         @param.depends(x=bound, watch=True)
         def fn(x):
             calls.append(x)

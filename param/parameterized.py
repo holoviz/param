@@ -30,6 +30,7 @@ from contextlib import contextmanager, ExitStack
 from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
+from collections.abc import Mapping
 from functools import cached_property, partial, wraps, reduce
 from itertools import chain, count
 from operator import itemgetter, attrgetter
@@ -41,7 +42,7 @@ if t.TYPE_CHECKING:
     from .reactive import reactive_ops
 
     from collections.abc import (
-        Callable, Iterable, Iterator, Generator, Mapping
+        Callable, Iterable, Iterator, Generator
     )
 
     from typing_extensions import Self, Unpack
@@ -314,6 +315,77 @@ def _notify_ref_changes(owner, name, ref_changed, settle_changed):
     if settle_changed:
         _notify_async_ref_settle_change(owner, name)
 
+
+class _FlatRefs(Mapping[str, 'Parameter']):
+    """Read-only keyword dependencies, with the names used by HoloViews streams."""
+
+    __slots__ = ('refs', '_bound', '_cache')
+
+    def __init__(self, refs, bound=False):
+        self.refs = refs
+        self._bound = bound
+        self._cache = None
+
+    def parameters(self):
+        return [p for ref in self.refs.values() for p in resolve_ref(ref)]
+
+    def _flatten(self):
+        flat = {}
+        for key, ref in self.refs.items():
+            if isinstance(ref, Parameter):
+                flat[key] = ref
+                continue
+            if not self._bound or key == '__fn':
+                for i, p in enumerate(resolve_ref(ref)):
+                    name = key if not i else f'{key}_arg{i}'
+                    while i and name in self.refs:
+                        name += '_'
+                    flat[name] = p
+                continue
+            info = ref._dinfo
+            args = info.args if isinstance(info, _LiveDependencyInfo) else info.get('dependencies', ())
+            for i, arg in enumerate(args):
+                name = f'{key}_arg{i}'
+                for j, p in enumerate(_resolve_dep(ref, arg)):
+                    flat[name if not j else f'{name}_arg{j}'] = p
+            prefix = f'{key}_' if key.startswith('__kwarg_') else f'{key}_arg_'
+            for name, p in info.get('kw', {}).items():
+                flat[prefix + name] = p
+        return flat
+
+    def _flat(self) -> dict[str, Parameter]:
+        epoch = _ref_epoch[0]
+        cache = self._cache
+        if cache is None or cache[0] != epoch:
+            self._cache = cache = (epoch, self._flatten())
+        return cache[1]
+
+    def __getitem__(self, key):
+        return self._flat()[key]
+
+    def __iter__(self):
+        return iter(self._flat())
+
+    def __len__(self):
+        return len(self._flat())
+
+
+class _LiveDependencyInfo(dict):
+    """A shallow dict copy shares the view, while copying ``kw`` takes a snapshot."""
+
+    __slots__ = ('args',)
+
+    def __init__(self, info, args, kw, watch, on_init, bound):
+        self.args = args
+        if args and any(hasattr(arg, '_dinfo') for arg in args):
+            args = _FlatRefs({str(i): arg for i, arg in enumerate(args)}).values()
+        super().__init__(info, dependencies=args, kw=_FlatRefs(kw, bound), watch=watch, on_init=on_init)
+
+    @property
+    def refs(self):
+        return self['kw'].refs
+
+
 def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     """
     Evaluate a function after resolving its dependencies.
@@ -325,7 +397,14 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     args: tuple[t.Any, ...] = ()
     kwargs: dict[str, t.Any] = {}
     dinfo: dict[str, t.Any] = getattr(function, "_dinfo", {})
-    if dinfo:
+    if isinstance(dinfo, _LiveDependencyInfo):
+        args = tuple(resolve_value(dep) for dep in dinfo.args)
+        # Async binds need the parameter values at scheduling time. The
+        # wrapper evaluates nested functions itself when it runs.
+        bound = hasattr(function, '__bound_function__')
+        kwargs = {key: resolve_value(dep) for key, dep in dinfo.refs.items()
+                  if not bound or isinstance(dep, Parameter)}
+    elif dinfo:
         arg_deps = dinfo.get("dependencies", ())
         kw_deps: dict[str, t.Any] = dinfo.get("kw", {})
         if kw_deps or any(isinstance(d, Parameter) for d in arg_deps):
@@ -435,30 +514,34 @@ def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
     reference = transform_reference(reference)
     if hasattr(reference, '_dinfo'):
         dinfo = getattr(reference, '_dinfo', {})
-        args = list(dinfo.get('dependencies', []))
-        kwargs = list(dinfo.get('kw', {}).values())
-        refs = []
-        for arg in (args + kwargs):
-            if isinstance(arg, str):
-                owner = get_method_owner(reference)
-                if owner is None:
-                    msg = f'Cannot resolve reference {arg!r} on {reference!r} since it is not a method.'
-                    raise ValueError(msg)
-                if arg in owner.param:
-                    arg = owner.param[arg]
-                elif '.' in arg:
-                    path = arg.split('.')
-                    arg = owner
-                    for attr in path[:-1]:
-                        arg = getattr(arg, attr)
-                    arg = arg.param[path[-1]]
-                else:
-                    arg = getattr(owner, arg)
-            refs.extend(resolve_ref(arg))
-        return refs
+        if isinstance(dinfo, _LiveDependencyInfo):
+            return [p for arg in dinfo.args for p in _resolve_dep(reference, arg)] + dinfo['kw'].parameters()
+        deps = chain(dinfo.get('dependencies', ()), dinfo.get('kw', {}).values())
+        return [p for arg in deps for p in _resolve_dep(reference, arg)]
     elif isinstance(reference, Parameter):
         return [reference]
     return []
+
+
+def _resolve_dep(reference, arg) -> list[Parameter]:
+    if isinstance(arg, Parameter):
+        return [arg]
+    if isinstance(arg, str):
+        owner = get_method_owner(reference)
+        if owner is None:
+            msg = f'Cannot resolve reference {arg!r} on {reference!r} since it is not a method.'
+            raise ValueError(msg)
+        if arg in owner.param:
+            arg = owner.param[arg]
+        elif '.' in arg:
+            path = arg.split('.')
+            arg = owner
+            for attr in path[:-1]:
+                arg = getattr(arg, attr)
+            arg = arg.param[path[-1]]
+        else:
+            arg = getattr(owner, arg)
+    return resolve_ref(arg)
 
 
 class UndefinedType(enum.Enum):
@@ -1384,7 +1467,8 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True):
     """
     deps, dynamic_deps = [], []
     dinfo = getattr(minfo.method, "_dinfo", {})
-    for d in dinfo.get('dependencies', list(minfo.cls.param)):
+    specs = dinfo.args if isinstance(dinfo, _LiveDependencyInfo) else dinfo.get('dependencies', list(minfo.cls.param))
+    for d in specs:
         ddeps, ddynamic_deps = (minfo.cls if minfo.inst is None else minfo.inst).param._spec_to_obj(d, dynamic, intermediate)
         dynamic_deps += ddynamic_deps
         for dep in ddeps:
@@ -2596,6 +2680,9 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                     except KeyError:
                         _old = self.default
                     values[name] = val
+            # A dotted method dependency may now resolve to another owner.
+            if isinstance(val, Parameterized) or isinstance(_old, Parameterized):
+                _bump_ref_epoch()
             self._post_setter(obj, val)
 
             if obj is None:

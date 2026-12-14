@@ -6,7 +6,7 @@ import gc
 import param
 import pytest
 
-from param.parameterized import resolve_ref
+from param.parameterized import resolve_ref, resolve_value, transform_reference
 from param.reactive import bind, rx
 
 
@@ -58,6 +58,128 @@ def test_dependencies_bind_order(p):
     f = bind(lambda b, a: a + b, p.param.b, p.param.a)
     assert f.rx.dependencies == (p.param.b, p.param.a)
     assert rx(f).rx.dependencies == (p.param.b, p.param.a)
+
+
+def test_bind_method_dependency_view_follows_subobject(p):
+    class Parent(param.Parameterized):
+        sub = param.ClassSelector(class_=P)
+
+        @param.depends('sub.a')
+        def value(self):
+            return self.sub.a
+
+    parent = Parent(sub=p)
+    bound = bind(lambda value: value * 10, parent.value)
+    assert bound() == 10
+    assert isinstance(bound._dinfo, dict)
+    info = dict(bound._dinfo)
+    assert info.get('watch') is False
+    assert info.get('dependencies') == ()
+    kw = info['kw']
+    snapshot = dict(kw)
+    assert snapshot == {'__arg0_arg0': p.param.a}
+    parent.sub = P(a=3)
+    assert bound() == 30
+    assert resolve_ref(bound) == [parent.sub.param.a]
+    assert kw['__arg0_arg0'] is parent.sub.param.a
+    assert snapshot['__arg0_arg0'] is p.param.a
+
+
+def test_bind_nested_dependency_names(p):
+    @param.depends(p.param.a, b=p.param.b)
+    def add(a, b):
+        return a + b
+
+    inner = bind(abs, p.param.a)
+    bound = bind(lambda *args, **kw: (args, kw), inner, add, x=inner, y=add, z=p.param.b)
+    kw = bound._dinfo['kw']
+    assert list(kw.items()) == [
+        ('__arg0_arg___arg0', p.param.a), ('__arg1_arg0', p.param.a),
+        ('__arg1_arg_b', p.param.b), ('__kwarg_x___arg0', p.param.a),
+        ('__kwarg_y_arg0', p.param.a), ('__kwarg_y_b', p.param.b), ('z', p.param.b),
+    ]
+    with pytest.raises(TypeError):
+        kw['z'] = p.param.a
+
+
+def test_bind_function_dependency_keeps_name(p):
+    inner = bind(pow, p.param.a)
+    outer = bind(inner, 2)
+    assert outer._dinfo['kw']['__fn'] is p.param.a
+    assert resolve_value(outer) == 1
+
+
+def test_rx_binding_dependency_view(p):
+    expr = rx(p.param.a)
+    binding = transform_reference(expr)
+    kw = binding._dinfo['kw']
+    assert kw['__arg0'] is p.param.a
+    assert list(kw.values()) == resolve_ref(expr)
+    assert list(bind(abs, expr)._dinfo['kw']) == ['__arg0_arg___arg0', '__arg0_arg___arg1']
+    with pytest.raises(TypeError):
+        kw['__arg0'] = p.param.b
+
+
+def test_output_updates_live_dependency_info_in_place(p):
+    bound = bind(abs, p.param.a)
+    info = bound._dinfo
+    output = param.output(value=param.Number)(bound)
+    assert output._dinfo is info
+    assert info['outputs'][0][0] == 'value'
+    assert info['kw']['__arg0'] is p.param.a
+
+
+def test_depends_on_references_passes_values_not_flattened_parameters(p):
+    expr = p.param.a.rx() + 1
+    double = bind(lambda b: 2 * b, p.param.b)
+
+    @param.depends(expr, y=double)
+    def add(x, y):
+        return x + y
+
+    assert resolve_value(add) == 6
+    assert list(add._dinfo['dependencies']) == resolve_ref(expr)
+    derived = rx(add)
+    assert derived.rx.value == 6
+    bound = bind(abs, add)
+    assert bound() == 6
+    p.a = 3
+    p.b = 4
+    assert resolve_value(bound) == derived.rx.value == 12
+    assert resolve_ref(bound) == [*resolve_ref(expr), p.param.b]
+    assert all(isinstance(dep, param.Parameter) for dep in add._dinfo['kw'].values())
+    assert list(bound._dinfo['kw'].values()) == resolve_ref(bound)
+
+
+def test_depends_reference_expansion_preserves_keyword_names(p):
+    expr = p.param.a.rx() + 1
+
+    @param.depends(__arg0=expr, __arg0_arg1=p.param.b)
+    def add(__arg0, __arg0_arg1):
+        return __arg0 + __arg0_arg1
+
+    kw = add._dinfo['kw']
+    assert kw['__arg0'] is p.param.a
+    assert kw['__arg0_arg1'] is p.param.b
+    assert list(kw.values()) == resolve_ref(add)
+    assert resolve_value(add) == 4
+
+
+def test_depends_on_bound_function_positional(p):
+    @param.depends(bind(abs, p.param.a))
+    def increment(value):
+        return value + 1
+
+    assert resolve_value(increment) == 2
+
+
+def test_bind_nested_reference_runs_once(p):
+    calls = []
+    inner = bind(lambda a: calls.append(a) or a, p.param.a)
+    outer = bind(abs, inner, watch=True)
+    assert resolve_value(outer) == 1
+    p.a = 3
+    assert calls == [1, 3]
 
 
 def test_dependencies_method(p):

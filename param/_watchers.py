@@ -169,12 +169,13 @@ def _find_watcher(watchers: Sequence[Watcher], watcher: Watcher) -> int:
 # at most one of these locks at a time, so they cannot deadlock each other.
 # Reentrant because comparing watchers by their fields can run user code.
 _LOCKS = tuple(threading.RLock() for _ in range(64))
+_LOCK_MASK = len(_LOCKS) - 1
 
 
 def _owner_lock(owner: object) -> threading.RLock:
     """Return the lock guarding the watcher lists owned by ``owner``."""
     # Objects are 16-byte aligned, so the low bits of id() carry nothing.
-    return _LOCKS[(id(owner) >> 4) % len(_LOCKS)]
+    return _LOCKS[(id(owner) >> 4) & _LOCK_MASK]
 
 
 class _WatcherStore(dict):
@@ -536,16 +537,21 @@ def _change_watcher(
     append: bool,
 ) -> None:
     """Register ``watcher`` on, or remove it from, each list it belongs in."""
-    lock = _owner_lock(cls if inst is None else inst)
-    later = []
+    # _owner_lock inlined: this runs on every watch and unwatch.
+    lock = _LOCKS[(id(cls if inst is None else inst) >> 4) & _LOCK_MASK]
+    later = None
     with lock:
         for lst in _watcher_lists(inst, cls, watcher.parameter_names, what, True):
             if type(lst) is _WatcherList and lst._lock is not lock:
+                if later is None:
+                    later = []
                 later.append(lst)
             elif append:
                 lst.append(watcher)
             else:
                 _discard_watcher(lst, watcher)
+    if later is None:
+        return
     # Lists owned by another object (a class Parameter) are changed after
     # releasing the owner's lock, so no thread holds two locks at once.
     for lst in later:

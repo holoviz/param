@@ -4932,7 +4932,7 @@ class Parameters:
             queued=queued,
             precedence=precedence,
         )
-        self_._register_watcher('append', watcher, what)
+        _change_watcher(self_.self, self_.cls, watcher, what, True)
         return watcher
 
     def unwatch(self_, watcher: Watcher) -> None:
@@ -4988,7 +4988,7 @@ class Parameters:
 
         >>> instance.param.unwatch(watcher)
         """
-        self_._register_watcher('remove', watcher, what=watcher.what)
+        _change_watcher(self_.self, self_.cls, watcher, watcher.what, False)
 
     def watch_values(
         self_,
@@ -5101,7 +5101,7 @@ class Parameters:
                           mode='kwargs', onlychanged=onlychanged,
                           parameter_names=parameter_names, what=what,
                           queued=queued, precedence=precedence)
-        self_._register_watcher('append', watcher, what)
+        _change_watcher(self_.self, self_.cls, watcher, what, True)
         return watcher
 
     # Instance methods

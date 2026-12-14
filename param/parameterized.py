@@ -1865,22 +1865,22 @@ class _WatcherList(list):
         """
         Remove the first occurrence of ``watcher`` itself, or else the first
         watcher with the same fields. Returns whether one was removed.
+        Call it holding ``_watcher_lock``.
         """
-        with _watcher_lock:
-            if self._slots is None and self and self[0] is watcher:
-                # Removal in registration order needs no index.
-                list.pop(self, 0)
-                return True
-            i = self._locate(watcher)
-            if i < 0:
-                for j, w in enumerate(self):
-                    if _same_watcher(w, watcher):
-                        watcher, i = w, j
-                        break
-                else:
-                    return False
-            self._remove_at(i, watcher)
+        if self._slots is None and self and self[0] is watcher:
+            # Removal in registration order needs no index.
+            list.pop(self, 0)
             return True
+        i = self._locate(watcher)
+        if i < 0:
+            for j, w in enumerate(self):
+                if _same_watcher(w, watcher):
+                    watcher, i = w, j
+                    break
+            else:
+                return False
+        self._remove_at(i, watcher)
+        return True
 
     def _discard_many(self, watchers: list[Watcher]) -> None:
         """Remove each of ``watchers`` like :meth:`_discard`, in order."""
@@ -1963,7 +1963,8 @@ def _discard_watcher(watchers: list[Watcher], watcher: Watcher) -> None:
     """
     Remove ``watcher`` from ``watchers``: its first occurrence, or else the
     first watcher rebuilt with the same fields (e.g. by
-    ``Parameterized.__setstate__``). Missing is a no-op.
+    ``Parameterized.__setstate__``). Missing is a no-op. Call it holding
+    ``_watcher_lock``.
     """
     if type(watchers) is _WatcherList:
         watchers._discard(watcher)
@@ -1991,22 +1992,23 @@ def _watcher_lists(
     validated, as ``watch`` and ``unwatch`` do; otherwise parameters
     without a list are left out. Call it holding ``_watcher_lock``.
     """
-    if create and inst is not None and not inst._param__private.initialized:
+    private = None if inst is None else inst._param__private
+    if create and private is not None and not private.initialized:
         raise RuntimeError(
             '(Un)registering a watcher on a partially initialized Parameterized instance '
             'is not allowed. Ensure you have called super().__init__(**) in the '
             'Parameterized instance constructor before trying to set up a watcher.',
         )
-    cls_param = cls.param
+    cls_params = cls._param__private.params or cls.param._cls_parameters
     lists = []
     for name in parameter_names:
-        if name not in cls_param:
+        if name not in cls_params:
             if not create:
                 continue
             raise ValueError(f"{name} parameter was not found in list of "
                              f"parameters of class {cls.__name__}")
-        if inst is not None and what == 'value':
-            store = inst._param__private.watchers
+        if private is not None and what == 'value':
+            store = private.watchers
             if create:
                 by_what = store.get(name)
                 if by_what is None:
@@ -2020,11 +2022,11 @@ def _watcher_lists(
                 watchers = store.get(name, _EMPTY_DICT).get(what)
         else:
             if inst is None:
-                pobj = cls_param[name]
+                pobj = cls_params[name]
             elif create:
                 pobj = inst.param[name]
             else:
-                pobj = inst._param__private.params.get(name) or cls_param[name]
+                pobj = inst._param__private.params.get(name) or cls_params[name]
             if create and what not in pobj.watchers:
                 pobj.watchers[what] = _WatcherList()
             watchers = pobj.watchers.get(what)

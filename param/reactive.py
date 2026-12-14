@@ -659,6 +659,13 @@ class reactive_ops:
     >>> condition = p.param.a.rx.and_(True)
     >>> piped = p.param.a.rx.pipe(lambda x: x * 2)
 
+    List the parameters an expression is notified by, e.g. to find the
+    parameters a widget or owner would need to set:
+
+    >>> expr = p.param.a.rx() + 1
+    >>> expr.rx.dependencies == (p.param.a,)
+    True
+
     """
 
     def __init__(self, reactive):
@@ -682,6 +689,31 @@ class reactive_ops:
                 return exc
             return value if isinstance(value, ReactiveError) else None
         return None
+
+    @property
+    def dependencies(self) -> tuple[Parameter, ...]:
+        """
+        The parameters the expression is notified by, as captured when it
+        was constructed: ``resolve_ref(expr)`` minus only the expression's
+        own override channel, in the same order. Returns a tuple.
+
+        Triggers of upstream nodes are not removed, so e.g. the right
+        operand's override channel in ``a.rx() + b.rx()`` or the internal
+        trigger of ``.rx.where`` (instead of its branch parameters) can
+        appear. A parameter with ``allow_refs`` is reported itself, not the
+        reference it currently holds. Setting ``rx.overrides`` does not
+        replace the original entries.
+
+        On a Parameter, bound function or other reference this reports
+        ``resolve_ref`` of it without constructing an expression, so no
+        user code runs and no watchers are installed.
+
+        .. versionadded:: 2.6.0
+        """
+        reactive = self._reactive
+        if isinstance(reactive, rx):
+            return tuple(reactive._params)
+        return tuple(resolve_ref(reactive))
 
     @property
     def label(self) -> str | None:
@@ -3300,15 +3332,15 @@ class rx:
             stack.extend(node._direct_inputs())
             stack.extend(node._ref_inputs())
 
-    def _downstream(self) -> Iterator[t.Any]:
+    def _downstream(self, *seeds: t.Any) -> Iterator[t.Any]:
         """
-        Yield this node and every ``rx`` node that derives its value from it,
-        transitively. The reverse of ``_upstream()``, walking ``_readers``
-        instead of ``_direct_inputs()``. Weak: a reader collected between two
-        calls simply drops out.
+        Yield this node (or ``seeds``, if given) and every ``rx`` node that
+        derives its value from them, transitively. The reverse of
+        ``_upstream()``, walking ``_readers`` instead of ``_direct_inputs()``.
+        Weak: a reader collected between two calls simply drops out.
         """
         seen: set[int] = set()
-        stack: list[rx] = [self]
+        stack: list[t.Any] = list(seeds) if seeds else [self]
         while stack:
             node = stack.pop()
             if (id_node := id(node)) in seen:
@@ -3652,21 +3684,8 @@ class rx:
         adds everything reading their result. Nodes reading the same *inputs*
         without reading this node's result are deliberately left out.
         """
-        nodes = []
-        seen = set()
         seeds = [self] if self._shared is None else [self, self._shared]
-        queue = list(seeds)
-        while queue:
-            node = queue.pop()
-            if id(node) in seen:
-                continue
-            seen.add(id(node))
-            nodes.append(node)
-            for ref in tuple(node._readers or ()):
-                reader = ref()
-                if reader is not None:
-                    queue.append(reader)
-        return seeds, nodes
+        return seeds, list(self._downstream(*seeds))
 
     def _dirty_overrides(self, *events):
         """

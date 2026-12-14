@@ -3,6 +3,9 @@ Tests for the private local dependencies param's own consumers watch on an
 ``rx`` node (its change trigger) while ``resolve_ref``/``_dinfo`` keep
 returning the flattened parameters other packages read.
 """
+import gc
+import weakref
+
 import param
 import pytest
 
@@ -407,3 +410,46 @@ def test_triggers_on_two_owners_in_batch_call_once(p):
         p.a = 5
         q.b = 7
     assert calls == [(6, 14)]
+
+
+def test_inline_bind_watch_survives_collection(p):
+    calls = []
+    bind(calls.append, p.param.a.rx() + 1, watch=True)
+    gc.collect()
+    p.a = 3
+    assert calls == [4]
+
+
+def test_inline_rx_watch_survives_collection(p):
+    calls = []
+    (p.param.a.rx() + 1).rx.watch(calls.append)
+    gc.collect()
+    p.a = 3
+    assert calls == [4]
+
+
+def test_inline_depends_watch_survives_collection(p):
+    calls = []
+    param.depends(p.param.a.rx() + 1, watch=True)(calls.append)
+    gc.collect()
+    p.a = 3
+    assert calls == [4]
+
+
+def test_node_collected_after_unwatch(p):
+    expr = p.param.a.rx() + 1
+    watcher = expr.rx.watch(lambda v: None)
+    ref = weakref.ref(expr)
+    expr.rx.unwatch(watcher)
+    del expr, watcher
+    gc.collect()
+    assert ref() is None
+
+
+def test_unwatched_node_with_trigger_is_collected(p):
+    expr = p.param.a.rx() + 1
+    expr._ensure_change_trigger()
+    ref = weakref.ref(expr)
+    del expr
+    gc.collect()
+    assert ref() is None

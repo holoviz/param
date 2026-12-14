@@ -293,13 +293,15 @@ class _WeakInvalidator:
     ``_call_watcher`` can recognize an unbatched invalidator without an import.
     """
 
-    __slots__ = ('_ref', '_watcher', '_unbatched', '__weakref__')
+    __slots__ = ('_ref', '_watcher', '_unbatched', '_strong', '__weakref__')
 
     _watcher: Watcher | None
 
     def __init__(self, method, unbatched: bool = False):
         self._ref = weakref.WeakMethod(method)
         self._watcher = None
+        # Set while the node has subscribers, so the source keeps it alive.
+        self._strong = None
         # Marking a node dirty is bookkeeping, not a notification; deferring it
         # would let a read inside a batch, or a reference resolved while
         # flushing one, see the value from before the write.
@@ -4989,6 +4991,8 @@ class Parameters:
                     watchers.remove(watcher)
                 except ValueError:
                     pass
+        if self_.self is not None and (hook := getattr(self_.cls, '_watchers_changed', None)):
+            hook(self_.self)
 
     def watch(
         self_,

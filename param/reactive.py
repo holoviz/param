@@ -234,6 +234,25 @@ class Trigger(Parameterized):
         self.internal = internal
         self.parameters = parameters
 
+class _ChangeTrigger(Trigger):
+    """
+    An ``rx`` node's change trigger. While it has watchers the node's input
+    invalidators hold the node strongly, so a live source keeps an inline
+    subscription such as ``bind(fn, p.param.a.rx() + 1, watch=True)`` alive
+    the way main's closure did; without watchers they fall back to weak, so
+    an unwatched node can still be collected.
+    """
+
+    def __init__(self, **params):
+        super().__init__(internal=True, **params)
+        self._invalidators: list[_WeakInvalidator] = []
+
+    def _watchers_changed(self):
+        watched = bool(self._param__private.watchers.get('value', {}).get('value'))
+        for invalidator in self._invalidators:
+            invalidator._strong = invalidator._ref() if watched else None
+
+
 class _EqualityGate:
     """
     Track the last value passed to :meth:`changed` and report whether a new
@@ -2974,7 +2993,7 @@ class rx:
 
     # Fired whenever this node's value may have changed; param's own consumers
     # watch it instead of the flattened ``_params`` (see ``_rx_transform``).
-    _change_trigger: Trigger | None = None
+    _change_trigger: _ChangeTrigger | None = None
 
     # Weak refs to targets notified when this node schedules async work.
     _settle_watchers: set[weakref.ref] | None = None
@@ -3686,11 +3705,13 @@ class rx:
         """
         trigger = self._change_trigger
         if trigger is None:
-            trigger = self._change_trigger = Trigger(internal=True)
-            for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner)):
+            trigger = self._change_trigger = _ChangeTrigger()
+            trigger._invalidators = [
                 self._watch_invalidation(
                     params[0].owner, self._fire_change, [p.name for p in params], unbatched=True
-                )
+                )[0]
+                for _, params in full_groupby(self._watched_params(), lambda x: id(x.owner))
+            ]
         return trigger
 
     def _fire_change(self, *events):

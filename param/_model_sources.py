@@ -17,8 +17,8 @@ import typing as t
 from collections.abc import Mapping
 from typing import Any
 
-from .parameters import ListSelector, NumericTuple, Range
-from .typed import Field, Model, ModelMetaclass
+from .parameters import ListSelector, NumericTuple, Range, String
+from .typed import Field, Model, ModelMetaclass, _annotation_parameter_factory
 
 if t.TYPE_CHECKING:
     from pydantic import BaseModel
@@ -210,6 +210,16 @@ def _parse_date(value: Any, kind: Any) -> Any:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _is_date_union(options: list[dict[str, Any]]) -> bool:
+    """Match param's Date export: date-time, date and an ISO pattern string branch."""
+    if not options or any(o.get("type") != "string" for o in options):
+        return False
+    formats = {o.get("format") for o in options if "format" in o}
+    return "date-time" in formats and formats <= set(_DATE_FORMATS) and all(
+        "format" in o or "pattern" in o for o in options
+    )
+
+
 class _SchemaConverter:
 
     def __init__(self, base: type[Model], root: Mapping[str, Any], module: str):
@@ -300,11 +310,14 @@ class _SchemaConverter:
                 prop = outer
             elif len(non_null) == 1:
                 prop = {**non_null[0], **outer}
+            elif _is_date_union(non_null):
+                prop = {**outer, "type": "string", "format": "date-time"}
             elif "enum" in outer:
                 # param's own schema export lists the value types next to `enum`.
                 prop = outer
             else:
-                types_ = [self.annotation(o, pname, kwargs) for o in non_null]
+                # Branch constraints such as `pattern` don't apply to the union as a whole.
+                types_ = [self.annotation(o, pname, {}) for o in non_null]
                 prop = {**outer, "$annotation": _subscript(t.Union, tuple(types_)) if types_ else Any}
 
         type_ = prop.get("type")
@@ -330,6 +343,10 @@ class _SchemaConverter:
 
         if nullable:
             annotation = _subscript(t.Optional, annotation) if annotation is not Any else Any
+        if "regex" in kwargs and "parameter" not in kwargs:
+            ptype, _ = _annotation_parameter_factory(annotation)
+            if not (isinstance(ptype, type) and issubclass(ptype, String)):
+                del kwargs["regex"]
         return annotation, Field(**kwargs)
 
     def annotation(self, prop: Mapping[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
@@ -402,6 +419,14 @@ class _SchemaConverter:
 
         additional = prop.get("additionalItems")
         length = prop.get("minItems") if prop.get("minItems") == prop.get("maxItems") else None
+        items = prop.get("items")
+        if isinstance(items, Mapping) and length is not None:
+            items = self.resolve(items)
+            # param exports Range/NumericTuple as fixed-length numeric arrays. A
+            # third-party schema of that shape is a fixed-size vector too, so it
+            # maps to a tuple rather than a List whose length could change.
+            if items.get("type") in ("number", "integer") and "enum" not in items:
+                additional = items
         if isinstance(additional, Mapping) and additional.get("type") in ("number", "integer"):
             bounds_kwargs: dict[str, Any] = {}
             self.annotation(additional, pname, bounds_kwargs)

@@ -437,25 +437,93 @@ def test_from_json_schema_param_export_round_trip():
     class Orig(param.Parameterized):
         n = param.Integer(5, bounds=(0, 10))
         x = param.Number(0.5, bounds=(0, 1), inclusive_bounds=(False, True))
-        s = param.Selector(objects=["a", "b"])
+        s = param.Selector(default="b", objects=["a", "b"])
         r = param.Range((1, 2), bounds=(0, 10))
         nt = param.NumericTuple((1, 2, 3), length=3)
         lst = param.List([1], item_type=int)
         when = param.Date(dt.datetime(2024, 1, 1))
         day = param.CalendarDate(dt.date(2024, 1, 1))
-        flag = param.Boolean(False)
+        flag = param.Boolean(True)
+        maybe = param.Number(None, allow_None=True)
 
-    schema = {"type": "object", "properties": Orig.param.schema()}
-    P = param.Model.from_json_schema(schema, name="Orig")
+    document = Orig.param.schema(properties_only=False)
+    properties = {"type": "object", "properties": Orig.param.schema()}
+    for schema in (document, properties):
+        P = param.Model.from_json_schema(schema, name="Orig")
 
-    for pname in ("n", "x", "s", "r", "nt", "lst", "when", "day", "flag"):
-        assert type(P.param[pname]) is type(Orig.param[pname]), pname
-    assert P.param.n.bounds == (0, 10)
-    assert P.param.x.inclusive_bounds == (False, True)
-    assert P.param.s.objects == ["a", "b"]
-    assert P.param.r.bounds == (0, 10)
-    assert P.param.nt.length == 3
-    assert P.param.lst.item_type is int
+        for pname in ("n", "x", "s", "r", "nt", "lst", "when", "day", "flag", "maybe"):
+            assert type(P.param[pname]) is type(Orig.param[pname]), pname
+            assert P.param[pname].default == Orig.param[pname].default, pname
+            assert P.param[pname].allow_None == Orig.param[pname].allow_None, pname
+        assert P.param.n.bounds == (0, 10)
+        assert P.param.x.inclusive_bounds == (False, True)
+        assert P.param.s.objects == ["a", "b"]
+        assert P.param.r.bounds == (0, 10)
+        assert P.param.nt.length == 3
+        assert P.param.lst.item_type is int
+
+
+def test_from_json_schema_param_export_nested_and_recursive():
+    class Inner(param.Parameterized):
+        x = param.Integer(1)
+
+    class Node(param.Parameterized):
+        child = param.ClassSelector(class_=param.Parameterized, default=None, allow_None=True)
+
+    Node.param.child.class_ = Node
+
+    class Outer(param.Parameterized):
+        inner = param.ClassSelector(class_=Inner, default=Inner())
+        node = param.ClassSelector(class_=Node, default=None, allow_None=True)
+
+    schema = Outer.param.schema(properties_only=False)
+    assert "Node" in schema["$defs"]
+    P = param.Model.from_json_schema(schema)
+
+    InnerModel = P.param.inner.class_
+    assert issubclass(InnerModel, param.Model)
+    assert P().inner.x == 1
+    NodeModel = P.param.node.class_
+    assert P.param.node.allow_None
+    assert NodeModel.param.child.allow_None
+    assert P(node=NodeModel(child=NodeModel())).node.child.child is None
+
+
+def test_from_json_schema_param_export_secret():
+    class Orig(param.Parameterized):
+        token = param.String("abc", secret=True)
+
+    schema = Orig.param.schema(properties_only=False)
+    prop = schema["properties"]["token"]
+    assert prop.get("writeOnly")
+    P = param.Model.from_json_schema(schema)
+
+    assert type(P.param.token) is param.String
+    assert P.param.token.metadata["json_schema"] == prop
+
+
+def test_from_json_schema_fixed_length_numeric_array_is_tuple():
+    schema = {"type": "object", "properties": {
+        "rgb": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3},
+        "legacy": {"type": "array", "additionalItems": {"type": "number", "minimum": 0, "maximum": 1},
+                   "minItems": 2, "maxItems": 2},
+        "free": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 3},
+    }}
+    P = param.Model.from_json_schema(schema)
+
+    assert type(P.param.rgb) is param.NumericTuple
+    assert P.param.rgb.length == 3
+    assert type(P.param.legacy) is param.Range
+    assert P.param.legacy.bounds == (0, 1)
+    assert type(P.param.free) is param.List
+
+
+def test_from_json_schema_pattern_in_union_is_not_regex():
+    schema = {"type": "object", "properties": {
+        "mixed": {"anyOf": [{"type": "string", "pattern": "^a"}, {"type": "integer"}]},
+    }}
+    P = param.Model.from_json_schema(schema)
+    assert P(mixed=3).mixed == 3
 
 
 def test_from_json_schema_matches_from_pydantic(models):
@@ -476,3 +544,16 @@ def test_from_json_schema_rejects_invalid_input():
         param.Model.from_json_schema({"type": "string"})
     with pytest.raises(ValueError, match="underscore"):
         param.Model.from_json_schema({"type": "object", "properties": {"_x": {"type": "string"}}})
+
+
+def test_from_json_schema_param_properties_nested():
+    class Inner(param.Parameterized):
+        x = param.Integer(1)
+
+    class Outer(param.Parameterized):
+        inner = param.ClassSelector(class_=Inner, default=Inner())
+
+    P = param.Model.from_json_schema({"type": "object", "properties": Outer.param.schema()})
+
+    assert issubclass(P.param.inner.class_, param.Model)
+    assert P().inner.x == 1

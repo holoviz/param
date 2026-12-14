@@ -375,6 +375,7 @@ class Model(Parameterized, metaclass=ModelMetaclass):
     """A Parameterized subclass that synthesizes Parameters from type annotations."""
 
     _model_required: t.ClassVar[frozenset[str]] = frozenset()
+    _model_unset: set[str]
 
     # No return annotation: ParameterizedMetaclass.__get_signature only expands
     # __init__ into per-parameter keywords for introspection/tab-completion

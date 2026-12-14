@@ -144,6 +144,49 @@ def test_plain_slots_before_and_after_binding():
     assert repr(Grandchild(name='test')) == "Grandchild(n=4, name='test')"
 
 
+@pytest.mark.parametrize(('step', 'expected'), [(0.25, 0.25), (None, None), (param.Undefined, 1)])
+def test_direct_slot_write_after_init(step, expected):
+    """Custom Parameters may bypass __setattr__ when initializing their slots."""
+    class CustomNumber(param.Number):
+        def __init__(self):
+            super().__init__()
+            object.__setattr__(self, 'step', step)
+
+    class Parent(param.Parameterized):
+        x = param.Number(step=1)
+
+    class Child(Parent):
+        x = CustomNumber()
+
+    assert Child.param.x.step == expected
+
+
+def test_custom_parameter_new():
+    class CustomNumber(param.Number):
+        def __new__(cls):
+            return object.__new__(cls)
+
+    n = CustomNumber()
+    assert n.default == 0
+
+    class P(param.Parameterized):
+        x = n
+
+    assert P.x == 0
+
+
+def test_reset_instantiate_before_binding():
+    n = param.Number(instantiate=True)
+    n.instantiate = param.Undefined
+    assert n.instantiate is False
+
+    class P(param.Parameterized):
+        x = n
+
+    assert P.param.x.instantiate is False
+    assert P().x == 0
+
+
 def test_computed_slot_default_before_binding():
     """The input to a computed default can be assigned later in the constructor."""
     class Scaled(param.Number):

@@ -892,10 +892,14 @@ class Number(Dynamic[_T]):
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
         )
-        self._init_slots(
-            bounds=bounds, inclusive_bounds=inclusive_bounds, softbounds=softbounds,
-            step=step,
-        )
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        if inclusive_bounds is not Undefined:
+            object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
+        if softbounds is not Undefined:
+            object.__setattr__(self, 'softbounds', softbounds)
+        if step is not Undefined:
+            object.__setattr__(self, 'step', step)
         self._validate(self.default)
 
     def __get__(
@@ -1623,8 +1627,8 @@ class Tuple(Parameter[_T]):
             )
         elif default is not Undefined and default:
             object.__setattr__(self, 'length', len(default))
-        else:
-            self._init_slots(length=length)
+        elif length is not Undefined:
+            object.__setattr__(self, 'length', length)
         self._validate(self.default)
 
     def _validate_value(self, value, allow_None):
@@ -1879,10 +1883,14 @@ class Range(NumericTuple[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ):
-        self._init_slots(
-            bounds=bounds, inclusive_bounds=inclusive_bounds, softbounds=softbounds,
-            step=step,
-        )
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        if inclusive_bounds is not Undefined:
+            object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
+        if softbounds is not Undefined:
+            object.__setattr__(self, 'softbounds', softbounds)
+        if step is not Undefined:
+            object.__setattr__(self, 'step', step)
         super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
 
     def _validate(self, val):
@@ -2670,7 +2678,10 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         default = autodefault if (not empty_default and default is Undefined) else default
 
         object.__setattr__(self, 'objects', objects)
-        self._init_slots(compute_default_fn=compute_default_fn, check_on_set=check_on_set)
+        if compute_default_fn is not Undefined:
+            object.__setattr__(self, 'compute_default_fn', compute_default_fn)
+        if check_on_set is not Undefined:
+            object.__setattr__(self, 'check_on_set', check_on_set)
 
         instantiate = params.pop("instantiate", Undefined)
         if isinstance(instantiate, bool):
@@ -2851,7 +2862,10 @@ class FileSelector(Selector[_T]):
         allow_None: bool = t.cast("bool", False),  # pyrefly: ignore[bad-argument-type]
         **kwargs: Unpack[_ParameterKwargs]
     ) -> None:
-        self._init_slots(default=default, path=path)
+        if default is not Undefined:
+            object.__setattr__(self, 'default', default)
+        if path is not Undefined:
+            object.__setattr__(self, 'path', path)
         self.update(path=path)
         super().__init__(default=default, objects=self._objects, **kwargs) # type: ignore[misc, call-overload]
 
@@ -2953,7 +2967,10 @@ class MultiFileSelector(ListSelector):
         path: str | PathLike = t.cast("str | PathLike", Undefined),
         **kwargs: Unpack[_SelectorInitKwargs]
     ) -> None:
-        self._init_slots(default=default, path=path)
+        if default is not Undefined:
+            object.__setattr__(self, 'default', default)
+        if path is not Undefined:
+            object.__setattr__(self, 'path', path)
         self.update(path=path)
         kwargs["objects"] = self._objects
         super().__init__(default=default, **kwargs)
@@ -3158,7 +3175,10 @@ class ClassSelector(SelectorBase[_T]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         allow_None = t.cast("bool", Undefined if allow_None is NoNone else allow_None)
-        self._init_slots(class_=class_, is_instance=is_instance)
+        if class_ is not Undefined:
+            object.__setattr__(self, 'class_', class_)
+        if is_instance is not Undefined:
+            object.__setattr__(self, 'is_instance', is_instance)
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **params
         )
@@ -3470,7 +3490,12 @@ class DataFrame(ClassSelector["DF"]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         import pandas
-        self._init_slots(rows=rows, columns=columns, ordered=ordered)
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        if columns is not Undefined:
+            object.__setattr__(self, 'columns', columns)
+        if ordered is not Undefined:
+            object.__setattr__(self, 'ordered', ordered)
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default,  # type: ignore[arg-type]
             class_=pandas.DataFrame,  # type: ignore[arg-type]
@@ -3663,10 +3688,18 @@ class DataFrameLike(ClassSelector[t.Any]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         _get_narwhals()
-        self._init_slots(
-            rows=rows, columns=columns, ordered=ordered,
-            eager_only=eager_only, implementation=implementation, as_narwhals=as_narwhals,
-        )
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        if columns is not Undefined:
+            object.__setattr__(self, 'columns', columns)
+        if ordered is not Undefined:
+            object.__setattr__(self, 'ordered', ordered)
+        if eager_only is not Undefined:
+            object.__setattr__(self, 'eager_only', eager_only)
+        if implementation is not Undefined:
+            object.__setattr__(self, 'implementation', implementation)
+        if as_narwhals is not Undefined:
+            object.__setattr__(self, 'as_narwhals', as_narwhals)
         super().__init__(  # type: ignore[misc, call-overload]
             default=default,  # type: ignore[arg-type]
             class_=object,  # type: ignore[arg-type]
@@ -3867,7 +3900,8 @@ class Series(ClassSelector["ST"]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         import pandas
-        self._init_slots(rows=rows)
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, # type: ignore[arg-type]
             class_=pandas.Series,  # type: ignore[arg-type]
@@ -3993,7 +4027,12 @@ class List(Parameter[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ) -> None:
-        self._init_slots(item_type=item_type, is_instance=is_instance, bounds=bounds)
+        if item_type is not Undefined:
+            object.__setattr__(self, 'item_type', item_type)
+        if is_instance is not Undefined:
+            object.__setattr__(self, 'is_instance', is_instance)
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
         Parameter.__init__(self, default=default, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
         self._validate(self.default)
 
@@ -4238,7 +4277,8 @@ class Path(Parameter[_T]):
         object.__setattr__(self, 'search_paths', t.cast("list[str | PathLike] | None", search_paths))
         if check_exists is not Undefined and not isinstance(check_exists, bool):
             raise ValueError("'check_exists' attribute value must be a boolean")
-        self._init_slots(check_exists=check_exists)
+        if check_exists is not Undefined:
+            object.__setattr__(self, 'check_exists', check_exists)
         super().__init__(default=default, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
         self._validate(self.default)
 
@@ -4537,7 +4577,8 @@ class Color(Parameter[_T]):
         **kwargs: Unpack[_ParameterKwargs]
     ) -> None:
         super().__init__(default=default, **kwargs)
-        self._init_slots(allow_named=allow_named)
+        if allow_named is not Undefined:
+            object.__setattr__(self, 'allow_named', allow_named)
         self._validate(self.default)
 
     def _validate(self, val):
@@ -4633,7 +4674,8 @@ class Bytes(Parameter[_T]):
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
         )
-        self._init_slots(regex=regex)
+        if regex is not Undefined:
+            object.__setattr__(self, 'regex', regex)
         self._validate(self.default)
 
     def _validate_regex(self, val, regex):

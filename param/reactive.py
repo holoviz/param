@@ -4241,7 +4241,11 @@ class rx:
             if not gate.changed(out):
                 raise Skip
             return out
-        return bind(evaluate, *params, process_failures=True)
+        callback = bind(evaluate, *params, process_failures=True)
+        # Like `_rx_transform`: `_dinfo` keeps the flattened parameters Panel
+        # reads, while param's own display hook watches the change trigger.
+        t.cast('t.Any', callback)._local_deps = [self._ensure_change_trigger().param.value]
+        return callback
 
     def _clone(self, operation=None, copy=False, **kwargs) -> Self:
         # Aliases `self._operation` by identity rather than copying it,

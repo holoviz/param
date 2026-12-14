@@ -4786,6 +4786,43 @@ class TestCallback:
         n.rx.value = 2
         assert cb() == 2
 
+    def test_reactive_callback_local_deps_are_the_change_trigger(self):
+        a = rx(1)
+        b = a + 1
+        cb = b._callback
+        assert param.parameterized.resolve_ref(cb, local=True) == [b._change_trigger.param.value]
+        assert param.parameterized.resolve_ref(cb) == [*b._params, b._override_channel.param.value]
+
+    def test_reactive_ipython_display_watches_change_trigger(self, monkeypatch):
+        display_mod = pytest.importorskip('IPython.display')
+        from param.ipython import IPythonDisplay
+
+        updates = []
+
+        class Handle:
+            def update(self, value):
+                updates.append(value)
+
+        monkeypatch.setattr(display_mod, 'display', lambda *a, **k: Handle())
+        a = rx(1)
+        b = a + 1
+        source = a._params[0]
+
+        def watchers(obj, name):
+            return len(obj._param__private.watchers.get(name, {}).get('value', []))
+
+        before = watchers(source.owner, source.name)
+        IPythonDisplay(b)()
+
+        assert watchers(b._change_trigger, 'value') == 1
+        # Only the change trigger's own batched watcher is added upstream.
+        assert watchers(source.owner, source.name) == before + 1
+        a.rx.value = 2
+        assert updates == [3]
+        # The equality gate drops a tick that leaves the displayed value unchanged.
+        source.owner.param.trigger(source.name)
+        assert updates == [3]
+
 class TestOverrides:
     """``.rx.overrides``."""
 

@@ -283,24 +283,28 @@ DRAFT_2020_12_SCHEMA = _js.DRAFT_2020_12
 
 def _schema_properties(schema: dict[str, t.Any]) -> dict[str, t.Any]:
     """
-    Return the ``properties`` of a schema document with ``$defs`` inlined,
-    since the mapping has no document root to resolve ``$ref``s against.
-    A recursive reference becomes ``{"type": "object"}``.
+    Return the ``properties`` of a schema document, each a standalone schema.
+
+    The mapping has no document root to resolve ``$ref``s against, so each
+    property carries the ``$defs`` entries it reaches, keeping a class shared
+    across the graph defined once per property rather than copied at every use.
     """
     defs = schema.get('$defs', {})
 
-    def inline(node: t.Any, seen: tuple[str, ...]) -> t.Any:
-        if isinstance(node, dict):
-            ref = node.get('$ref')
-            if isinstance(ref, str) and ref.startswith('#/$defs/'):
-                name = ref[len('#/$defs/'):]
-                if name in seen:
-                    return {'type': 'object'}
-                return inline(defs[name], (*seen, name))
-            return {k: inline(v, seen) for k, v in node.items()}
-        elif isinstance(node, list):
-            return [inline(v, seen) for v in node]
-        return node
+    def reached(node: t.Any, found: dict[str, None]) -> None:
+        stack = [node]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                ref = item.get('$ref')
+                if isinstance(ref, str) and ref.startswith('#/$defs/'):
+                    name = ref[len('#/$defs/'):]
+                    if name not in found and name in defs:
+                        found[name] = None
+                        stack.append(defs[name])
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
 
     properties = schema.get('properties')
     if properties is None:
@@ -310,7 +314,15 @@ def _schema_properties(schema: dict[str, t.Any]) -> dict[str, t.Any]:
             (b['properties'] for b in schema.get('anyOf', ()) if isinstance(b, dict) and 'properties' in b),
             {},
         )
-    return {name: inline(sub, ()) for name, sub in properties.items()}
+    result = {}
+    for name, sub in properties.items():
+        found: dict[str, None] = {}
+        reached(sub, found)
+        prop = copy.deepcopy(sub)
+        if found:
+            prop['$defs'] = {def_name: copy.deepcopy(defs[def_name]) for def_name in sorted(found)}
+        result[name] = prop
+    return result
 
 
 def _json_encodable(value: t.Any) -> bool:
@@ -786,6 +798,11 @@ class _Context:
     defs: dict[str, dict[str, t.Any]] = field(default_factory=dict)
     def_names: dict[tuple[type[Parameterized], str | None, bool], str] = field(default_factory=dict)
     visiting: set[tuple[type[Parameterized], str | None, bool]] = field(default_factory=set)
+    # How often each nested schema is used. A first pass counts them (sharing
+    # every class to stay linear), so the second defines in $defs only those
+    # used more than once.
+    uses: dict[tuple[type[Parameterized], str | None, bool], int] = field(default_factory=dict)
+    counting: bool = False
     walk: _Walk = field(default_factory=_Walk)
     serializing: set[int] = field(default_factory=set)
 
@@ -1894,8 +1911,10 @@ class DictSerialization(Serialization):
         unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
     ) -> dict[str, t.Any]:
         """Generate a Draft 2020-12 JSON Schema for a Parameterized class or instance."""
-        ctx = _Context.create(safe, registry, type_key, unknown=unknown, include_preserved=False)
         subset = _subset_names(subset)
+        counter = _Context.create(safe, registry, type_key, unknown=unknown, include_preserved=False, counting=True)
+        cls._root_dispatch_schema(pobj, cls._object_schema(pobj, counter, subset), counter, subset)
+        ctx = _Context.create(safe, registry, type_key, unknown=unknown, include_preserved=False, uses=counter.uses)
         result = cls._object_schema(pobj, ctx, subset, include_meta_schema=True)
         result = cls._root_dispatch_schema(pobj, result, ctx, subset)
         if ctx.defs:
@@ -2040,6 +2059,14 @@ class DictSerialization(Serialization):
                 ctx.defs.setdefault(def_name, {})
                 branches.append(ref)
                 continue
+            if ctx.counting:
+                ctx.uses[visit_key] = ctx.uses.get(visit_key, 0) + 1
+                shared = True
+            else:
+                shared = ctx.uses.get(visit_key, 0) > 1
+            if shared and def_name in ctx.defs:
+                branches.append(ref)
+                continue
             ctx.visiting.add(visit_key)
             try:
                 sub = cls._object_schema(subcls, ctx)
@@ -2049,8 +2076,9 @@ class DictSerialization(Serialization):
                 sub['properties'] = {**sub.get('properties', {}), ctx.type_key: {'const': tag}}
                 if require_tag:
                     sub['required'] = sorted({*sub.get('required', []), ctx.type_key})
-            # A recursive reference to this class was recorded: hoist it into $defs.
-            if def_name in ctx.defs:
+            # Recursive or used more than once: define it once in $defs, since
+            # inlining a copy at every use grows exponentially with nesting.
+            if shared or def_name in ctx.defs:
                 ctx.defs[def_name] = sub
                 branches.append(ref)
             else:

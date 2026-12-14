@@ -4546,10 +4546,10 @@ class Parameters:
             (``False`` for ``'error'``, ``True`` otherwise). Default is ``'error'``.
         properties_only : bool, optional
             If ``True`` (the default), return a mapping of parameter names to
-            their schemas, the shape returned before 2.6, with ``$defs``
-            inlined and a recursive reference to a class described as
-            ``{"type": "object"}``. If ``False``, return the full Draft
-            2020-12 JSON Schema document. Default is ``True``.
+            their schemas, the shape returned before 2.6. Each schema is
+            standalone: it carries the ``$defs`` its ``$ref``s point to. If
+            ``False``, return the full Draft 2020-12 JSON Schema document.
+            Default is ``True``.
 
         Returns
         -------

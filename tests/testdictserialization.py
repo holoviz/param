@@ -1145,8 +1145,12 @@ class TestUnsafeMode:
         restored = Holder.param.from_dict(data, safe=False)
         assert restored.child.x == 3
         assert restored.items[0].x == 4
-        child, null = Holder.param.schema(safe=False, mode='dict', properties_only=False)['properties']['child']['anyOf']
+        document = Holder.param.schema(safe=False, mode='dict', properties_only=False)
+        child, null = document['properties']['child']['anyOf']
         assert null == {'type': 'null'}
+        # Child is used by both `child` and `items`, so it is defined in $defs.
+        assert child == {'$ref': '#/$defs/Child'}
+        child = document['$defs']['Child']
         assert child['properties']['x'] == {'type': 'integer', 'title': 'X', 'default': 1}
         assert 'type' not in child['properties']
 

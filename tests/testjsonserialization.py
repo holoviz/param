@@ -1,6 +1,7 @@
 """Testing JSON serialization of parameters and the corresponding schemas."""
 import datetime
 import json
+import re
 import unittest
 
 from unittest import SkipTest, skipIf
@@ -531,12 +532,15 @@ def test_json_schema_describes_unregistered_nested_objects():
         items = param.List(item_type=Child, default=[Child(x=3)])
         anything = param.ClassSelector(class_=param.Parameterized, default=None, allow_None=True)
 
-    props = P.param.schema(properties_only=False)['properties']
-    assert props['child']['properties']['x'] == {
+    document = P.param.schema(properties_only=False)
+    props = document['properties']
+    # Child is used by two parameters, so it is defined once in $defs.
+    child = _resolve(document, props['child'])
+    assert child['properties']['x'] == {
         'type': 'integer', 'minimum': 0, 'maximum': 5, 'title': 'X', 'default': 1,
     }
     assert props['child']['default'] == {'x': 2}
-    assert props['items']['items']['properties']['x'] == props['child']['properties']['x']
+    assert _resolve(document, props['items']['items']) is child
     assert props['anything']['anyOf'][0] == {'type': 'object'}
     if validate is not None:
         validate(instance=json.loads(P().param.serialize_parameters()), schema=P.param.schema(properties_only=False))
@@ -601,6 +605,13 @@ class _B(param.Parameterized):
     y = param.Integer(default=0)
 
 
+def _resolve(document, node):
+    ref = node.get('$ref')
+    if ref is None:
+        return node
+    return document['$defs'][ref.removeprefix('#/$defs/')]
+
+
 class _Holder(param.Parameterized):
     child = param.ClassSelector(class_=_A, default=None)
     either = param.ClassSelector(class_=(_A, _B), default=None)
@@ -641,10 +652,11 @@ def test_nested_unregistered_subclass_is_refused_with_registry(registry):
 
 
 def test_nested_schema_describes_only_a_single_declared_class():
-    props = _Holder.param.schema(safe=False, properties_only=False)['properties']
+    document = _Holder.param.schema(safe=False, properties_only=False)
+    props = document['properties']
     assert props['either']['anyOf'][0] == {'type': 'object'}
     assert props['rec']['anyOf'][0] == {'type': 'object'}
-    assert 'properties' in props['child']['anyOf'][0]
+    assert 'properties' in _resolve(document, props['child']['anyOf'][0])
 
 
 class _PropsInner(param.Parameterized):
@@ -668,11 +680,15 @@ def test_schema_properties_only_matches_document_properties(mode):
     assert '$schema' not in props
 
 
-def test_schema_properties_only_inlines_defs():
+def test_schema_properties_only_entries_are_standalone():
     props = _PropsOuter.param.schema(properties_only=True)
-    assert '$ref' not in json.dumps(props)
-    assert props['child']['anyOf'][0]['properties']['x']['type'] == 'integer'
-    assert props['kids']['items']['properties']['x']['type'] == 'integer'
+    for name, sub in props.items():
+        refs = re.findall(r'"#/\$defs/([^"]+)"', json.dumps(sub))
+        assert set(refs) <= set(sub.get('$defs', {})), name
+    child = _resolve(props['child'], props['child']['anyOf'][0])
+    assert child['properties']['x']['type'] == 'integer'
+    kid = _resolve(props['kids'], props['kids']['items'])
+    assert kid['properties']['x']['type'] == 'integer'
 
 
 def test_schema_properties_only_subset_and_instance():
@@ -681,15 +697,36 @@ def test_schema_properties_only_subset_and_instance():
     assert props == {'n': obj.param.schema(subset=['n'], properties_only=False)['properties']['n']}
 
 
-def test_schema_properties_only_describes_recursive_reference_as_object():
+def test_schema_properties_only_keeps_recursive_reference():
+    jsonschema = pytest.importorskip('jsonschema')
+
     class Rec(param.Parameterized):
         me = param.ClassSelector(class_=param.Parameterized, default=None)
     Rec.param.me.class_ = Rec
-    props = Rec.param.schema()
-    assert '$ref' not in json.dumps(props)
-    inner = props['me']['anyOf'][0]
-    assert inner['properties']['me']['anyOf'][0] == {'type': 'object'}
-    assert '$defs' in Rec.param.schema(properties_only=False)
+    me = Rec.param.schema()['me']
+    inner = _resolve(me, me['anyOf'][0])
+    assert inner['properties']['me']['anyOf'][0] == me['anyOf'][0]
+    jsonschema.Draft202012Validator.check_schema(me)
+    jsonschema.Draft202012Validator(me).validate({'me': {'me': None}})
+
+
+def test_schema_size_is_linear_in_nesting_depth():
+    prev = None
+    sizes = {}
+    for depth in range(13):
+        attrs = {'v': param.Integer(depth)}
+        if prev is not None:
+            attrs['left'] = param.ClassSelector(class_=prev, default=None)
+            attrs['right'] = param.ClassSelector(class_=prev, default=None)
+        prev = type(f'_Chain{depth}', (param.Parameterized,), attrs)
+        if depth in (6, 12):
+            sizes[depth] = (
+                len(json.dumps(prev.param.schema(properties_only=False))),
+                len(json.dumps(prev.param.schema())),
+            )
+    # Doubling depth roughly doubles size; inlining copies would multiply it by ~64.
+    assert sizes[12][0] < 4 * sizes[6][0]
+    assert sizes[12][1] < 4 * sizes[6][1]
 
 
 class _PropsReg(param.Parameterized):

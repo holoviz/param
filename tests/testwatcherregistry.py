@@ -8,9 +8,10 @@ import threading
 import param
 import pytest
 
-from param.parameterized import (
-    Watcher, _WatcherList, _WatcherStore, _remove_watchers, _watcher_registered,
+from param._watchers import (
+    _WatcherList, _WatcherStore, _remove_watchers, _watcher_registered,
 )
+from param.parameterized import Watcher
 
 
 class P(param.Parameterized):

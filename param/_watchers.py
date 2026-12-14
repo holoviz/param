@@ -431,7 +431,7 @@ class _WatcherList(list):
             self._compact()
             super().__delitem__(index)
 
-    def __imul__(self, n):
+    def __imul__(self, n: t.SupportsIndex) -> _WatcherList:
         with self._lock:
             self._compact()
             return super().__imul__(n)

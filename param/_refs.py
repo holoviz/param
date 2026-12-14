@@ -46,22 +46,22 @@ def _bump_ref_epoch() -> None:
 class _FlatRefs(Mapping[str, 'Parameter']):
     """Read-only keyword dependencies, with the names used by HoloViews streams."""
 
-    __slots__ = ('_refs', '_bound', '_cache')
+    __slots__ = ('raw', '_bound', '_cache')
 
     def __init__(self, refs, bound=False):
-        self._refs = refs
+        self.raw = refs
         self._bound = bound
         self._cache = None
 
     def parameters(self):
-        return [p for ref in self._refs.values() for p in _pm.resolve_ref(ref)]
+        return list(self._flat().values())
 
     def _dynamic(self):
-        return any(_has_dotted_spec(ref) for ref in self._refs.values())
+        return any(_has_dynamic_spec(ref) for ref in self.raw.values())
 
     def _flatten(self):
         flat = {}
-        for key, ref in self._refs.items():
+        for key, ref in self.raw.items():
             if isinstance(ref, (_pm.Parameter, str)):
                 flat[key] = ref
                 continue
@@ -71,18 +71,21 @@ class _FlatRefs(Mapping[str, 'Parameter']):
                 base = key if self._bound else f'__kwarg_{key}'
                 for i, p in enumerate(_pm.resolve_ref(ref)):
                     name = base if not i else f'{base}_arg{i}'
-                    while i and name in self._refs:
+                    while i and name in self.raw:
                         name += '_'
                     flat[name] = p
                 continue
             info = ref._dinfo
-            args = info.args if isinstance(info, _LiveDependencyInfo) else info.get('dependencies', ())
+            if isinstance(info, _LiveDependencyInfo):
+                args, kw = info.args, info.refs._flat()
+            else:
+                args, kw = info.get('dependencies', ()), info.get('kw', {})
             for i, arg in enumerate(args):
                 name = f'{key}_arg{i}'
                 for j, p in enumerate(_resolve_dep(ref, arg)):
                     flat[name if not j else f'{name}_arg{j}'] = p
             prefix = f'{key}_' if key.startswith('__kwarg_') else f'{key}_arg_'
-            for name, p in info.get('kw', {}).items():
+            for name, p in kw.items():
                 flat[prefix + name] = p
         return flat
 
@@ -96,6 +99,9 @@ class _FlatRefs(Mapping[str, 'Parameter']):
             self._cache = cache = (None if dynamic else epoch, self._flatten())
         return cache[1]
 
+    def __repr__(self):
+        return repr(self._flat())
+
     def __getitem__(self, key):
         return self._flat()[key]
 
@@ -106,38 +112,43 @@ class _FlatRefs(Mapping[str, 'Parameter']):
         return len(self._flat())
 
 
-def _has_dotted_spec(ref) -> bool:
-    """Whether resolving ``ref`` follows a dotted string spec such as ``'sub.a'``."""
+def _has_dynamic_spec(ref) -> bool:
+    """Whether a subobject replacement can change the resolved Parameters."""
     ref = _pm.transform_reference(ref)
+    if isinstance(ref, _pm.Parameter):
+        return False
     info = getattr(ref, '_dinfo', None)
     if info is None:
         return False
     if isinstance(info, _LiveDependencyInfo):
-        if info['kw']._dynamic():
+        if info.refs._dynamic():
             return True
         nested = info.args
     else:
         nested = (*info.get('dependencies', ()), *info.get('kw', {}).values())
-    return any(
-        ('.' in dep) if isinstance(dep, str) else _has_dotted_spec(dep)
-        for dep in nested
-    )
+    for dep in nested:
+        if isinstance(dep, str):
+            # A method name can hide a dotted spec on the referenced method.
+            owner = _pm.get_method_owner(ref)
+            if owner is None or dep not in owner.param:
+                return True
+        elif _has_dynamic_spec(dep):
+            return True
+    return False
 
 
 class _LiveDependencyInfo(dict):
     """A shallow dict copy shares the view, while copying ``kw`` takes a snapshot."""
 
-    __slots__ = ('args',)
+    __slots__ = ('args', 'refs')
 
     def __init__(self, info, args, kw, watch, on_init, bound):
         self.args = args
+        self.refs = _FlatRefs(kw, bound)
         if args and any(hasattr(arg, '_dinfo') for arg in args):
             args = _FlatRefs({str(i): arg for i, arg in enumerate(args)}).values()
-        super().__init__(info, dependencies=args, kw=_FlatRefs(kw, bound), watch=watch, on_init=on_init)
+        super().__init__(info, dependencies=args, kw=self.refs, watch=watch, on_init=on_init)
 
-    @property
-    def refs(self):
-        return self['kw']._refs
 
 def _resolve_dep(reference, arg) -> list[Parameter]:
     if isinstance(arg, _pm.Parameter):

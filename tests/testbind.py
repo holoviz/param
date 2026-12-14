@@ -1,6 +1,11 @@
+import asyncio
 import operator
 
+import param
+import pytest
+
 from param import Callable, Integer, Number, Parameterized, String, bind
+from param.parameterized import resolve_ref, resolve_value
 
 def identity(*args, **kwargs):
     return args, kwargs
@@ -219,3 +224,90 @@ def test_bind_generator():
 
     for i, v in enumerate(bound_function()):
         assert v == (3 + i)
+
+
+def test_bind_method_dependency_view_follows_subobject():
+    class Parent(param.Parameterized):
+        sub = param.ClassSelector(class_=Parameters)
+
+        @param.depends('sub.integer')
+        def value(self):
+            return self.sub.integer
+
+    p = Parameters(integer=1)
+    parent = Parent(sub=p)
+    bound = bind(lambda value: value * 10, parent.value)
+    assert bound() == 10
+    assert isinstance(bound._dinfo, dict)
+    info = dict(bound._dinfo)
+    assert info.get('watch') is False
+    assert info.get('dependencies') == ()
+    kw = info['kw']
+    snapshot = dict(kw)
+    assert snapshot == {'__arg0_arg0': p.param.integer}
+    parent.sub = Parameters(integer=3)
+    assert bound() == 30
+    assert resolve_ref(bound) == [parent.sub.param.integer]
+    assert kw['__arg0_arg0'] is parent.sub.param.integer
+    assert snapshot['__arg0_arg0'] is p.param.integer
+
+
+def test_bind_nested_dependency_names():
+    p = Parameters()
+
+    @param.depends(p.param.integer, b=p.param.number)
+    def add(a, b):
+        return a + b
+
+    inner = bind(abs, p.param.integer)
+    bound = bind(identity, inner, add, x=inner, y=add, z=p.param.number)
+    kw = bound._dinfo['kw']
+    assert list(kw.items()) == [
+        ('__arg0_arg___arg0', p.param.integer), ('__arg1_arg0', p.param.integer),
+        ('__arg1_arg_b', p.param.number), ('__kwarg_x___arg0', p.param.integer),
+        ('__kwarg_y_arg0', p.param.integer), ('__kwarg_y_b', p.param.number), ('z', p.param.number),
+    ]
+    assert repr(kw) == repr(dict(kw))
+    with pytest.raises(TypeError):
+        kw['z'] = p.param.integer
+
+
+def test_bind_function_dependency_keeps_name():
+    p = Parameters(integer=1)
+    inner = bind(pow, p.param.integer)
+    outer = bind(inner, 2)
+    assert outer._dinfo['kw']['__fn'] is p.param.integer
+    assert resolve_value(outer) == 1
+
+
+def test_output_updates_live_dependency_info_in_place():
+    p = Parameters()
+    bound = bind(abs, p.param.integer)
+    info = bound._dinfo
+    output = param.output(value=param.Number)(bound)
+    assert output._dinfo is info
+    assert info['outputs'][0][0] == 'value'
+    assert info['kw']['__arg0'] is p.param.integer
+
+
+def test_bind_async_nested_reference_reads_value_when_coroutine_runs():
+    p = Parameters()
+    inner = bind(lambda a: a * 10, p.param.integer)
+
+    async def outer(x):
+        return x
+
+    bound = bind(outer, inner)
+    coro = resolve_value(bound)
+    p.integer = 2
+    assert asyncio.run(coro) == 20
+
+
+def test_bind_nested_reference_runs_once():
+    p = Parameters(integer=1)
+    calls = []
+    inner = bind(lambda a: calls.append(a) or a, p.param.integer)
+    outer = bind(abs, inner, watch=True)
+    assert resolve_value(outer) == 1
+    p.integer = 3
+    assert calls == [1, 3]

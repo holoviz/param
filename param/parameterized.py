@@ -297,7 +297,6 @@ def _notify_ref_changes(owner, name, ref_changed, settle_changed):
         _notify_async_ref_settle_change(owner, name)
 
 
-
 def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     """
     Evaluate a function after resolving its dependencies.
@@ -309,16 +308,20 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     args: tuple[t.Any, ...] = ()
     kwargs: dict[str, t.Any] = {}
     dinfo: dict[str, t.Any] = getattr(function, "_dinfo", {})
-    if isinstance(dinfo, _LiveDependencyInfo):
-        args = tuple(resolve_value(dep) for dep in dinfo.args)
-        # Async binds need the parameter values at scheduling time. The
-        # wrapper evaluates nested functions itself when it runs.
-        bound = hasattr(function, '__bound_function__')
-        kwargs = {key: resolve_value(dep) for key, dep in dinfo.refs.items()
-                  if not bound or isinstance(dep, Parameter)}
-    elif dinfo:
-        arg_deps = dinfo.get("dependencies", ())
-        kw_deps: dict[str, t.Any] = dinfo.get("kw", {})
+    if dinfo:
+        if isinstance(dinfo, _LiveDependencyInfo):
+            arg_deps, kw_deps = dinfo.args, dinfo.refs.raw
+            if get_method_owner(function) is None:
+                args = tuple(resolve_value(dep) for dep in arg_deps)
+                # Async binds capture Parameters now but evaluate nested functions when run.
+                bound = hasattr(function, '__bound_function__')
+                kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items()
+                          if not bound or isinstance(dep, Parameter)}
+                return function(*args, **kwargs)
+            # On methods only explicit Parameters are arguments, not references or names.
+        else:
+            arg_deps = dinfo.get("dependencies", ())
+            kw_deps = dinfo.get("kw", {})
         if kw_deps or any(isinstance(d, Parameter) for d in arg_deps):
             resolved_args: list[t.Any] = []
             for dep in arg_deps:
@@ -427,13 +430,14 @@ def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
     if hasattr(reference, '_dinfo'):
         dinfo = getattr(reference, '_dinfo', {})
         if isinstance(dinfo, _LiveDependencyInfo):
-            return [p for arg in dinfo.args for p in _resolve_dep(reference, arg)] + dinfo['kw'].parameters()
+            if not dinfo.args:
+                return dinfo.refs.parameters()
+            return [p for arg in dinfo.args for p in _resolve_dep(reference, arg)] + dinfo.refs.parameters()
         deps = chain(dinfo.get('dependencies', ()), dinfo.get('kw', {}).values())
         return [p for arg in deps for p in _resolve_dep(reference, arg)]
     elif isinstance(reference, Parameter):
         return [reference]
     return []
-
 
 
 class UndefinedType(enum.Enum):

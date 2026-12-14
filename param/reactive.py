@@ -3652,11 +3652,8 @@ class rx:
         """
         Return this node's override channel, creating it on first use.
 
-        The channel is the parameter a consumer watches to hear that this node's
-        inputs were overridden. A consumer resolves what it depends on once, when
-        it is created, so the channel is minted as soon as a node is consumed as
-        a reference (see ``_rx_transform``) rather than when an override is first
-        set. A node never consumed as a reference never allocates one.
+        Consumers subscribe before the first override, so ``_RxRefs`` includes
+        the channel when a consumer first reads the node's dependencies.
         """
         if self._override_channel is None:
             self._override_channel = Trigger(internal=True)
@@ -4749,7 +4746,7 @@ class _RxRefs(_FlatRefs):
     __slots__ = ()
 
     def parameters(self):
-        node = self._refs['__node']
+        node = self.raw['__node']
         return [*node._params, node._ensure_override_channel().param.value]
 
     def _dynamic(self):
@@ -4771,7 +4768,8 @@ def _rx_transform(obj):
             raise Skip
         return value
     binding = bind(resolve, process_failures=True)
-    t.cast('t.Any', binding)._dinfo['kw'] = _RxRefs({'__node': obj})
+    info = t.cast('t.Any', binding)._dinfo
+    info['kw'] = info.refs = _RxRefs({'__node': obj})
     obj._ref_binding = binding
     return binding
 

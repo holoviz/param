@@ -5,7 +5,7 @@ import asyncio
 import param
 import pytest
 
-from param.parameterized import _parse_dependency_spec
+from param.parameterized import _parse_dependency_spec, resolve_ref, resolve_value
 
 
 @pytest.fixture
@@ -1410,7 +1410,7 @@ def test_param_depends_on_undefined_attribute():
 
 
 class TestParamDependsReferences:
-    """``depends(watch=True)`` on an ``rx`` expression or a bound function."""
+    """``depends`` on an ``rx`` expression or a bound function."""
 
     @pytest.fixture
     def p(self):
@@ -1419,6 +1419,134 @@ class TestParamDependsReferences:
             b = param.Integer(2)
 
         return P()
+
+    def test_function_receives_reference_values(self, p):
+        expr = p.param.a.rx() + 1
+        double = param.bind(lambda b: 2 * b, p.param.b)
+
+        @param.depends(expr, y=double)
+        def add(x, y):
+            return x + y
+
+        assert resolve_value(add) == 6
+        assert list(add._dinfo['dependencies']) == resolve_ref(expr)
+        derived = param.rx(add)
+        assert derived.rx.value == 6
+        bound = param.bind(abs, add)
+        assert bound() == 6
+        p.a = 3
+        p.b = 4
+        assert resolve_value(bound) == derived.rx.value == 12
+        assert resolve_ref(bound) == [*resolve_ref(expr), p.param.b]
+        assert all(isinstance(dep, param.Parameter) for dep in add._dinfo['kw'].values())
+        assert list(bound._dinfo['kw'].values()) == resolve_ref(bound)
+
+    def test_reference_expansion_does_not_reuse_argument_names(self, p):
+        expr = p.param.a.rx() + 1
+
+        @param.depends(x=expr, y=p.param.b)
+        def add(x, y):
+            return x + y
+
+        kw = add._dinfo['kw']
+        assert kw['__kwarg_x'] is p.param.a
+        assert kw['y'] is p.param.b
+        assert 'x' not in kw
+        assert list(kw.values()) == resolve_ref(add)
+        assert resolve_value(add) == 4
+
+    def test_bound_dependency_uses_expanded_name(self, p):
+        @param.depends(x=param.bind(abs, p.param.a))
+        def f(x):
+            return x
+
+        assert list(f._dinfo['kw']) == ['__kwarg_x']
+
+    def test_string_specs_survive_next_to_references(self, p):
+        class Q(param.Parameterized):
+            a = param.Number(1)
+
+            @param.depends('a', p.param.b.rx() + 1)
+            def method(self):
+                return self.a
+
+        deps = list(Q.method._dinfo['dependencies'])
+        assert deps[0] == 'a'
+        assert p.param.b in deps
+
+    @pytest.mark.parametrize('method', ['value', 'outer'])
+    def test_dotted_method_reference_follows_subobject(self, p, method):
+        class Parent(param.Parameterized):
+            sub = param.ClassSelector(class_=type(p))
+
+            @param.depends('sub.a')
+            def value(self):
+                return self.sub.a
+
+            @param.depends('value')
+            def outer(self):
+                return self.value()
+
+        parent = Parent(sub=p)
+        ref = getattr(parent, method)
+        bound = param.bind(abs, ref)
+
+        @param.depends(x=ref)
+        def f(x):
+            return x
+
+        for fn in (f, bound):
+            assert list(fn._dinfo['kw'].values()) == [p.param.a]
+        parent.sub = type(p)(a=3)
+        for fn in (f, bound):
+            assert list(fn._dinfo['kw'].values()) == [parent.sub.param.a]
+            assert resolve_ref(fn) == [parent.sub.param.a]
+
+    @pytest.mark.parametrize('method', ['expression', 'mixed', 'keyword', 'positional'])
+    def test_method_reference_dependencies_are_not_arguments(self, p, method):
+        expr = p.param.a.rx() + 1
+        bound = param.bind(abs, p.param.b)
+
+        class Q(param.Parameterized):
+            c = param.Integer(3)
+
+            @param.depends(expr)
+            def expression(self):
+                return expr.rx.value
+
+            @param.depends('c', expr)
+            def mixed(self):
+                return self.c + expr.rx.value
+
+            @param.depends(x=bound)
+            def keyword(self):
+                return bound()
+
+            @param.depends('c', bound)
+            def positional(self):
+                return self.c + bound()
+
+        ref = getattr(Q(), method)
+        assert resolve_value(ref) == ref()
+        assert param.bind(abs, ref)() == ref()
+        assert param.rx(ref).rx.value == ref()
+
+    def test_method_still_receives_parameter_arguments(self, p):
+        class Q(param.Parameterized):
+            @param.depends(p.param.a, p.param.b.rx() + 1, b=p.param.b)
+            def method(self, a, b):
+                return a + b
+
+        assert resolve_value(Q().method) == 3
+
+    def test_copying_keyword_view_does_not_replace_raw_references(self, p):
+        @param.depends(x=p.param.a.rx() + 1)
+        def f(x):
+            return x
+
+        f._dinfo['kw'] = dict(f._dinfo['kw'])
+        assert resolve_value(f) == 2
+        assert p.param.a in resolve_ref(f)
 
     def test_function_on_rx_positional(self, p):
         expr = p.param.a.rx() + p.param.b
@@ -1447,6 +1575,8 @@ class TestParamDependsReferences:
         bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
         calls = []
 
+        # Keyword, since a bound function passed first is taken as the
+        # function being decorated in `depends(func, *deps)`.
         @param.depends(x=bound, watch=True)
         def fn(x):
             calls.append(x)

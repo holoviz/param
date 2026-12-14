@@ -112,7 +112,7 @@ class CustomParameter(Parameter):
 
 ```
 
-Until a `Parameter` is bound to a class, unset attributes fall back to `_slot_defaults`. Reading an attribute leaves it free to inherit a value from a parent class:
+If you omit an attribute, its slot stays empty until the `Parameter` is bound to a class, so it can inherit a value from a parent class. Until then, reading the attribute returns its value from `_slot_defaults`:
 
 ```python
 print(CustomParameter(some_attribute=0).some_attribute)

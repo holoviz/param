@@ -229,12 +229,49 @@ def transform_reference(arg):
         arg = transform(arg)
     return arg
 
-def _register_weak_listener(store: set, callback: Callable[..., t.Any]) -> None:
-    ref_type = weakref.WeakMethod if inspect.ismethod(callback) else weakref.ref
-    store.add(ref_type(callback, store.discard))
+def _register_weak_listener(
+    store: set | dict, callback: Callable[..., t.Any], strong: bool = False
+) -> t.Any:
+    """
+    Add ``callback`` to ``store``, holding bound methods weakly so a listener
+    never keeps its owner alive; other callables are held weakly too unless
+    ``strong``. Dead entries remove themselves.
 
-def _notify_weak_listeners(store: set | None, *args: t.Any) -> None:
+    A ``dict`` store keeps insertion order and keys each registration by a
+    fresh token, returned so it can be passed to `_unregister_weak_listener`.
+    """
+    token = object()
+    if isinstance(store, dict):
+        discard: Callable[..., t.Any] = lambda _: store.pop(token, None)
+    else:
+        discard = store.discard
+    ref: Callable[[], t.Any]
+    if inspect.ismethod(callback):
+        ref = weakref.WeakMethod(callback, discard)
+    elif strong:
+        ref = lambda: callback
+    else:
+        ref = weakref.ref(callback, discard)
+    if isinstance(store, dict):
+        store[token] = ref
+        return token
+    store.add(ref)
+    return ref
+
+def _unregister_weak_listener(store: set | dict | None, token: t.Any) -> None:
+    if isinstance(store, dict):
+        store.pop(token, None)
+    elif store is not None:
+        store.discard(token)
+
+def _notify_weak_listeners(store: set | dict | None, *args: t.Any) -> None:
     if not store:
+        return
+    if isinstance(store, dict):
+        for token, ref in tuple(store.items()):
+            # Skip a listener unregistered by an earlier one in this pass.
+            if token in store and (callback := ref()) is not None:
+                callback(*args)
         return
     for ref in tuple(store):
         callback = ref()

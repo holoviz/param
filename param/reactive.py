@@ -116,8 +116,8 @@ from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
-    _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence, _param_batch,
+    _register_weak_listener, _unregister_weak_listener, _warn_bare_async_ref, _ref_epoch,
+    _watch_async_ref_settle_change, _watch_ref_change, _WeakInvalidator, _is_batched, _watcher_precedence, _param_batch,
     Event as _Event,
 )
 from .parameters import Boolean, Event, String
@@ -191,27 +191,18 @@ class RedefineHandle:
     .. versionadded:: 2.5.0
     """
 
-    __slots__ = ('_callback', '_node', '__weakref__')
+    __slots__ = ('_node', '_token', '__weakref__')
 
-    def __init__(self, node: 'rx', callback: Callable[['rx'], t.Any]):
+    def __init__(self, node: 'rx', token: t.Any):
         self._node: weakref.ref | None = weakref.ref(node)
-        # A strong ref to a bound method would keep its owner (often a
-        # widget or plot holding the node) alive for the node's lifetime.
-        self._callback: Callable[[], Callable[['rx'], t.Any] | None]
-        if inspect.ismethod(callback):
-            self._callback = weakref.WeakMethod(callback)
-        else:
-            self._callback = lambda: callback
+        self._token = token
 
     def unregister(self) -> None:
         """Stop calling the callback on structure changes."""
         node = self._node() if self._node is not None else None
         self._node = None
-        if node is not None and node._redefine_handles:
-            try:
-                node._redefine_handles.remove(self)
-            except ValueError:
-                pass
+        if node is not None:
+            _unregister_weak_listener(node._redefine_handles, self._token)
 
 
 class _HeldValue:
@@ -751,11 +742,12 @@ class reactive_ops:
         .. versionadded:: 2.5.0
         """
         node = self._as_rx()
-        handle = RedefineHandle(node, callback)
         if node._redefine_handles is None:
-            node._redefine_handles = []
-        node._redefine_handles.append(handle)
-        return handle
+            node._redefine_handles = {}
+        # A strong ref to a bound method would keep its owner (often a
+        # widget or plot holding the node) alive for the node's lifetime.
+        token = _register_weak_listener(node._redefine_handles, callback, strong=True)
+        return RedefineHandle(node, token)
 
     @property
     def label(self) -> str | None:
@@ -2995,7 +2987,7 @@ class rx:
     # Watchers registered through `.rx.watch()`; a reader like `_readers`.
     _watchers: list[Watcher] | None = None
 
-    _redefine_handles: list[RedefineHandle] | None = None
+    _redefine_handles: dict[object, Callable[[], t.Any]] | None = None
 
     _disposed: bool = False
 
@@ -3923,12 +3915,7 @@ class rx:
                 node._fire_redefine()
 
     def _fire_redefine(self) -> None:
-        for handle in tuple(self._redefine_handles or ()):
-            callback = handle._callback()
-            if callback is None:
-                handle.unregister()
-            elif handle._node is not None:
-                callback(self)
+        _notify_weak_listeners(self._redefine_handles, self)
 
     def _notify_graph_change(self) -> None:
         """Notify targets registered through `_watch_graph_change`."""

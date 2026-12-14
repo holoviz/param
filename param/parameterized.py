@@ -83,8 +83,6 @@ from ._utils import (
     ParamFutureWarning as _ParamFutureWarning,
     ParamPendingDeprecationWarning as _ParamPendingDeprecationWarning,
     Skip,
-    _WeakMethodCall,
-    _drop_weak_watchers,
     _find_stack_level,
     _in_ipython,
     _is_auto_name,
@@ -97,6 +95,7 @@ from ._utils import (
     descendents,  # noqa: F401
     gen_types,
 )
+from ._watchers import _WeakMethodCall, _drop_weak_watchers
 
 _IS_PYPY = sys.implementation.name == "pypy"
 

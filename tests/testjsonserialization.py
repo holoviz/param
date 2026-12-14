@@ -690,3 +690,42 @@ def test_schema_properties_only_describes_recursive_reference_as_object():
     inner = props['me']['anyOf'][0]
     assert inner['properties']['me']['anyOf'][0] == {'type': 'object'}
     assert '$defs' in Rec.param.schema(properties_only=False)
+
+
+class _PropsReg(param.Parameterized):
+    x = param.Integer(1)
+
+
+class _PropsRegSub(_PropsReg):
+    y = param.Integer(2)
+
+
+def _props_cases():
+    yield _PropsOuter, {}
+    yield _PropsOuter, {'mode': 'dict', 'safe': False}
+    yield _PropsReg, {'mode': 'dict', 'registry': {'a': _PropsReg, 'b': _PropsRegSub}}
+    yield _PropsRegSub(), {'mode': 'dict', 'registry': {'a': _PropsReg, 'b': _PropsRegSub}}
+
+
+@pytest.mark.parametrize('target, kwargs', list(_props_cases()))
+def test_schema_properties_only_entries_are_valid_and_accept_serialized_values(target, kwargs):
+    jsonschema = pytest.importorskip('jsonschema')
+    props = target.param.schema(**kwargs)
+    assert props
+    obj = target() if isinstance(target, type) else target
+    if kwargs.get('mode') == 'dict':
+        data = obj.param.to_dict(safe=kwargs.get('safe', True), registry=kwargs.get('registry'))
+    else:
+        data = json.loads(obj.param.serialize_parameters())
+    for name, sub in props.items():
+        jsonschema.Draft202012Validator.check_schema(sub)
+        if name in data:
+            jsonschema.Draft202012Validator(sub).validate(data[name])
+
+
+def test_schema_properties_only_registered_class_describes_its_own_form():
+    reg = {'a': _PropsReg, 'b': _PropsRegSub}
+    props = _PropsReg.param.schema(mode='dict', registry=reg)
+    document = _PropsReg.param.schema(mode='dict', registry=reg, properties_only=False)
+    own = next(b for b in document['anyOf'] if 'properties' in b)
+    assert props == own['properties']

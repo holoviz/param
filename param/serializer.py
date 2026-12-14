@@ -302,7 +302,15 @@ def _schema_properties(schema: dict[str, t.Any]) -> dict[str, t.Any]:
             return [inline(v, seen) for v in node]
         return node
 
-    return {name: inline(sub, ()) for name, sub in schema.get('properties', {}).items()}
+    properties = schema.get('properties')
+    if properties is None:
+        # A class in a registry dispatches at the root (`anyOf` of its own
+        # untagged form and the tagged subclasses); describe its own form.
+        properties = next(
+            (b['properties'] for b in schema.get('anyOf', ()) if isinstance(b, dict) and 'properties' in b),
+            {},
+        )
+    return {name: inline(sub, ()) for name, sub in properties.items()}
 
 
 def _json_encodable(value: t.Any) -> bool:

@@ -17,6 +17,7 @@ Parameters and Parameterized classes.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import datetime as dt
 import enum
@@ -593,6 +594,8 @@ class Dynamic(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -834,6 +837,8 @@ class Number(Dynamic[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -1078,6 +1083,8 @@ class Integer(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -1160,6 +1167,8 @@ class Magnitude(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1183,6 +1192,10 @@ class Magnitude(Number[_T]):
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
         )
+
+
+_ISO_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_ISO_DATETIME_RE = re.compile(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}')
 
 
 class Date(Number[_T]):
@@ -1210,6 +1223,8 @@ class Date(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             bounds: tuple[t.Any | None, t.Any | None] | None = None,
             softbounds: tuple[t.Any | None, t.Any | None] | None = None,
             inclusive_bounds: tuple[bool, bool] = (True, True),
@@ -1285,6 +1300,36 @@ class Date(Number[_T]):
             return None
         return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
 
+    @classmethod
+    def to_iso(cls, value: t.Any) -> str | None:
+        """Return an ISO-8601 string, keeping the date/datetime kind and any UTC offset."""
+        if value is None:
+            return None
+        if not isinstance(value, (dt.datetime, dt.date)):  # i.e np.datetime64
+            value = value.astype(dt.datetime)
+            if isinstance(value, int):  # datetime64[ns] converts to integer nanoseconds
+                value = dt.datetime.fromtimestamp(value / 1e9, tz=dt.timezone.utc).replace(tzinfo=None)
+        return value.isoformat()
+
+    @classmethod
+    def from_iso(cls, value: t.Any) -> dt.date | dt.datetime:
+        """Parse an extended ISO-8601 date or datetime string; date objects pass through."""
+        if isinstance(value, dt.date):
+            return value
+        if not isinstance(value, str):
+            raise TypeError(f'Expected an ISO-8601 date/datetime string, got {type(value).__name__}.')
+        # fromisoformat also accepts the compact and week forms on Python 3.11+.
+        if _ISO_DATE_RE.fullmatch(value):
+            return CalendarDate.from_iso(value)
+        if not _ISO_DATETIME_RE.match(value):
+            raise ValueError(
+                f'Invalid ISO-8601 datetime {value!r}: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS...].'
+            )
+        try:
+            return dt.datetime.fromisoformat(value)
+        except ValueError as e:
+            raise ValueError(f'Invalid ISO-8601 datetime {value!r}: {e}') from e
+
 
 class CalendarDate(Number[_T]):
     """Parameter specifically allowing dates (not datetimes)."""
@@ -1311,6 +1356,8 @@ class CalendarDate(Number[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             bounds: tuple[dt.date | None, dt.date | None] | None = None,
             softbounds: tuple[dt.date | None, dt.date | None] | None = None,
             inclusive_bounds: tuple[bool, bool] = (True, True),
@@ -1375,6 +1422,24 @@ class CalendarDate(Number[_T]):
             return None
         return dt.datetime.strptime(value, "%Y-%m-%d").date()
 
+    @classmethod
+    def to_iso(cls, value: dt.date | None) -> str | None:
+        return None if value is None else value.isoformat()
+
+    @classmethod
+    def from_iso(cls, value: t.Any) -> dt.date:
+        """Parse an extended ISO-8601 date string; date objects pass through."""
+        if type(value) is dt.date:
+            return value
+        if not isinstance(value, str):
+            raise TypeError(f'Expected an ISO-8601 date string (YYYY-MM-DD), got {type(value).__name__}.')
+        if not _ISO_DATE_RE.fullmatch(value):
+            raise ValueError(f'Invalid ISO-8601 date {value!r}: expected YYYY-MM-DD.')
+        try:
+            return dt.date.fromisoformat(value)
+        except ValueError as e:
+            raise ValueError(f'Invalid ISO-8601 date {value!r}: {e}') from e
+
 #-----------------------------------------------------------------------------
 # Boolean
 #-----------------------------------------------------------------------------
@@ -1404,6 +1469,8 @@ class Boolean(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1563,6 +1630,8 @@ class Tuple(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1688,6 +1757,8 @@ class NumericTuple(Tuple[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1774,6 +1845,8 @@ class XYCoordinates(NumericTuple[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1855,6 +1928,8 @@ class Range(NumericTuple[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -1996,6 +2071,8 @@ class DateRange(Range[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -2119,6 +2196,8 @@ class CalendarDateRange(Range[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
             set_hook: t.Callable[..., t.Any] | None = None,
         ) -> None:
             ...
@@ -2215,6 +2294,8 @@ class Callable(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -2275,6 +2356,8 @@ class Action(Callable[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -2604,6 +2687,11 @@ class _SignatureSelector(Parameter[_T]):
         return defaults
 
 
+
+# Set while the safe dict loader assigns values, so open selectors do not add
+# untrusted values to the options every instance shares.
+_FROZEN_OPTIONS: contextvars.ContextVar[bool] = contextvars.ContextVar('_FROZEN_OPTIONS', default=False)
+
 class Selector(SelectorBase, _SignatureSelector[_T]):
     """
     Parameter whose value must be one object from a list of possible objects.
@@ -2762,6 +2850,11 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         Subclasses can override if they support multiple items on a list,
         to check each item instead.
         """
+        # The options are shared by every instance and exposed through
+        # get_range() and schemas, so a secret value, or one set while loading
+        # untrusted input, is never added to them.
+        if self.secret or _FROZEN_OPTIONS.get():
+            return
         if val not in self.objects:
             self._objects.append(val)
 
@@ -2821,6 +2914,8 @@ class FileSelector(Selector[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3032,6 +3127,8 @@ class ClassSelector(SelectorBase[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3266,6 +3363,8 @@ class Dict(ClassSelector[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3324,6 +3423,8 @@ class Array(ClassSelector["AT"]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3440,6 +3541,8 @@ class DataFrame(ClassSelector["DF"]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3632,6 +3735,8 @@ class DataFrameLike(ClassSelector[t.Any]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3852,6 +3957,8 @@ class Series(ClassSelector["ST"]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -3954,6 +4061,8 @@ class List(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4211,6 +4320,8 @@ class Path(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4332,6 +4443,8 @@ class Filename(Path[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4407,6 +4520,8 @@ class Foldername(Path[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4516,6 +4631,8 @@ class Color(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4619,6 +4736,8 @@ class Bytes(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: t.Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 

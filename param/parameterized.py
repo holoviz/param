@@ -58,6 +58,8 @@ if t.TYPE_CHECKING:
         nested_refs: bool
         default_factory: t.Callable[[], t.Any] | None
         metadata: dict[str, t.Any] | None
+        serializable: bool
+        secret: bool
 
     class _StringInitKwargs(_ParameterKwargs, total=False):
         regex: str | re.Pattern[str] | None
@@ -1921,7 +1923,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                  'precedence', 'instantiate', 'constant', 'readonly',
                  'pickle_default_value', 'allow_None', 'per_instance',
                  'watchers', 'owner', 'allow_refs', 'nested_refs', '_label',
-                 'metadata',]
+                 'metadata', 'serializable', 'secret',]
 
     # Note: When initially created, a Parameter does not know which
     # Parameterized class owns it, nor does it know its names
@@ -1929,13 +1931,16 @@ class Parameter(_ParameterBase, t.Generic[_T]):
     # class is created, owner, and name are
     # set.
 
-    _serializers = {'json': serializer.JSONSerialization}
+    _serializers = {
+        'json': serializer.JSONSerialization,
+        'dict': serializer.DictSerialization,
+    }
 
     _slot_defaults: dict[str, t.Any] = dict(
         default=None, precedence=None, doc=None, _label=None, instantiate=False,
         constant=False, readonly=False, pickle_default_value=True, allow_None=False,
         per_instance=True, allow_refs=False, nested_refs=False, default_factory=None,
-        metadata=None,
+        metadata=None, serializable=True, secret=False,
     )
 
     # Parameters can be updated during Parameterized class creation when they
@@ -1944,7 +1949,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
     # in this list do not have to trigger such re-validation.
     _non_validated_slots = ['_label', 'doc', 'name', 'precedence',
                             'constant', 'pickle_default_value',
-                            'watchers', 'owner', 'metadata']
+                            'watchers', 'owner', 'metadata',
+                            'serializable', 'secret']
 
     allow_refs: bool
     nested_refs: bool
@@ -1960,6 +1966,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
     per_instance: bool
     default_factory: Callable[[], t.Any] | None
     name: str | None
+    serializable: bool
+    secret: bool
 
     if t.TYPE_CHECKING:
         @t.overload
@@ -1980,6 +1988,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             nested_refs: bool = False,
             default_factory: Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None: ...
 
         @t.overload
@@ -2000,6 +2010,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             nested_refs: bool = False,
             default_factory: Callable[[], t.Any] | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None: ...
 
     def __init__(
@@ -2019,6 +2031,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         nested_refs: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         default_factory: Callable[[], t.Any] | None = t.cast("Callable[[], t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
         metadata: dict[str, t.Any] | None = t.cast("dict[str, t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        serializable: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        secret: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
     ):
         """
         Initialize a new :class:`Parameter` object with the specified attributes.
@@ -2107,6 +2121,27 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             third-party libraries to extend Param. Default is ``None``.
 
             .. versionadded:: 2.3.0
+        serializable : bool, optional
+            Whether this parameter participates in dict-native serialization
+            (``to_dict`` / ``from_dict``), safe JSON Schema generation
+            (``schema(mode='dict')``) and ``serialize_parameters()`` without an
+            explicit ``subset``. Set to ``False`` on runtime or internal
+            state parameters (such as data ports or caches) so they opt out
+            declaratively. Default is ``True``.
+
+            .. versionadded:: 2.6.0
+        secret : bool, optional
+            Whether this parameter holds sensitive data (such as API keys or
+            passwords). Secret values are redacted to ``'***'`` by
+            ``to_dict()`` (unless a ``secret_handler`` is given) and by the
+            JSON ``serialize_parameters()`` / ``serialize_value()``; a
+            ``'***'`` fed back to ``from_dict()`` keeps the current value.
+            Secret parameters emit ``writeOnly: true`` and no ``default`` in
+            dict-mode JSON Schemas, validation errors never include their
+            value, and a ``Selector`` with ``check_on_set=False`` does not add
+            a secret value to its options. Default is ``False``.
+
+            .. versionadded:: 2.6.0
 
         Examples
         --------
@@ -2178,6 +2213,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         object.__setattr__(self, 'pickle_default_value', pickle_default_value)
         object.__setattr__(self, 'allow_None', allow_none_value)
         object.__setattr__(self, 'metadata', metadata)
+        object.__setattr__(self, 'serializable', serializable)
+        object.__setattr__(self, 'secret', secret)
         object.__setattr__(self, 'watchers', {})
         object.__setattr__(self, 'per_instance', per_instance)
 
@@ -2198,11 +2235,11 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         mode: str = 'json',
     ) -> dict[str, t.Any]:
         """
-        Generate a schema for the parameters of the :class:`Parameterized` object.
+        Generate a Draft 2020-12 JSON Schema for the values of this parameter.
 
-        This method returns a schema representation of the object's parameters,
-        including metadata such as types, default values, and documentation.
-        The schema format is determined by the specified serialization mode.
+        The schema includes the parameter's constraints and metadata such as
+        its default value, label and documentation, as produced by the
+        serializer registered for ``mode``.
 
         Parameters
         ----------
@@ -2233,7 +2270,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         Get the schema in JSON format:
 
         >>> instance.param.a.schema()
-        {'type': 'number', 'minimum': 0, 'maximum': 10}
+        {'type': 'number', 'minimum': 0, 'maximum': 10, 'title': 'A', 'description': 'A numeric parameter.', 'default': 1}
         """
         if mode not in  self._serializers:
             raise KeyError(f'Mode {mode!r} not in available serialization formats {list(self._serializers.keys())!r}')
@@ -2689,6 +2726,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         # set values of __slots__ (instead of in non-existent __dict__)
         for k, v in state.items():
             setattr(self, k, v)
+        if 'serializable' not in state:
+            setattr(self, 'serializable', self._slot_defaults.get('serializable', True))
+        if 'secret' not in state:
+            setattr(self, 'secret', self._slot_defaults.get('secret', False))
 
 
 
@@ -2763,6 +2804,8 @@ class String(Parameter[_T]):
             nested_refs: bool = False,
             default_factory: Callable | None = None,
             metadata: dict[str, t.Any] | None = None,
+            serializable: bool = True,
+            secret: bool = False,
         ) -> None:
             ...
 
@@ -4182,10 +4225,18 @@ class Parameters:
         ----------
         subset : iterable of str, optional
             An iterable of parameter names to serialize. If ``None``, all
-            parameters will be serialized. Default is ``None``.
+            parameters with ``serializable=True`` will be serialized. Default
+            is ``None``.
         mode : str, optional
-            The serialization format. By default, only ``'json'`` is supported.
-            Default is ``'json'``.
+            The serialization format: ``'json'`` (returns a JSON string) or
+            ``'dict'`` (returns a plain Python dict via
+            :class:`~param.serializer.DictSerialization` with ``safe=True``;
+            use :meth:`to_dict` for ``registry``, ``exclude_defaults``, or
+            ``secret_handler``). Both modes share the same conversion: the
+            JSON mode is the dict mode with ``safe=False``, keeping the legacy
+            ``Date``/``DateRange`` string format. Parameters with
+            ``secret=True`` are redacted to ``'***'`` and auto-generated
+            instance names are omitted in both modes. Default is ``'json'``.
 
         Returns
         -------
@@ -4215,7 +4266,7 @@ class Parameters:
 
         >>> serialized_data = p.param.serialize_parameters()
         >>> serialized_data
-        '{"name": "P00002", "a": 1, "b": "hello"}'
+        '{"a": 1, "b": "hello"}'
         """
         if mode not in Parameter._serializers:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')
@@ -4235,7 +4286,13 @@ class Parameters:
         pname : str
             The name of the parameter whose value is to be serialized.
         mode : str, optional
-            The serialization format to use. By default, only ``'json'`` is supported.
+            The serialization format to use: ``'json'`` (returns a JSON string)
+            or ``'dict'`` (returns a native Python primitive/container via
+            :class:`~param.serializer.DictSerialization` with ``safe=True``;
+            use :meth:`to_dict` for ``registry`` or ``secret_handler``).
+            Parameters with ``serializable=False`` are rejected with
+            :class:`~param.serializer.UnserializableException`, and
+            ``secret=True`` values are redacted to ``'***'`` in both modes.
             Default is ``'json'``.
 
         Returns
@@ -4282,14 +4339,22 @@ class Parameters:
 
         Parameters
         ----------
-        serialization : str
-            The serialized parameter data.
+        serialization : str or Mapping[str, Any]
+            The serialized parameter data: a JSON string for ``mode='json'``,
+            or a plain mapping for ``mode='dict'``.
         subset : iterable of str, optional
             An iterable of parameter names to deserialize. If ``None``, all
-            parameters will be deserialized. Default is ``None``.
+            serializable parameters will be deserialized. Default is ``None``.
         mode : str, optional
-            The serialization format. By default, only ``'json'`` is supported.
-            Default is ``'json'``.
+            The serialization format: ``'json'`` or ``'dict'``. In ``'dict'``
+            mode, values are validated safely without mutating the object and
+            without nested registry dispatch; use :meth:`from_dict` when you
+            need a ``registry``, ``unknown`` policy, or ``secret_resolver``.
+            The ``'json'`` mode validates with ``safe=False`` and skips keys
+            outside an explicit ``subset``. Redacted ``'***'`` values for
+            ``secret=True`` parameters are skipped from the returned dict in
+            both modes so applying the result does not overwrite a live
+            credential. Default is ``'json'``.
 
         Returns
         -------
@@ -4300,6 +4365,9 @@ class Parameters:
         ------
         ValueError
             If the specified serialization mode is not supported.
+        ValidationError
+            If any field is invalid, listing every invalid field; no value
+            is returned for the valid ones.
 
         References
         ----------
@@ -4338,10 +4406,16 @@ class Parameters:
         pname : str
             The name of the parameter whose value is to be deserialized.
         value : Any
-            The serialized value to be deserialized.
+            The serialized value to be deserialized: a JSON string for
+            ``mode='json'``, or a native Python value for ``mode='dict'``.
         mode : str, optional
-            The deserialization format to use. By default, only ``'json'`` is supported.
-            Default is ``'json'``.
+            The deserialization format to use: ``'json'`` or ``'dict'``.
+            In ``'dict'`` mode, validation runs safely without nested registry
+            support; use :meth:`from_dict` for registry dispatch or
+            ``secret_resolver``. Parameters marked ``serializable=False`` and
+            redacted ``'***'`` values for ``secret=True`` parameters are
+            rejected in both modes because there is no meaningful value to
+            deserialize. Default is ``'json'``.
 
         Returns
         -------
@@ -4379,25 +4453,217 @@ class Parameters:
         serializer = Parameter._serializers[mode]
         return serializer.deserialize_parameter_value(self_or_cls, pname, value)
 
-    def schema(self_, safe: bool = False, subset: Iterable[str] | None = None, mode: str = 'json'):
+    def to_dict(
+        self_,
+        *,
+        safe: bool = True,
+        subset: Iterable[str] | None = None,
+        exclude_defaults: bool = False,
+        registry: Mapping[str, type[Parameterized]] | None = None,
+        type_key: str = 'type',
+        secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None = None,
+        include_preserved: bool = True,
+    ) -> dict[str, t.Any]:
         """
-        Generate a schema for the parameters on this :class:`Parameterized` object.
-
-        This method provides a schema representation of the parameters on a
-        Parameterized object, including their metadata, using the specified
-        serialization mode.
+        Serialize this :class:`Parameterized` object's parameters to a plain
+        Python dictionary of native primitives, lists, and dicts.
 
         Parameters
         ----------
         safe : bool, optional
-            If ``True``, the schema will only include parameters marked as safe for
-            serialization. Default is ``False``.
+            When ``True`` (the default), allow only Param's built-in safe
+            primitive/container parameter types (refusing ``DataFrame``,
+            ``Array``, ``Callable``, ``Event``, ``Action``, ``Path``, ``rx``,
+            arbitrary ``ClassSelector``, and custom ``Parameter`` subclasses
+            unless marked ``serializable=False``), reject non-finite floats,
+            and resolve nested ``Parameterized`` objects strictly via
+            ``registry``. Default is ``True``.
+        subset : Iterable[str], optional
+            An iterable of parameter names to serialize. If ``None``, all
+            parameters with ``serializable=True`` are included. Default is ``None``.
+        exclude_defaults : bool, optional
+            If ``True``, omit parameters whose current value equals their
+            default. Auto-generated instance names (``'P00002'``) are always
+            omitted. Default is ``False``.
+        registry : Mapping[str, type[Parameterized]], optional
+            Explicit closed mapping from string type tags to allowed nested
+            :class:`Parameterized` subclasses. Default is ``None``.
+        type_key : str, optional
+            Key name used for the registry type discriminator on nested
+            :class:`Parameterized` dicts. Default is ``'type'``.
+        secret_handler : callable, optional
+            Hook called as ``secret_handler(name, value, parameter)`` for
+            parameters with ``secret=True``. May return a secret reference
+            (e.g. ``"${API_KEY}"``) or :data:`param.Skip` to omit the field.
+            If ``None``, non-``None`` secret values are redacted to ``'***'``.
+        include_preserved : bool, optional
+            If ``True``, re-emit unknown keys preserved by a prior
+            ``from_dict(..., unknown='preserve')`` call. Default is ``True``.
+
+        Returns
+        -------
+        dict[str, Any]
+            A dictionary of serialized parameter values.
+        """
+        return serializer.DictSerialization.to_dict(
+            self_.self_or_cls,
+            safe=safe,
+            subset=subset,
+            exclude_defaults=exclude_defaults,
+            registry=registry,
+            type_key=type_key,
+            secret_handler=secret_handler,
+            include_preserved=include_preserved,
+        )
+
+    def from_dict(
+        self_,
+        data: Mapping[str, t.Any],
+        *,
+        safe: bool = True,
+        subset: Iterable[str] | None = None,
+        registry: Mapping[str, type[Parameterized]] | None = None,
+        type_key: str = 'type',
+        unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
+        secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None = None,
+    ) -> t.Any:
+        """
+        Deserialize a plain Python dictionary into a :class:`Parameterized`
+        instance (when called on a class) or update an existing instance in
+        place (when called on an instance).
+
+        Validates every field and raises an aggregated
+        :class:`param.ValidationError` listing all per-field paths and reasons
+        if any field is invalid.
+
+        Parameters
+        ----------
+        data : Mapping[str, Any]
+            Plain dictionary of parameter values (e.g. loaded from YAML or JSON).
+        safe : bool, optional
+            When ``True`` (the default), prevent Param's built-in unsafe
+            coercions (such as ``DataFrame`` and ``Array`` loading paths or
+            URLs), perform no arbitrary imports or class instantiation, allow
+            only built-in safe parameter types (refusing unsafe types and
+            custom ``Parameter`` subclasses unless marked
+            ``serializable=False``), reject non-finite floats, and resolve
+            nested :class:`Parameterized` configs strictly through
+            ``registry``. Note that the target class, registered
+            implementations, constructors, ``default_factory`` callables,
+            watchers, and ``secret_resolver`` hooks are application code and
+            must be trusted and audited by the caller. ``safe=False``
+            re-enables the legacy ``Parameter.deserialize`` path for trusted
+            data only. Default is ``True``.
+        subset : Iterable[str], optional
+            Restrict accepted parameter names to this subset. Default is ``None``.
+        registry : Mapping[str, type[Parameterized]], optional
+            Explicit closed mapping from string type tags to allowed
+            :class:`Parameterized` subclasses. Default is ``None``.
+        type_key : str, optional
+            Key name used for the registry type discriminator. Default is ``'type'``.
+        unknown : {'error', 'ignore', 'preserve'}, optional
+            Policy for keys in ``data`` that do not correspond to serializable
+            parameters: ``'error'`` (default) reports them in
+            :class:`~param.ValidationError`; ``'ignore'`` discards them;
+            ``'preserve'`` stores them on the instance so ``to_dict()``
+            re-emits them unchanged.
+        secret_resolver : callable, optional
+            Hook called as ``secret_resolver(name, value, parameter)`` for
+            ``secret=True`` parameters present in ``data`` before validation.
+            A secret value that is (or resolves to) the ``'***'`` redaction
+            marker emitted by ``to_dict()`` is skipped, so the current value
+            (or the default) is kept.
+
+        Returns
+        -------
+        Parameterized
+            The newly constructed instance (when called on a class) or the
+            updated instance (when called on an instance).
+
+        Raises
+        ------
+        ValidationError
+            If any field is invalid, nothing is constructed or modified. If
+            every field is valid but the constructor or the update itself
+            fails (for example in a watcher) with a ``ValueError``, a
+            ``TypeError`` or any failure involving a secret, the error has
+            code ``'apply_error'``; other exceptions are re-raised. In both
+            cases the instance's previous parameter values,
+            reference bindings and ``constant``/``readonly`` settings are
+            restored without notifying watchers again. Values that still
+            cannot be restored are named in the error; side effects of
+            watchers that already ran are not undone.
+        UnsafeserializableException
+            If ``safe=True`` and the class has a ``serializable=True``
+            parameter of an unsafe type. Raised before any field is checked.
+        """
+        return serializer.DictSerialization.from_dict(
+            self_.self_or_cls,
+            data,
+            safe=safe,
+            subset=subset,
+            registry=registry,
+            type_key=type_key,
+            unknown=unknown,
+            secret_resolver=secret_resolver,
+        )
+
+    def schema(
+        self_,
+        safe: bool | None = None,
+        subset: Iterable[str] | None = None,
+        mode: str = 'json',
+        *,
+        registry: Mapping[str, type[Parameterized]] | None = None,
+        type_key: str = 'type',
+        unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
+        properties_only: bool = True,
+    ) -> dict[str, t.Any]:
+        """
+        Generate a Draft 2020-12 JSON Schema for the parameters on this :class:`Parameterized` object.
+
+        The schema describes the serializable parameters as accepted by
+        :meth:`deserialize_parameters` and :meth:`from_dict` and produced by
+        :meth:`serialize_parameters` and :meth:`to_dict`: ``anyOf`` for
+        nullable parameters, bounds, ``enum``, ``items``, nested
+        ``properties``/``required``, ``default``, ``title``, ``description``,
+        ``readOnly`` and ``writeOnly`` for ``secret=True`` parameters.
+
+        ``mode='json'`` (the default) gives defaults in the JSON wire format
+        and does not refuse unsafe parameters unless ``safe=True``;
+        ``mode='dict'`` refuses them by default and accepts a ``registry``
+        of nested :class:`Parameterized` classes.
+
+        .. versionchanged:: 2.6.0
+           The per-parameter schemas follow Draft 2020-12, and
+           ``properties_only=False`` returns the full JSON Schema document.
+
+        Parameters
+        ----------
+        safe : bool, optional
+            If ``True``, refuse parameters whose values are not guaranteed to
+            be safely serializable. Default is ``False`` for ``mode='json'``
+            and ``True`` for ``mode='dict'``.
         subset : Iterable[str], optional
             An iterable of parameter names to include in the schema. If None, all
             parameters will be included. Default is ``None``.
         mode : str, optional
-            The serialization format to use. By default, only ``'json'`` is supported.
+            The serialization format to use (``'json'`` or ``'dict'``).
             Default is ``'json'``.
+        registry : Mapping[str, type[Parameterized]], optional
+            Closed registry for nested :class:`Parameterized` schemas (used in
+            ``'dict'`` mode). Default is ``None``.
+        type_key : str, optional
+            Discriminator key for polymorphic registry schemas. Default is ``'type'``.
+        unknown : {'error', 'ignore', 'preserve'}, optional
+            Controls ``additionalProperties`` in the Draft 2020-12 schema
+            (``False`` for ``'error'``, ``True`` otherwise). Default is ``'error'``.
+        properties_only : bool, optional
+            If ``True`` (the default), return a mapping of parameter names to
+            their schemas, the shape returned before 2.6. Each schema is
+            standalone: it carries the ``$defs`` its ``$ref``s point to. If
+            ``False``, return the full Draft 2020-12 JSON Schema document.
+            Default is ``True``.
 
         Returns
         -------
@@ -4424,18 +4690,34 @@ class Parameters:
         Generate the schema for all parameters:
 
         >>> schema = p.param.schema()
-        >>> schema
-        {'name': {'anyOf': [{'type': 'string'}, {'type': 'null'}],
-         'description': "String identifier for this object. Default is the object's class name plus a unique integer",
-         'title': 'Name'},
-        'a': {'type': 'number',...
-        }
+        >>> schema['a']
+        {'type': 'number', 'minimum': 0, 'maximum': 10, 'title': 'A', 'description': 'A numeric parameter', 'default': 1}
+
+        Generate the full Draft 2020-12 document:
+
+        >>> document = p.param.schema(properties_only=False)
+        >>> document['properties']['a'] == schema['a']
+        True
         """
         if mode not in Parameter._serializers:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')
+        resolved_safe = (mode == 'dict') if safe is None else safe
         self_or_cls = self_.self_or_cls
-        serializer = Parameter._serializers[mode]
-        return serializer.schema(self_or_cls, safe=safe, subset=subset)
+        ser = Parameter._serializers[mode]
+        if ser is serializer.DictSerialization:
+            schema = serializer.DictSerialization.schema(
+                self_or_cls,
+                safe=resolved_safe,
+                subset=subset,
+                registry=registry,
+                type_key=type_key,
+                unknown=unknown,
+            )
+        else:
+            schema = ser.schema(self_or_cls, safe=resolved_safe, subset=subset)
+        if properties_only:
+            return serializer._schema_properties(schema)
+        return schema
 
     def values(self_, onlychanged: bool = False) -> dict[str, t.Any]:
         """
@@ -5811,16 +6093,21 @@ class ParameterizedMetaclass(type):
         slot_values: dict[str, t.Any] = {}
         slot_overridden = False
         private = mcs.__get_private()
+        # The classes in the hierarchy that define the parameter, looked up
+        # once rather than for every slot.
+        defining = [
+            scls.__dict__[param_name] for scls in supers
+            if scls.__dict__.get(param_name) is not None
+        ]
         for slot in slots.keys():
             # Search up the hierarchy until param.slot (which has to
             # be obtained using getattr(param,slot)) is not Undefined,
             # is a new value (using identity) or we run out of classes
             # to search.
-            for scls in supers:
-                # Class may not define parameter or slot might not be
-                # there because could be a more general type of Parameter
-                new_param = scls.__dict__.get(param_name)
-                if new_param is None or not hasattr(new_param, slot):
+            for new_param in defining:
+                # The slot might not be there because could be a more
+                # general type of Parameter
+                if not hasattr(new_param, slot):
                     continue
 
                 new_value = getattr(new_param, slot)
@@ -6415,6 +6702,7 @@ class _InstancePrivate:
         'watchers',
         'values',
         'explicit_no_refs',
+        'unknown_values',
     ]
 
     initialized: bool
@@ -6432,6 +6720,7 @@ class _InstancePrivate:
     watchers: dict[str, dict[str, list[Watcher]]]
     values: dict[str, t.Any]
     explicit_no_refs: list[str]
+    unknown_values: dict[str, t.Any] | None
 
     def __init__(
         self,
@@ -6466,6 +6755,7 @@ class _InstancePrivate:
         self.refs = {} if refs is None else refs
         self.watchers = {} if watchers is None else watchers
         self.values = {} if values is None else values
+        self.unknown_values = None
 
     def __getstate__(self):
         return {slot: getattr(self, slot) for slot in self.__slots__}
@@ -6473,6 +6763,8 @@ class _InstancePrivate:
     def __setstate__(self, state):
         for k, v in state.items():
             setattr(self, k, v)
+        if 'unknown_values' not in state:
+            self.unknown_values = None
 
 
 C = t.TypeVar("C", bound="Parameterized")

@@ -107,10 +107,15 @@ def _depends_impl(
     func: Callable[_FullP, _R], /, *dependencies: Dependency, watch: bool = False, on_init: bool = False,
     **kw: Dependency
 ) -> _DepsFn[_FullP, _R]:
-    # `bind` sets `_param_watch_on` on its wrapper so it watches its local
-    # dependencies (see `resolve_ref(local=True)`) while `_dinfo` keeps the
-    # flattened ones.
-    _param_watch_on: list[Parameter] | None = getattr(func, '_param_watch_on', None)
+    return _depends_core(func, dependencies, kw, watch=watch, on_init=on_init)
+
+
+def _depends_core(
+    func: Callable[_FullP, _R], dependencies: tuple[Dependency, ...], kw: dict[str, Dependency],
+    watch: bool = False, on_init: bool = False, watch_on: list[Parameter] | None = None,
+) -> _DepsFn[_FullP, _R]:
+    # `bind` passes ``watch_on`` so it watches its local dependencies (see
+    # `resolve_ref(local=True)`) while `_dinfo` keeps the flattened ones.
     dependencies, kw = (
         tuple(transform_reference(arg) for arg in dependencies),
         {key: transform_reference(arg) for key, arg in kw.items()}
@@ -185,7 +190,7 @@ def _depends_impl(
          return typed_depends
     param_args = [dep for dep in dependencies if _is_watchable(dep)]
     param_kwargs = {n: dep for n, dep in kw.items() if _is_watchable(dep)}
-    if _param_watch_on is None:
+    if watch_on is None:
         # A reference (an rx expression or a bound function) is watched
         # through its local dependencies, see `resolve_ref(local=True)`.
         param_deps = [
@@ -193,7 +198,7 @@ def _depends_impl(
             for p in resolve_ref(dep, local=True)
         ]
     else:
-        param_deps = _param_watch_on
+        param_deps = watch_on
 
     def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []

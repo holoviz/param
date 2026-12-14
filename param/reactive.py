@@ -110,7 +110,7 @@ from itertools import chain, count
 from functools import partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
-from .depends import _depends_impl, depends
+from .depends import _depends_core, depends
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
@@ -2482,8 +2482,7 @@ def bind(
     ] if watch else None
 
     def _depends(fn):
-        fn._param_watch_on = watch_on
-        return _depends_impl(fn, **dependencies, watch=watch)
+        return _depends_core(fn, (), dependencies, watch=watch, watch_on=watch_on)
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []

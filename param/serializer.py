@@ -281,12 +281,10 @@ _SAFE_PRIMITIVE_TYPE_OBJECTS = tuple(_js.JSON_TYPES)
 DRAFT_2020_12_SCHEMA = _js.DRAFT_2020_12
 
 
-def _legacy_schema(schema: dict[str, t.Any]) -> dict[str, t.Any]:
+def _schema_properties(schema: dict[str, t.Any]) -> dict[str, t.Any]:
     """
-    Return the pre-2.6 flat mapping of parameter names to schemas.
-
-    ``$ref``s into ``$defs`` are inlined, since the flat mapping has no
-    document root to resolve them against.
+    Return the ``properties`` of a schema document with ``$defs`` inlined,
+    since the mapping has no document root to resolve ``$ref``s against.
     """
     defs = schema.get('$defs', {})
 
@@ -297,8 +295,8 @@ def _legacy_schema(schema: dict[str, t.Any]) -> dict[str, t.Any]:
                 name = ref[len('#/$defs/'):]
                 if name in seen:
                     raise ValueError(
-                        f'Cannot build a legacy schema for the recursive class {name!r}; '
-                        'use the Draft 2020-12 document (legacy=False).'
+                        f'Cannot inline the recursive class {name!r} into a properties-only '
+                        'schema; use the full document (properties_only=False).'
                     )
                 return inline(defs[name], (*seen, name))
             return {k: inline(v, seen) for k, v in node.items()}

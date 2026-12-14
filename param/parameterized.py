@@ -4503,7 +4503,7 @@ class Parameters:
         registry: Mapping[str, type[Parameterized]] | None = None,
         type_key: str = 'type',
         unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
-        legacy: bool = False,
+        properties_only: bool = False,
     ) -> dict[str, t.Any]:
         """
         Generate a Draft 2020-12 JSON Schema for the parameters on this :class:`Parameterized` object.
@@ -4544,11 +4544,12 @@ class Parameters:
         unknown : {'error', 'ignore', 'preserve'}, optional
             Controls ``additionalProperties`` in the Draft 2020-12 schema
             (``False`` for ``'error'``, ``True`` otherwise). Default is ``'error'``.
-        legacy : bool, optional
-            If ``True``, return the pre-2.6 shape: a flat mapping of parameter
-            names to their schemas (the document's ``properties``) instead of
-            the Draft 2020-12 document. Nested schemas are inlined; recursive
-            classes are not supported in this shape. Default is ``False``.
+        properties_only : bool, optional
+            If ``True``, return only the document's ``properties``: a mapping
+            of parameter names to their schemas, the shape returned before
+            2.6, instead of the full Draft 2020-12 document. ``$defs`` are
+            inlined; recursive classes are not supported in this shape.
+            Default is ``False``.
 
         Returns
         -------
@@ -4594,8 +4595,8 @@ class Parameters:
             )
         else:
             schema = ser.schema(self_or_cls, safe=resolved_safe, subset=subset)
-        if legacy:
-            return serializer._legacy_schema(schema)
+        if properties_only:
+            return serializer._schema_properties(schema)
         return schema
 
     def values(self_, onlychanged: bool = False) -> dict[str, t.Any]:

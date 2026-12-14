@@ -4503,7 +4503,7 @@ class Parameters:
         registry: Mapping[str, type[Parameterized]] | None = None,
         type_key: str = 'type',
         unknown: t.Literal['error', 'ignore', 'preserve'] = 'error',
-        properties_only: bool = False,
+        properties_only: bool = True,
     ) -> dict[str, t.Any]:
         """
         Generate a Draft 2020-12 JSON Schema for the parameters on this :class:`Parameterized` object.
@@ -4521,8 +4521,8 @@ class Parameters:
         of nested :class:`Parameterized` classes.
 
         .. versionchanged:: 2.6.0
-           The ``'json'`` mode returns a Draft 2020-12 JSON Schema document
-           instead of a flat mapping of parameter names to schemas.
+           The per-parameter schemas follow Draft 2020-12, and
+           ``properties_only=False`` returns the full JSON Schema document.
 
         Parameters
         ----------
@@ -4545,11 +4545,11 @@ class Parameters:
             Controls ``additionalProperties`` in the Draft 2020-12 schema
             (``False`` for ``'error'``, ``True`` otherwise). Default is ``'error'``.
         properties_only : bool, optional
-            If ``True``, return only the document's ``properties``: a mapping
-            of parameter names to their schemas, the shape returned before
-            2.6, instead of the full Draft 2020-12 document. ``$defs`` are
-            inlined; recursive classes are not supported in this shape.
-            Default is ``False``.
+            If ``True`` (the default), return a mapping of parameter names to
+            their schemas, the shape returned before 2.6, with ``$defs``
+            inlined and a recursive reference to a class described as
+            ``{"type": "object"}``. If ``False``, return the full Draft
+            2020-12 JSON Schema document. Default is ``True``.
 
         Returns
         -------
@@ -4576,8 +4576,14 @@ class Parameters:
         Generate the schema for all parameters:
 
         >>> schema = p.param.schema()
-        >>> schema['properties']['a']
+        >>> schema['a']
         {'type': 'number', 'minimum': 0, 'maximum': 10, 'title': 'A', 'description': 'A numeric parameter', 'default': 1}
+
+        Generate the full Draft 2020-12 document:
+
+        >>> document = p.param.schema(properties_only=False)
+        >>> document['properties']['a'] == schema['a']
+        True
         """
         if mode not in Parameter._serializers:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')

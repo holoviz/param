@@ -285,6 +285,7 @@ def _schema_properties(schema: dict[str, t.Any]) -> dict[str, t.Any]:
     """
     Return the ``properties`` of a schema document with ``$defs`` inlined,
     since the mapping has no document root to resolve ``$ref``s against.
+    A recursive reference becomes ``{"type": "object"}``.
     """
     defs = schema.get('$defs', {})
 
@@ -294,10 +295,7 @@ def _schema_properties(schema: dict[str, t.Any]) -> dict[str, t.Any]:
             if isinstance(ref, str) and ref.startswith('#/$defs/'):
                 name = ref[len('#/$defs/'):]
                 if name in seen:
-                    raise ValueError(
-                        f'Cannot inline the recursive class {name!r} into a properties-only '
-                        'schema; use the full document (properties_only=False).'
-                    )
+                    return {'type': 'object'}
                 return inline(defs[name], (*seen, name))
             return {k: inline(v, seen) for k, v in node.items()}
         elif isinstance(node, list):

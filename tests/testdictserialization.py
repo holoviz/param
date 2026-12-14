@@ -186,7 +186,7 @@ class TestParameterTraits:
         assert 'callback' not in full
         assert 'trigger' not in full
 
-        schema = Node.param.schema(mode='dict')
+        schema = Node.param.schema(mode='dict', properties_only=False)
         assert 'title' in schema['properties']
         assert 'data' not in schema['properties']
         assert 'callback' not in schema['properties']
@@ -256,7 +256,7 @@ class TestParameterTraits:
         class Auth(param.Parameterized):
             password = param.String(default='supersecret', secret=True)
 
-        schema = Auth.param.schema(mode='dict')
+        schema = Auth.param.schema(mode='dict', properties_only=False)
         prop = schema['properties']['password']
         assert prop['writeOnly'] is True
         assert 'default' not in prop
@@ -528,7 +528,7 @@ class TestRegistryPolymorphism:
         with pytest.raises(UnsafeserializableException):
             ChartConfig.param.from_dict({'title': 'x'})
         with pytest.raises(UnsafeserializableException):
-            ChartConfig.param.schema(mode='dict')
+            ChartConfig.param.schema(mode='dict', properties_only=False)
 
         # Unregistered subclass instance in to_dict -> refused
         bad_cfg = ChartConfig(primary_filter=UnregisteredFilter(field='x'))
@@ -598,7 +598,7 @@ class TestSafetyRefusals:
             with pytest.raises(UnsafeserializableException):
                 WithDF().param.to_dict()
             with pytest.raises(UnsafeserializableException):
-                WithDF.param.schema(mode='dict')
+                WithDF.param.schema(mode='dict', properties_only=False)
 
         # Unsafe mode (safe=False) allows in-memory dict records
         inst = WithDF.param.from_dict({'df': [{'a': 1, 'b': 2}]}, safe=False)
@@ -613,7 +613,7 @@ class TestSafetyRefusals:
         with pytest.raises(UnsafeserializableException):
             WithDFL.param.from_dict({'df': '/etc/passwd.csv'})
         with pytest.raises(UnsafeserializableException):
-            WithDFL.param.schema(mode='dict')
+            WithDFL.param.schema(mode='dict', properties_only=False)
 
     @needs_numpy
     def test_refuses_array_and_npy_paths(self):
@@ -666,7 +666,7 @@ class TestSafetyRefusals:
         with pytest.raises(UnsafeserializableException):
             cls.param.from_dict({})
         with pytest.raises(UnsafeserializableException):
-            cls.param.schema(mode='dict')
+            cls.param.schema(mode='dict', properties_only=False)
 
     def test_refuses_rx_and_arbitrary_objects_in_containers(self):
         class Container(param.Parameterized):
@@ -838,7 +838,7 @@ class TestAggregatedValidationError:
 
 class TestDraft202012Schema:
     def test_schema_structure_and_keywords(self):
-        schema = FullPrimitives.param.schema(mode='dict')
+        schema = FullPrimitives.param.schema(mode='dict', properties_only=False)
         assert schema['$schema'] == DRAFT_2020_12_SCHEMA
         assert schema['type'] == 'object'
         assert schema['title'] == 'FullPrimitives'
@@ -898,7 +898,7 @@ class TestDraft202012Schema:
         assert props['day']['format'] == 'date'
 
     def test_model_required_and_secret_in_schema(self):
-        schema = StrictModel.param.schema(mode='dict')
+        schema = StrictModel.param.schema(mode='dict', properties_only=False)
         assert schema['required'] == ['host']
         assert 'runtime_cache' not in schema['properties']
         assert schema['properties']['api_key']['writeOnly'] is True
@@ -908,7 +908,7 @@ class TestDraft202012Schema:
 
     @needs_jsonschema
     def test_validates_against_draft_2020_12_metaschema_and_instances(self):
-        schema = FullPrimitives.param.schema(mode='dict')
+        schema = FullPrimitives.param.schema(mode='dict', properties_only=False)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
 
@@ -930,7 +930,7 @@ class TestDraft202012Schema:
     @needs_jsonschema
     def test_polymorphic_and_recursive_schemas_validate_draft_2020_12(self):
         registry = {'range': RangeFilter, 'values': ValuesFilter}
-        schema = ChartConfig.param.schema(mode='dict', registry=registry)
+        schema = ChartConfig.param.schema(mode='dict', registry=registry, properties_only=False)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
 
@@ -944,7 +944,7 @@ class TestDraft202012Schema:
 
         # Recursive TreeNode schema uses $defs and validates against Draft 2020-12
         tree_reg = {'node': TreeNode}
-        tree_schema = TreeNode.param.schema(mode='dict', registry=tree_reg)
+        tree_schema = TreeNode.param.schema(mode='dict', registry=tree_reg, properties_only=False)
         Draft202012Validator.check_schema(tree_schema)
         assert '$defs' in tree_schema
         tree_validator = Draft202012Validator(tree_schema)
@@ -952,14 +952,14 @@ class TestDraft202012Schema:
         tree_validator.validate(tree.param.to_dict(registry=tree_reg))
 
     def test_default_schema_is_the_draft_2020_12_schema(self):
-        schema = FullPrimitives.param.schema(subset=['count'])
+        schema = FullPrimitives.param.schema(subset=['count'], properties_only=False)
         assert schema['$schema'] == DRAFT_2020_12_SCHEMA
         assert list(schema['properties']) == ['count']
         assert schema['properties']['count']['type'] == 'integer'
-        assert schema == FullPrimitives.param.schema(safe=True, subset=['count'])
+        assert schema == FullPrimitives.param.schema(safe=True, subset=['count'], properties_only=False)
 
         # mode='dict' defaults to safe=True
-        dict_schema = FullPrimitives.param.schema(mode='dict', subset=['count'])
+        dict_schema = FullPrimitives.param.schema(mode='dict', subset=['count'], properties_only=False)
         assert dict_schema['$schema'] == DRAFT_2020_12_SCHEMA
         assert dict_schema['properties']['count']['default'] == 3
 
@@ -1084,7 +1084,7 @@ class TestTypeKeyClash:
         with pytest.raises(UnsafeserializableException, match="type_key"):
             H.param.from_dict({'child': {'type': 'n'}}, registry={'n': N})
         with pytest.raises(UnsafeserializableException, match="type_key"):
-            H.param.schema(mode='dict', registry={'n': N})
+            H.param.schema(mode='dict', registry={'n': N}, properties_only=False)
 
         data = h.param.to_dict(registry={'n': N}, type_key='kind')
         assert data['child'] == {'kind': 'n', 'type': 'zzz'}
@@ -1121,7 +1121,7 @@ class TestIsoFormats:
         class D(param.Parameterized):
             when = param.Date(default=dt.date(2020, 1, 1))
 
-        schema = D.param.schema(mode='dict')
+        schema = D.param.schema(mode='dict', properties_only=False)
         validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
         validator.validate(D().param.to_dict())
 
@@ -1145,7 +1145,7 @@ class TestUnsafeMode:
         restored = Holder.param.from_dict(data, safe=False)
         assert restored.child.x == 3
         assert restored.items[0].x == 4
-        child, null = Holder.param.schema(safe=False, mode='dict')['properties']['child']['anyOf']
+        child, null = Holder.param.schema(safe=False, mode='dict', properties_only=False)['properties']['child']['anyOf']
         assert null == {'type': 'null'}
         assert child['properties']['x'] == {'type': 'integer', 'title': 'X', 'default': 1}
         assert 'type' not in child['properties']
@@ -1334,7 +1334,7 @@ class TestSelectorMetadataAndSchema:
         # neither safe nor legacy schemas may export it.
         _ = SelSchema(open_secret='LIVE-CRED')
 
-        safe_schema = SelSchema.param.schema(mode='dict')
+        safe_schema = SelSchema.param.schema(mode='dict', properties_only=False)
         props = safe_schema['properties']
         assert props['closed_pub']['enum'] == ['a', 'b']
         assert 'enum' not in props['open_pub']
@@ -1348,7 +1348,7 @@ class TestSelectorMetadataAndSchema:
         assert 'o1' not in json.dumps(safe_schema)
         assert 'k1' not in json.dumps(safe_schema)
 
-        assert SelSchema.param.schema(mode='json') == safe_schema
+        assert SelSchema.param.schema(mode='json', properties_only=False) == safe_schema
 
 
 class TestSecretDiagnostics:
@@ -1580,7 +1580,7 @@ class TestMinimalExportsAndNestedPreservation:
         m = M(n=0, message='')
         d = m.param.to_dict(exclude_defaults=True)
         assert d == {'n': 0, 'message': ''}
-        Draft202012Validator(M.param.schema(mode='dict')).validate(d)
+        Draft202012Validator(M.param.schema(mode='dict', properties_only=False)).validate(d)
         reloaded = M.param.from_dict(d)
         assert reloaded.n == 0
         assert reloaded.message == ''
@@ -1774,7 +1774,7 @@ class TestSchemaDatesAndRedactions:
                 default=(dt.datetime(2025, 1, 1, 0, 0), dt.datetime(2025, 1, 2, 12, 30))
             )
 
-        schema = Dates.param.schema(mode='dict')
+        schema = Dates.param.schema(mode='dict', properties_only=False)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema, format_checker=_make_active_rfc3339_checker())
 
@@ -1804,7 +1804,7 @@ class TestSchemaDatesAndRedactions:
 
     @needs_jsonschema
     def test_secret_config_export_validates_against_schema(self):
-        schema = SecretConfig.param.schema(mode='dict')
+        schema = SecretConfig.param.schema(mode='dict', properties_only=False)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
 
@@ -1831,7 +1831,7 @@ class TestMixedDictAndRegistered:
             items = param.List(default=[], item_type=(dict, BaseFilter))
 
         for reg in (reg_single, reg_multi):
-            schema = Mixed.param.schema(mode='dict', registry=reg)
+            schema = Mixed.param.schema(mode='dict', registry=reg, properties_only=False)
             Draft202012Validator.check_schema(schema)
             validator = Draft202012Validator(schema)
 
@@ -1882,7 +1882,7 @@ class TestRecursiveSchemaSpecialTags:
             {'a~b': TreeNode},
             {'foo/bar': TreeNode, 'foo~bar': TreeNode},
         ):
-            schema = TreeNode.param.schema(mode='dict', registry=reg)
+            schema = TreeNode.param.schema(mode='dict', registry=reg, properties_only=False)
             Draft202012Validator.check_schema(schema)
             assert '$defs' in schema
             validator = Draft202012Validator(schema)
@@ -2035,7 +2035,7 @@ class TestCustomParameterPolicy:
         with pytest.raises(UnsafeserializableException):
             WithCustom().param.to_dict()
         with pytest.raises(UnsafeserializableException):
-            WithCustom.param.schema(mode='dict')
+            WithCustom.param.schema(mode='dict', properties_only=False)
         assert calls == []
 
         # Explicit safe=False allows custom descriptors for trusted data
@@ -2073,7 +2073,7 @@ class TestJSONSchemaMapping:
     @staticmethod
     def _schema(ptype, kwargs):
         cls = type('P', (param.Parameterized,), {'x': ptype(**kwargs)})
-        return cls.param.schema(mode='dict')['properties']['x']
+        return cls.param.schema(mode='dict', properties_only=False)['properties']['x']
 
     @pytest.mark.parametrize('key', list(PARAMETERS))
     def test_schema_round_trip(self, key):
@@ -2118,8 +2118,8 @@ class TestJSONSchemaMapping:
         class P(param.Parameterized):
             x = param.Number(default=1, bounds=(0, 2), inclusive_bounds=(True, False))
 
-        json_mode = P.param.schema()['properties']['x']
-        assert json_mode == P.param.schema(mode='dict')['properties']['x']
+        json_mode = P.param.schema(properties_only=False)['properties']['x']
+        assert json_mode == P.param.schema(mode='dict', properties_only=False)['properties']['x']
         assert (json_mode['minimum'], json_mode['exclusiveMaximum']) == (0, 2)
 
 
@@ -2404,7 +2404,7 @@ class TestTypedPrimitiveContainers:
     def test_export_validates_against_schema_and_loads(self):
         t = self._Typed(ints=[1, 2], one=3, floats=[0.5], f=1.5)
         d = t.param.to_dict()
-        Draft202012Validator(self._Typed.param.schema(mode='dict')).validate(d)
+        Draft202012Validator(self._Typed.param.schema(mode='dict', properties_only=False)).validate(d)
         assert self._Typed.param.from_dict(d).param.to_dict() == d
 
 
@@ -2424,7 +2424,7 @@ class TestRootDispatchSchema:
     def test_class_schema_accepts_tagged_subclasses(self, type_key):
         Base, Sub = self._classes()
         reg = {'s': Sub}
-        schema = Base.param.schema(mode='dict', registry=reg, type_key=type_key)
+        schema = Base.param.schema(mode='dict', registry=reg, type_key=type_key, properties_only=False)
         Draft202012Validator.check_schema(schema)
         validator = Draft202012Validator(schema)
         for data in ({type_key: 's', 'a': 1}, {'a0': 1}):
@@ -2436,7 +2436,7 @@ class TestRootDispatchSchema:
     def test_instance_schema_accepts_its_own_tag(self):
         Base, Sub = self._classes()
         reg = {'s': Sub}
-        schema = Sub().param.schema(mode='dict', registry=reg)
+        schema = Sub().param.schema(mode='dict', registry=reg, properties_only=False)
         assert schema['properties']['type'] == {'enum': ['s']}
         Draft202012Validator(schema).validate({'type': 's', 'a': 2})
 
@@ -2451,12 +2451,12 @@ class TestSchemaIsolation:
         class B(param.Parameterized):
             z = param.Number(default=None, allow_None=True)
 
-        schema = A.param.schema(mode='dict')
+        schema = A.param.schema(mode='dict', properties_only=False)
         null = next(o for o in schema['properties']['x']['anyOf'] if o == {'type': 'null'})
         null['description'] = 'mutated'
         assert {'type': 'null'} in schema['properties']['y']['anyOf']
-        assert {'type': 'null'} in B.param.schema(mode='dict')['properties']['z']['anyOf']
-        assert {'type': 'null'} in A.param.schema(mode='dict')['properties']['x']['anyOf']
+        assert {'type': 'null'} in B.param.schema(mode='dict', properties_only=False)['properties']['z']['anyOf']
+        assert {'type': 'null'} in A.param.schema(mode='dict', properties_only=False)['properties']['x']['anyOf']
 
 
 class TestCyclicAndAliasedInput:
@@ -2539,17 +2539,17 @@ class TestJSONModeSchema:
         class S(param.Parameterized):
             x = param.Integer(default=1)
 
-        schema = S.param.schema(safe=True)
+        schema = S.param.schema(safe=True, properties_only=False)
         assert schema['$schema'] == DRAFT_2020_12_SCHEMA
-        assert schema == S.param.schema(safe=True, mode='json') == S.param.schema(mode='dict')
+        assert schema == S.param.schema(safe=True, mode='json', properties_only=False) == S.param.schema(mode='dict', properties_only=False)
         assert schema['properties']['x']['type'] == 'integer'
 
     def test_selector_options_keep_their_types(self):
         class S(param.Parameterized):
             x = param.Selector(objects=[1, '1'], default=1)
 
-        assert S.param.schema()['properties']['x']['enum'] == [1, '1']
-        assert 'anyOf' not in S.param.schema()['properties']['x']
+        assert S.param.schema(properties_only=False)['properties']['x']['enum'] == [1, '1']
+        assert 'anyOf' not in S.param.schema(properties_only=False)['properties']['x']
 
 
 class TestJSONAndDictParity:
@@ -2780,13 +2780,13 @@ class TestOneShotSubsets:
     def test_json_serialize_and_schema_with_an_iterator_subset(self):
         b = self.B(x=1, y=2)
         assert json.loads(b.param.serialize_parameters(subset=iter(['x']))) == {'x': 1}
-        assert set(self.B.param.schema(subset=iter(['x']))['properties']) == {'x'}
+        assert set(self.B.param.schema(subset=iter(['x']), properties_only=False)['properties']) == {'x'}
 
     def test_dict_mode_with_an_iterator_subset(self):
         b = self.B(x=1, y=2)
         assert b.param.to_dict(subset=iter(['x'])) == {'x': 1}
         assert self.B.param.from_dict({'x': 3}, subset=iter(['x'])).x == 3
-        assert set(self.B.param.schema(mode='dict', subset=iter(['x']))['properties']) == {'x'}
+        assert set(self.B.param.schema(mode='dict', subset=iter(['x']), properties_only=False)['properties']) == {'x'}
 
 
 @needs_jsonschema
@@ -2804,7 +2804,7 @@ class TestRootSchemaRestrictions:
 
     def test_tagged_branches_honour_the_subset(self):
         Base, Sub, reg = self._classes()
-        schema = Base.param.schema(mode='dict', subset=['x'], registry=reg)
+        schema = Base.param.schema(mode='dict', subset=['x'], registry=reg, properties_only=False)
         validator = Draft202012Validator(schema)
         assert validator.is_valid({'type': 'c', 'x': 1})
         assert not validator.is_valid({'type': 'c', 'y': 1})
@@ -2814,7 +2814,7 @@ class TestRootSchemaRestrictions:
     @pytest.mark.parametrize('unknown', ['error', 'ignore'])
     def test_a_bogus_tag_is_rejected_by_schema_and_loader(self, unknown):
         Base, Sub, reg = self._classes()
-        schema = Base.param.schema(mode='dict', registry=reg, unknown=unknown, subset=['x'])
+        schema = Base.param.schema(mode='dict', registry=reg, unknown=unknown, subset=['x'], properties_only=False)
         assert not Draft202012Validator(schema).is_valid({'type': 'nope', 'x': 1})
         with pytest.raises(param.ValidationError):
             Base.param.from_dict({'type': 'nope', 'x': 1}, registry=reg, unknown=unknown, subset=['x'])
@@ -2829,7 +2829,7 @@ class TestOpenSelectorContainerSchema:
         opts = param.ListSelector(default=['a'], objects=['a'], check_on_set=False)
 
     def test_containers_are_rejected_and_primitives_accepted(self):
-        validator = Draft202012Validator(self._Open.param.schema(mode='dict'))
+        validator = Draft202012Validator(self._Open.param.schema(mode='dict', properties_only=False))
         assert not validator.is_valid({'choice': {}})
         assert not validator.is_valid({'choice': ['x']})
         assert not validator.is_valid({'opts': [{}]})

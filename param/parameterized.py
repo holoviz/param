@@ -42,7 +42,7 @@ if t.TYPE_CHECKING:
     from .reactive import reactive_ops
 
     from collections.abc import (
-        Callable, Iterable, Iterator, Generator, Mapping
+        Callable, Iterable, Iterator, Generator, Mapping, Sequence
     )
 
     from typing_extensions import Self, Unpack
@@ -1692,224 +1692,344 @@ def _same_watcher(a: Watcher, b: Watcher) -> bool:
     return a is b or (a.inst is b.inst and a.cls is b.cls and a[2:] == b[2:])
 
 
+def _find_watcher(watchers: Sequence[Watcher], watcher: Watcher) -> int:
+    """
+    Position of the first occurrence of ``watcher`` itself in ``watchers``,
+    or else of the first watcher with the same fields (see
+    :func:`_same_watcher`), or -1.
+    """
+    for i, w in enumerate(watchers):
+        if w is watcher:
+            return i
+    for i, w in enumerate(watchers):
+        if _same_watcher(w, watcher):
+            return i
+    return -1
+
+
+# Serializes Param's changes to watcher lists (registration, removal and the
+# _WatcherList index), never held while callbacks run. Reentrant because
+# comparing watchers by their fields can run user code.
+_watcher_lock = threading.RLock()
+
+
+class _WatcherStore(dict):
+    """
+    The per-instance ``{parameter: {what: list}}`` watcher dict while only
+    Param holds it. ``param.watchers`` swaps it for a plain dict on first
+    access, which marks its lists as exposed (see :class:`_WatcherList`).
+    """
+
+    __slots__ = ()
+
+    def __reduce_ex__(self, protocol):
+        return (dict, (dict(self),))
+
+
 class _WatcherList(list):
     """
     The list of watchers registered for one parameter and one ``what``.
 
-    A plain ``list`` to everyone reading or dispatching from it, with an
-    identity index on the side so that membership and removal by watcher
-    identity don't scan the list.
+    A plain ``list`` to everyone reading or dispatching from it. While only
+    Param holds it, an identity index on the side finds a watcher with a
+    dict lookup and a bisect instead of a scan, so membership and removal
+    don't compare watchers. Removing still shifts the items after it, as
+    ``list.pop`` does.
 
-    The index is built on first use and maps ``id(watcher)`` to a virtual
-    slot. Appended watchers take the next slots when the index is next used;
-    removals record their slot in the sorted ``_dead`` list, so a watcher's
-    position is its slot minus the dead slots before it. Every lookup checks
-    that position against the list. Methods that reorder or replace items
-    drop the index, and a change made behind the class's back (for example
-    ``list.__setitem__(lst, i, w)``) fails the check, which also drops it, to
-    be rebuilt on the next lookup. Iteration, ``len``, indexing and
-    ``append`` are list's own, so dispatch and ``watch`` cost what they do
-    with a plain list.
+    The index maps ``id(watcher)`` to a virtual slot (later occurrences of
+    a duplicate wait in ``_more``). Removed slots are kept in the sorted
+    ``_dead`` list, so a watcher's position is its slot minus the dead
+    slots before it; removing the last item frees its slot instead, and the
+    index is rebuilt once dead slots outnumber live ones. Appends through
+    ``list.append`` are indexed lazily. Methods that reorder or replace
+    items drop the index, to be rebuilt on the next lookup.
+
+    A list handed out by ``param.watchers`` or created in a dict the user
+    supplied is ``_exposed``: code holding it may change it through list's
+    own methods, which the index cannot see, so it is searched by scanning
+    for identity instead. Lists on ``Parameter.watchers`` are trusted.
 
     Copies and pickles are plain lists, which Param upgrades again when it
     restores a Parameterized instance.
     """
 
-    __slots__ = ('_slots', '_dead', '_next', '_len', '_dups')
+    __slots__ = ('_slots', '_more', '_dead', '_next', '_len', '_exposed')
 
     _slots: dict[int, int] | None
+    _more: dict[int, list[int]]
     _dead: list[int]
     _next: int
     _len: int
-    _dups: int
+    _exposed: bool
 
-    def __init__(self, iterable: Iterable[Watcher] = ()):
+    def __init__(self, iterable: Iterable[Watcher] = (), exposed: bool = False):
         super().__init__(iterable)
         self._slots = None
+        self._exposed = exposed
 
     def __reduce_ex__(self, protocol):
         return (list, (list(self),))
 
+    def _expose(self) -> None:
+        with _watcher_lock:
+            self._exposed = True
+            self._slots = None
+
     def _index(self) -> dict[int, int]:
         slots = self._slots
         n = len(self)
-        if slots is not None and n > self._len:
-            # Appends (list.append stays the C method) are indexed lazily:
-            # the new tail takes the next slots. A tail that is not really
-            # an append fails the position check in _locate.
-            nxt = self._next
-            for i in range(self._len, n):
-                key = id(self[i])
-                if key in slots:
-                    self._dups += 1
-                else:
-                    slots[key] = nxt
-                nxt += 1
-            self._next = nxt
-            self._len = n
-        elif slots is None or n != self._len:
-            slots = {}
-            for i, w in enumerate(self):
-                slots.setdefault(id(w), i)
-            self._slots = slots
-            self._dead = []
-            self._next = self._len = n
-            self._dups = n - len(slots)
+        if slots is not None and n >= self._len:
+            if n > self._len:
+                nxt = self._next
+                more = self._more
+                for i in range(self._len, n):
+                    key = id(self[i])
+                    if key in slots:
+                        more.setdefault(key, []).append(nxt)
+                    else:
+                        slots[key] = nxt
+                    nxt += 1
+                self._next = nxt
+                self._len = n
+            return slots
+        slots = {}
+        more = {}
+        for i, w in enumerate(self):
+            key = id(w)
+            if key in slots:
+                more.setdefault(key, []).append(i)
+            else:
+                slots[key] = i
+        self._slots, self._more, self._dead = slots, more, []
+        self._next = self._len = n
         return slots
 
+    def _position(self, slot: int) -> int:
+        dead = self._dead
+        return slot - bisect_left(dead, slot) if dead else slot
+
     def _locate(self, watcher: Watcher) -> int:
-        """Position of ``watcher`` (by identity) or -1."""
+        """Position of the first occurrence of ``watcher`` itself, or -1."""
+        if self._exposed:
+            for i, w in enumerate(self):
+                if w is watcher:
+                    return i
+            return -1
         slot = self._index().get(id(watcher))
         if slot is None:
             return -1
-        dead = self._dead
-        i = slot - bisect_left(dead, slot) if dead else slot
+        i = self._position(slot)
         if i < len(self) and self[i] is watcher:
             return i
-        # Moved by a mutation the index did not see.
+        # Moved by a change the index did not see.
         self._slots = None
         slot = self._index().get(id(watcher))
         return -1 if slot is None else slot
 
-    def _contains(self, watcher: Watcher) -> bool:
-        """Whether ``watcher`` itself (not an equal watcher) is in the list."""
-        if self._locate(watcher) >= 0:
-            return True
-        # Only a watcher written in through list's own methods, bypassing
-        # this class (e.g. ``list.__setitem__(lst, i, w)``), can be missing
-        # from a fresh index, so a miss is confirmed by a scan.
-        for w in self:
-            if w is watcher:
-                self._slots = None
-                return True
-        return False
-
-    def _discard(self, watcher: Watcher) -> bool:
-        """Remove the first occurrence of ``watcher`` by identity."""
-        if self._slots is None and self and self[0] is watcher:
-            # Removing in registration order needs no index. (pop is
-            # faster than del on CPython 3.14.)
-            list.pop(self, 0)
-            return True
-        i = self._locate(watcher)
-        if i < 0:
-            return False
+    def _remove_at(self, i: int, watcher: Watcher) -> None:
+        """Remove the item at ``i``, the first occurrence of ``watcher``."""
         list.pop(self, i)
         slots = self._slots
-        slot = None if slots is None else slots.pop(id(watcher), None)
-        if slot is None:
-            # Another thread dropped the index in the meantime.
+        if slots is None:
+            return
+        key = id(watcher)
+        slot = slots.get(key)
+        if slot is None or self._position(slot) != i:
             self._slots = None
-            return True
-        dead = self._dead
-        insort(dead, slot)
+            return
+        more = self._more.get(key)
+        if more:
+            slots[key] = more.pop(0)
+            if not more:
+                del self._more[key]
+        else:
+            del slots[key]
         self._len -= 1
-        if self._dups or (len(dead) > 32 and len(dead) > self._len):
-            # A duplicate's next occurrence isn't indexed, and a long dead
-            # list makes lookups slower: rebuild on the next lookup.
-            self._slots = None
-        return True
+        dead = self._dead
+        if i == self._len:
+            # The slots after the last item are all dead: free them.
+            while dead and dead[-1] > slot:
+                dead.pop()
+            self._next = slot
+        else:
+            insort(dead, slot)
+            if len(dead) > 32 and len(dead) > self._len:
+                self._slots = None
 
-    def _discard_many(self, watchers: list[Watcher]) -> list[Watcher]:
-        """
-        Remove the first occurrence of each of ``watchers`` by identity,
-        like calling :meth:`_discard` on each in turn.
+    def _contains(self, watcher: Watcher) -> bool:
+        """Whether ``watcher`` itself (not an equal watcher) is in the list."""
+        with _watcher_lock:
+            return self._locate(watcher) >= 0
 
-        Returns the watchers that were not found.
+    def _discard(self, watcher: Watcher) -> bool:
         """
-        n = len(watchers)
-        if n < 8 or n * 32 < len(self):
-            # Few removals from a long list: removing each is cheaper than
-            # rebuilding the list.
-            return [w for w in watchers if not self._discard(w)]
-        wanted: dict[int, int] = {}
-        for w in watchers:
-            wanted[id(w)] = wanted.get(id(w), 0) + 1
-        kept = []
-        for w in self:
-            count = wanted.get(id(w))
-            if count:
-                wanted[id(w)] = count - 1
-            else:
-                kept.append(w)
-        if len(kept) != len(self):
+        Remove the first occurrence of ``watcher`` itself, or else the first
+        watcher with the same fields. Returns whether one was removed.
+        """
+        with _watcher_lock:
+            if self._slots is None and self and self[0] is watcher:
+                # Removal in registration order needs no index.
+                list.pop(self, 0)
+                return True
+            i = self._locate(watcher)
+            if i < 0:
+                for j, w in enumerate(self):
+                    if _same_watcher(w, watcher):
+                        watcher, i = w, j
+                        break
+                else:
+                    return False
+            self._remove_at(i, watcher)
+            return True
+
+    def _discard_many(self, watchers: list[Watcher]) -> None:
+        """Remove each of ``watchers`` like :meth:`_discard`, in order."""
+        with _watcher_lock:
+            n = len(watchers)
+            if n < 2 or (not self._exposed and (n < 8 or n * 32 < len(self))):
+                # Few removals from a long indexed list: one at a time is
+                # cheaper than rebuilding the list.
+                for w in watchers:
+                    self._discard(w)
+                return
+            wanted: dict[int, int] = {}
+            for w in watchers:
+                wanted[id(w)] = wanted.get(id(w), 0) + 1
+            found: dict[int, int] = {}
+            for w in self:
+                key = id(w)
+                if key in wanted:
+                    found[key] = found.get(key, 0) + 1
+            if any(found.get(key, 0) < count for key, count in wanted.items()):
+                # Some must fall back to matching by fields, which depends on
+                # what the earlier removals left: remove in request order.
+                for w in watchers:
+                    self._discard(w)
+                return
+            kept = []
+            for w in self:
+                key = id(w)
+                count = wanted.get(key)
+                if count:
+                    wanted[key] = count - 1
+                else:
+                    kept.append(w)
             list.__setitem__(self, slice(None), kept)
             self._slots = None
-        missing = []
-        for w in watchers:
-            count = wanted.get(id(w))
-            if count:
-                wanted[id(w)] = count - 1
-                missing.append(w)
-        return missing
 
     def insert(self, index, watcher):
-        super().insert(index, watcher)
-        self._slots = None
+        with _watcher_lock:
+            super().insert(index, watcher)
+            self._slots = None
 
     def remove(self, watcher):
-        super().remove(watcher)
-        self._slots = None
+        with _watcher_lock:
+            super().remove(watcher)
+            self._slots = None
 
     def pop(self, index: t.SupportsIndex = -1):
-        value = super().pop(index)
-        self._slots = None
-        return value
+        with _watcher_lock:
+            value = super().pop(index)
+            self._slots = None
+            return value
 
     def clear(self):
-        super().clear()
-        self._slots = None
+        with _watcher_lock:
+            super().clear()
+            self._slots = None
 
     def reverse(self):
-        super().reverse()
-        self._slots = None
+        with _watcher_lock:
+            super().reverse()
+            self._slots = None
 
     def sort(self, *args, **kwargs):
-        super().sort(*args, **kwargs)
-        self._slots = None
+        with _watcher_lock:
+            super().sort(*args, **kwargs)
+            self._slots = None
 
     def __setitem__(self, index, value):
-        super().__setitem__(index, value)
-        self._slots = None
+        with _watcher_lock:
+            super().__setitem__(index, value)
+            self._slots = None
 
     def __delitem__(self, index):
-        super().__delitem__(index)
-        self._slots = None
+        with _watcher_lock:
+            super().__delitem__(index)
+            self._slots = None
 
 
-def _remove_matching_watcher(watchers: list[Watcher], watcher: Watcher) -> None:
+def _discard_watcher(watchers: list[Watcher], watcher: Watcher) -> None:
     """
-    Remove the first watcher in ``watchers`` that is ``watcher`` or was
-    rebuilt with the same fields (e.g. by ``Parameterized.__setstate__``),
-    see :func:`_same_watcher`. Missing is a no-op.
+    Remove ``watcher`` from ``watchers``: its first occurrence, or else the
+    first watcher rebuilt with the same fields (e.g. by
+    ``Parameterized.__setstate__``). Missing is a no-op.
     """
-    for i, w in enumerate(watchers):
-        if _same_watcher(w, watcher):
+    if type(watchers) is _WatcherList:
+        watchers._discard(watcher)
+    else:
+        i = _find_watcher(watchers, watcher)
+        if i >= 0:
             del watchers[i]
-            return
 
 
 _EMPTY_DICT: dict = {}
 
 
-def _existing_value_lists(watcher: Watcher) -> list[list[Watcher]] | None:
+def _watcher_lists(
+    inst: Parameterized | None,
+    cls: type[Parameterized],
+    parameter_names: Iterable[str],
+    what: str,
+    create: bool,
+) -> list[list[Watcher]]:
     """
-    Return the lists of an instance ``'value'`` watcher, or None unless the
-    instance is initialized and has a list for every parameter it watches.
+    Return the list holding watchers on ``what`` for each of
+    ``parameter_names`` of ``inst`` (or ``cls`` when ``inst`` is None).
+
+    With ``create``, missing lists are created and the owner and names are
+    validated, as ``watch`` and ``unwatch`` do; otherwise parameters
+    without a list are left out. Call it holding ``_watcher_lock``.
     """
-    inst = watcher.inst
-    if inst is None or watcher.what != 'value':
-        return None
-    private = inst._param__private
-    if not private.initialized:
-        return None
-    store = private.watchers
+    if create and inst is not None and not inst._param__private.initialized:
+        raise RuntimeError(
+            '(Un)registering a watcher on a partially initialized Parameterized instance '
+            'is not allowed. Ensure you have called super().__init__(**) in the '
+            'Parameterized instance constructor before trying to set up a watcher.',
+        )
+    cls_param = cls.param
     lists = []
-    for name in watcher.parameter_names:
-        lst = store.get(name, _EMPTY_DICT).get('value')
-        if lst is None:
-            return None
-        lists.append(lst)
+    for name in parameter_names:
+        if name not in cls_param:
+            if not create:
+                continue
+            raise ValueError(f"{name} parameter was not found in list of "
+                             f"parameters of class {cls.__name__}")
+        if inst is not None and what == 'value':
+            store = inst._param__private.watchers
+            if create:
+                by_what = store.get(name)
+                if by_what is None:
+                    by_what = store[name] = {}
+                watchers = by_what.get(what)
+                if watchers is None:
+                    watchers = by_what[what] = _WatcherList(
+                        exposed=type(store) is not _WatcherStore
+                    )
+            else:
+                watchers = store.get(name, _EMPTY_DICT).get(what)
+        else:
+            if inst is None:
+                pobj = cls_param[name]
+            elif create:
+                pobj = inst.param[name]
+            else:
+                pobj = inst._param__private.params.get(name) or cls_param[name]
+            if create and what not in pobj.watchers:
+                pobj.watchers[what] = _WatcherList()
+            watchers = pobj.watchers.get(what)
+        if watchers is not None:
+            lists.append(watchers)
     return lists
 
 
@@ -1918,37 +2038,40 @@ def _remove_watchers(watchers: Iterable[Watcher]) -> None:
     Unregister many watchers at once, equivalent to calling ``remove()`` on
     each in order but touching each affected list once.
     """
-    groups: dict[int, tuple[list[Watcher], list[Watcher]]] = {}
-    for watcher in watchers:
-        lists = _existing_value_lists(watcher)
-        if lists is None:
-            owner = watcher.cls if watcher.inst is None else watcher.inst
-            lists = owner.param._watcher_lists(watcher, watcher.what)
-        for lst in lists:
-            group = groups.get(id(lst))
-            if group is None:
-                groups[id(lst)] = (lst, [watcher])
+    with _watcher_lock:
+        groups: dict[int, tuple[list[Watcher], list[Watcher]]] = {}
+        for watcher in watchers:
+            for lst in _watcher_lists(
+                watcher.inst, watcher.cls, watcher.parameter_names, watcher.what, True
+            ):
+                group = groups.get(id(lst))
+                if group is None:
+                    groups[id(lst)] = (lst, [watcher])
+                else:
+                    group[1].append(watcher)
+        for lst, grouped in groups.values():
+            if type(lst) is _WatcherList:
+                lst._discard_many(grouped)
             else:
-                group[1].append(watcher)
-    for lst, grouped in groups.values():
-        remaining = lst._discard_many(grouped) if isinstance(lst, _WatcherList) else grouped
-        for w in remaining:
-            _remove_matching_watcher(lst, w)
+                for w in grouped:
+                    _discard_watcher(lst, w)
 
 
 def _watcher_registered(watcher: Watcher) -> bool:
     """Whether ``watcher`` itself is registered for every parameter it watches."""
-    owner = watcher.cls if watcher.inst is None else watcher.inst
-    lists = owner.param._watcher_lists(watcher, watcher.what, create=False)
-    if len(lists) != len(watcher.parameter_names):
-        return False
-    for lst in lists:
-        if isinstance(lst, _WatcherList):
-            if not lst._contains(watcher):
-                return False
-        elif not any(w is watcher for w in lst):
+    with _watcher_lock:
+        lists = _watcher_lists(
+            watcher.inst, watcher.cls, watcher.parameter_names, watcher.what, False
+        )
+        if len(lists) != len(watcher.parameter_names):
             return False
-    return True
+        for lst in lists:
+            if type(lst) is _WatcherList:
+                if not lst._contains(watcher):
+                    return False
+            elif not any(w is watcher for w in lst):
+                return False
+        return True
 
 
 class ParameterMetaclass(type):
@@ -2898,11 +3021,15 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
             # Copy watchers here since they may be modified inplace during
             # iteration. Slicing then sorting in place is faster than
-            # sorted() on a list subclass such as _WatcherList.
+            # sorted() on a list subclass such as _WatcherList, but the
+            # param.watchers setter also accepts other iterables.
             if obj_param is None:
                 obj_param = obj.param
-            ordered = watchers[:]
-            ordered.sort(key=_watcher_precedence)
+            try:
+                ordered = watchers[:]
+                ordered.sort(key=_watcher_precedence)
+            except (AttributeError, TypeError):
+                ordered = sorted(watchers, key=_watcher_precedence)
             obj_param._dispatch_event(ordered, event)
             if not _is_batched(obj):
                 obj_param._batch_call_watchers()
@@ -3406,7 +3533,18 @@ class Parameters:
         """Dictionary of instance watchers."""
         if self_.self is None:
             raise TypeError('Accessing `.param.watchers` is only supported on a Parameterized instance, not class.')
-        return self_.self._param__private.watchers
+        private = self_.self._param__private
+        store = private.watchers
+        if type(store) is _WatcherStore:
+            # Whoever gets the dict may change its lists in ways the
+            # _WatcherList index can't see.
+            with _watcher_lock:
+                store = private.watchers = dict(store)
+                for by_what in store.values():
+                    for watchers in by_what.values():
+                        if type(watchers) is _WatcherList:
+                            watchers._expose()
+        return store
 
     @watchers.setter
     def watchers(self_, value):
@@ -5162,91 +5300,14 @@ class Parameters:
         watcher: Watcher,
         what: str = 'value'
     ):
-        if self_.self is not None and not self_.self._param__private.initialized:
-            raise RuntimeError(
-                '(Un)registering a watcher on a partially initialized Parameterized instance '
-                'is not allowed. Ensure you have called super().__init__(**) in the '
-                'Parameterized instance constructor before trying to set up a watcher.',
-            )
-
-        parameter_names = watcher.parameter_names
-        cls_param = self_.cls.param
-        for parameter_name in parameter_names:
-            if parameter_name not in cls_param:
-                raise ValueError("{} parameter was not found in list of "
-                                 "parameters of class {}".format(parameter_name, self_.cls.__name__))
-
-            if self_.self is not None and what == "value":
-                instance_watchers = self_.self._param__private.watchers
-                if parameter_name not in instance_watchers:
-                    instance_watchers[parameter_name] = {}
-                if what not in instance_watchers[parameter_name]:
-                    instance_watchers[parameter_name][what] = _WatcherList()
-                watchers = instance_watchers[parameter_name][what]
-            else:
-                param_watchers = self_[parameter_name].watchers
-                if what not in param_watchers:
-                    param_watchers[what] = _WatcherList()
-                watchers = param_watchers[what]
-
-            if action == 'append':
-                watchers.append(watcher)
-            elif type(watchers) is _WatcherList:
-                if watchers._slots is None and watchers and watchers[0] is watcher:
-                    # Removal in registration order, inlined as it is common
-                    # and needs no index.
-                    list.pop(watchers, 0)
-                elif not watchers._discard(watcher):
-                    _remove_matching_watcher(watchers, watcher)
-            else:
-                _remove_matching_watcher(watchers, watcher)
-
-    def _watcher_lists(self_, watcher: Watcher, what: str, create: bool = True) -> list[list[Watcher]]:
-        """
-        Return the list holding ``watcher`` for each parameter it watches,
-        creating missing lists (and checking names) like
-        ``_register_watcher`` unless ``create`` is False, in which case
-        parameters without a list are left out.
-        """
-        inst = self_.self
-        if create and inst is not None and not inst._param__private.initialized:
-            raise RuntimeError(
-                '(Un)registering a watcher on a partially initialized Parameterized instance '
-                'is not allowed. Ensure you have called super().__init__(**) in the '
-                'Parameterized instance constructor before trying to set up a watcher.',
-            )
-
-        lists = []
-        cls_param = self_.cls.param
-        for parameter_name in watcher.parameter_names:
-            if parameter_name not in cls_param:
-                if not create:
-                    continue
-                raise ValueError("{} parameter was not found in list of "
-                                 "parameters of class {}".format(parameter_name, self_.cls.__name__))
-
-            if inst is not None and what == "value":
-                instance_watchers = inst._param__private.watchers
-                if create:
-                    if parameter_name not in instance_watchers:
-                        instance_watchers[parameter_name] = {}
-                    if what not in instance_watchers[parameter_name]:
-                        instance_watchers[parameter_name][what] = _WatcherList()
-                watchers = instance_watchers.get(parameter_name, {}).get(what)
-            else:
-                if create:
-                    param_watchers = self_[parameter_name].watchers
-                    if what not in param_watchers:
-                        param_watchers[what] = _WatcherList()
+        with _watcher_lock:
+            for watchers in _watcher_lists(
+                self_.self, self_.cls, watcher.parameter_names, what, True
+            ):
+                if action == 'append':
+                    watchers.append(watcher)
                 else:
-                    pobj = inst._param__private.params.get(parameter_name) if inst is not None else None
-                    if pobj is None:
-                        pobj = self_.objects(instance=False)[parameter_name]
-                    param_watchers = pobj.watchers
-                watchers = param_watchers.get(what)
-            if watchers is not None:
-                lists.append(watchers)
-        return lists
+                    _discard_watcher(watchers, watcher)
 
     def watch(
         self_,
@@ -6808,7 +6869,7 @@ class _InstancePrivate:
         self.dynamic_watchers = defaultdict(list, dynamic_watchers or ())
         self.params = {} if params is None else params
         self.refs = {} if refs is None else refs
-        self.watchers = {} if watchers is None else watchers
+        self.watchers = _WatcherStore() if watchers is None else watchers
         self.values = {} if values is None else values
 
     def __getstate__(self):
@@ -7125,6 +7186,8 @@ class Parameterized(metaclass=ParameterizedMetaclass):
                             watcher_args[2] = getattr(self, fn.__name__)
                         new_watchers.append(Watcher(*watcher_args))
                     param_watchers[p][attr] = _WatcherList(new_watchers)
+        if type(_param__private.watchers) is not _WatcherStore:
+            _param__private.watchers = _WatcherStore(_param__private.watchers)
 
         state.pop('param', None)
 

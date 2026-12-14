@@ -653,32 +653,59 @@ def _remove_watchers(watchers):
 class WatcherRegistrySuite:
     """Register and remove many watchers on one parameter of one owner."""
 
-    params = [['registration', 'reverse', 'random']]
-    param_names = ['order']
+    params = [['registration', 'reverse', 'random'], [1000, 10000]]
+    param_names = ['order', 'n']
 
-    def setup(self, order):
+    def setup(self, order, n):
         class P(param.Parameterized):
             x = param.Parameter(0)
 
         self.p = P()
-        self.fns = [lambda *events: None for _ in range(1000)]
-        indices = list(range(1000))
+        self.fns = [lambda *events: None for _ in range(n)]
+        indices = list(range(n))
         if order == 'reverse':
             indices.reverse()
         elif order == 'random':
             random.Random(0).shuffle(indices)
         self.indices = indices
 
-    def time_watch_unwatch_1000(self, order):
+    def time_watch_unwatch(self, order, n):
         p = self.p
         watchers = [p.param.watch(fn, 'x') for fn in self.fns]
         for i in self.indices:
             p.param.unwatch(watchers[i])
 
-    def time_watch_bulk_remove_1000(self, order):
+    def time_watch_bulk_remove(self, order, n):
         p = self.p
         watchers = [p.param.watch(fn, 'x') for fn in self.fns]
         _remove_watchers([watchers[i] for i in self.indices])
+
+
+class WatcherMembershipSuite:
+    """Check whether removed watchers are still registered."""
+
+    params = [1000, 10000]
+    param_names = ['n']
+
+    def setup(self, n):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.p = p = P()
+        watchers = [p.param.watch(lambda *events: None, 'x') for _ in range(n)]
+        self.removed = watchers[::2]
+        for w in self.removed:
+            p.param.unwatch(w)
+        registered = getattr(param.parameterized, '_watcher_registered', None)
+        if registered is None:
+            lst = p._param__private.watchers['x']['value']
+            registered = lst.__contains__
+        self.registered = registered
+
+    def time_membership_miss(self, n):
+        registered = self.registered
+        for w in self.removed:
+            registered(w)
 
 
 class WatcherDispatchSuite:

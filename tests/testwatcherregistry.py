@@ -2,12 +2,14 @@
 import copy
 import pickle
 import random
+import sys
+import threading
 
 import param
 import pytest
 
 from param.parameterized import (
-    Watcher, _WatcherList, _remove_watchers, _watcher_registered,
+    Watcher, _WatcherList, _WatcherStore, _remove_watchers, _watcher_registered,
 )
 
 
@@ -42,6 +44,11 @@ def dispatch(obj, log, name='a'):
 
 
 def value_list(obj, name='a'):
+    # The list as Param holds it, without exposing it through param.watchers.
+    return obj._param__private.watchers[name]['value']
+
+
+def exposed_list(obj, name='a'):
     return obj.param.watchers[name]['value']
 
 
@@ -233,9 +240,12 @@ def test_external_mutation(mutate, index_built):
     p = P()
     log, ws = watch_labels(p, range(5))
     extra = Watcher(*ws[0])._replace(fn=Recorder(log, 99))
-    lst = value_list(p)
     if index_built:
-        assert lst._contains(ws[4])
+        p.param.unwatch(ws[4])
+        p.param._register_watcher('append', ws[4])
+        assert value_list(p)._slots is not None
+    lst = exposed_list(p)
+    assert lst._exposed and lst._slots is None
     mutate(lst, ws, extra)
     model = list(lst)
     assert dispatch(p, log) == [w.fn.label for w in model]
@@ -271,8 +281,7 @@ def test_random_operations_match_plain_list():
         elif op < 0.95:
             p.param.unwatch(Watcher(*model[0])._replace(fn=Recorder(log, -1)))
         elif op < 0.97:
-            lst = value_list(p)
-            lst.reverse()
+            value_list(p).reverse()
             model.reverse()
         else:
             w = rng.choice(live)
@@ -500,3 +509,208 @@ def test_counting_watchers_for_leak_checks():
     _remove_watchers(ws[:2])
     assert len(p.param.watchers.get('a', {}).get('value', [])) == 3
     assert sum(len(w) for kinds in p.param.watchers.values() for w in kinds.values()) == 3
+
+
+def test_param_watchers_exposes_lists():
+    p = P()
+    w = p.param.watch(print, 'a')
+    assert type(p._param__private.watchers) is _WatcherStore
+    lst = value_list(p)
+    assert not lst._exposed
+    store = p.param.watchers
+    assert type(store) is dict and store is p.param.watchers
+    assert lst._exposed and store['a']['value'] is lst
+    # Lists created later in a dict someone else holds are exposed too.
+    p.param.watch(print, 'b')
+    assert store['b']['value']._exposed
+    p.param.unwatch(w)
+    assert lst == []
+
+
+def test_copies_get_an_unexposed_store():
+    p = PickleOwner()
+    p.param.watch(p.cb, 'a')
+    p.param.watchers
+    for clone in (copy.deepcopy(p), pickle.loads(pickle.dumps(p))):
+        assert type(clone._param__private.watchers) is _WatcherStore
+        assert not value_list(clone)._exposed
+
+
+@pytest.mark.parametrize('mutate', [
+    lambda lst, extra: lst.reverse(),
+    lambda lst, extra: lst.insert(1, extra),
+    lambda lst, extra: lst.__setitem__(0, extra),
+    lambda lst, extra: lst.__setitem__(slice(1, 3), [extra]),
+    lambda lst, extra: lst.__delitem__(1),
+    lambda lst, extra: lst.pop(0),
+    lambda lst, extra: lst.remove(lst[2]),
+    lambda lst, extra: lst.sort(key=lambda w: -w.fn.label),
+    lambda lst, extra: lst.append(extra),
+    lambda lst, extra: lst.extend([extra, extra]),
+    lambda lst, extra: lst.__iadd__([extra]),
+    lambda lst, extra: lst.__imul__(2),
+    lambda lst, extra: lst.clear(),
+], ids=lambda f: None)
+def test_indexed_list_tracks_list_methods(mutate):
+    # Changes through the list's methods keep the index of a list that only
+    # Param holds correct.
+    p = P()
+    log, ws = watch_labels(p, range(6))
+    extra = Watcher(*ws[0])._replace(fn=Recorder(log, 99))
+    lst = value_list(p)
+    p.param.unwatch(ws[5])
+    assert lst._slots is not None
+    mutate(lst, extra)
+    model = list(lst)
+    for w in [ws[3], extra, ws[0], ws[4], ws[1]]:
+        assert _watcher_registered(w) is any(x is w for x in model)
+        p.param.unwatch(w)
+        for i, x in enumerate(model):
+            if x is w:
+                del model[i]
+                break
+        assert len(lst) == len(model) and all(a is b for a, b in zip(lst, model))
+    assert dispatch(p, log) == [w.fn.label for w in model]
+
+
+def test_exposed_copy_ahead_removes_first_occurrence():
+    p = P()
+    log, (a, m, b, tail) = watch_labels(p, ['a', 'm', 'b', 'tail'])
+    p.param.unwatch(tail)
+    lst = exposed_list(p)
+    list.__setitem__(lst, 0, b)
+    b.remove()
+    assert [w.fn.label for w in lst] == ['m', 'b']
+    assert dispatch(p, log) == ['m', 'b']
+
+
+def test_exposed_identity_before_equal_watcher():
+    # The identical watcher is removed even when an equal one comes first.
+    p = P()
+    log, (a, m) = watch_labels(p, ['a', 'm'])
+    lst = exposed_list(p)
+    equal = Watcher(*a)
+    list.__setitem__(lst, slice(None), [equal, m, a])
+    a.remove()
+    assert len(lst) == 2 and lst[0] is equal and lst[1] is m
+
+
+def test_setter_plain_list_removes_identity_first():
+    p = P()
+    log, (a, b) = watch_labels(p, ['a', 'b'])
+    equal = Watcher(*b)
+    plain = [equal, a, b]
+    p.param.watchers = {'a': {'value': plain}}
+    b.remove()
+    assert len(plain) == 2 and plain[0] is equal and plain[1] is a
+    Watcher(*a).remove()
+    assert len(plain) == 1 and plain[0] is equal
+
+
+def test_watchers_setter_accepts_tuples_for_dispatch():
+    p = P()
+    log, (w,) = watch_labels(p, ['w'])
+    p.param.watchers = {'a': {'value': (w,)}}
+    assert dispatch(p, log) == ['w']
+
+
+@pytest.mark.parametrize('n', [4, 40])
+@pytest.mark.parametrize('exposed', [False, True])
+def test_bulk_removal_fallback_in_request_order(n, exposed):
+    # [a, b, m, a] with a and b equal: removing [Watcher(*a), a] one at a
+    # time removes the first a by fields, then the other a by identity.
+    p = P()
+    log = []
+    a = p.param.watch(Recorder(log, 'a'), 'a')
+    b = Watcher(*a)
+    m = p.param.watch(Recorder(log, 'm'), 'a')
+    filler = [p.param.watch(Recorder(log, i), 'a') for i in range(n)]
+    lst = exposed_list(p) if exposed else value_list(p)
+    lst[:] = [a, b, m, a, *filler]
+    expected = [b, m, *filler[1::2]]
+    _remove_watchers([Watcher(*a), a, *filler[::2]])
+    assert len(lst) == len(expected) and all(x is y for x, y in zip(lst, expected))
+
+
+@pytest.mark.parametrize('exposed', [False, True])
+def test_bulk_removal_matches_sequential(exposed):
+    rng = random.Random(7)
+    for _ in range(20):
+        p, q = P(), P()
+        log, wp = watch_labels(p, range(60))
+        _, wq = watch_labels(q, range(60))
+        lst = exposed_list(p) if exposed else value_list(p)
+        if rng.random() < 0.5:
+            p.param.unwatch(wp[-1])
+            p.param._register_watcher('append', wp[-1])
+        for _ in range(10):
+            lst.insert(rng.randrange(len(lst)), rng.choice(wp))
+        drop = rng.sample(wp, 30) + [Watcher(*w) for w in rng.sample(wp, 5)]
+        rng.shuffle(drop)
+        expected = list(lst)
+        for w in drop:
+            i = next((i for i, x in enumerate(expected) if x is w), None)
+            if i is None:
+                i = next((i for i, x in enumerate(expected) if x == w), None)
+            if i is not None:
+                del expected[i]
+        before_q = list(value_list(q))
+        _remove_watchers(drop)
+        assert len(lst) == len(expected) and all(x is y for x, y in zip(lst, expected))
+        assert value_list(q) == before_q
+        assert dispatch(p, log) == [w.fn.label for w in expected]
+
+
+@pytest.mark.parametrize('exposed', [False, True])
+@pytest.mark.parametrize('seed', [0, 1, 2])
+def test_concurrent_removal_keeps_other_watchers(seed, exposed):
+    p = P()
+    ws = [p.param.watch(lambda *events: None, 'a') for _ in range(2000)]
+    lst = exposed_list(p) if exposed else value_list(p)
+    shuffled = list(ws)
+    random.Random(seed).shuffle(shuffled)
+    removed = shuffled[:1600]
+    barrier = threading.Barrier(4)
+
+    def work(t):
+        barrier.wait()
+        for w in removed[t::4]:
+            w.remove()
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=work, args=(t,)) for t in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(interval)
+    gone = {id(w) for w in removed}
+    expected = [w for w in ws if id(w) not in gone]
+    assert len(lst) == len(expected) and all(x is y for x, y in zip(lst, expected))
+
+
+def test_reverse_order_removal_frees_tail_slots():
+    p = P()
+    ws = [p.param.watch(print, 'a') for _ in range(200)]
+    lst = value_list(p)
+    p.param.unwatch(ws[-1])
+    assert lst._slots is not None
+    for w in reversed(ws[:-1]):
+        p.param.unwatch(w)
+        assert not lst._dead
+    assert lst == [] and lst._slots == {}
+
+
+def test_membership_miss_keeps_index():
+    p = P()
+    ws = [p.param.watch(print, 'a') for _ in range(50)]
+    p.param.unwatch(ws[10])
+    lst = value_list(p)
+    slots = lst._slots
+    assert slots is not None
+    assert not _watcher_registered(ws[10])
+    assert not _watcher_registered(Watcher(*ws[1]))
+    assert lst._slots is slots

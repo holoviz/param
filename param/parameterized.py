@@ -31,7 +31,7 @@ from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
 from functools import partial, wraps, reduce
-from itertools import chain, count
+from itertools import chain
 from operator import itemgetter, attrgetter
 from types import FunctionType, MethodType
 
@@ -68,6 +68,15 @@ _P = t.ParamSpec("_P")
 _R = t.TypeVar("_R", covariant=True)
 
 from . import serializer
+from ._refs import (  # noqa: F401
+    _bump_ref_epoch,
+    _FlatRefs,
+    _LiveDependencyInfo,
+    _ref_epoch,
+    _reference_transforms,
+    _resolve_dep,
+    register_reference_transform,
+)
 from ._watchers import (
     Event, Watcher, _WatcherList, _WatcherStore, _change_watcher, _owner_lock,
     _remove_watchers,
@@ -207,21 +216,6 @@ docstring_describe_params = True  # Add parameter description to class
 object_count = 0
 warning_count = 0
 
-# Hook to apply to depends and bind arguments to turn them into valid parameters
-_reference_transforms: list[t.Callable[[t.Any], t.Any]] = []
-
-def register_reference_transform(transform):
-    """
-    Append a transform to extract potential parameter dependencies
-    from an object.
-
-    Parameters
-    ----------
-    transform: Callable[Any, Any]
-
-    """
-    return _reference_transforms.append(transform)
-
 def transform_reference(arg):
     """
     Apply transforms to turn objects which should be treated like
@@ -280,18 +274,6 @@ class _WeakInvalidator:
         if method is not None:
             return method(*events)
 
-# Bumped whenever an object's references change, so `rx` can memoise walks
-# over the graph those references are part of. `next()` on a count does not
-# lose concurrent bumps the way `+= 1` can; this relies on the GIL or on
-# CPython's per-object locking.
-_ref_counter = count(1)
-_ref_epoch = [0]
-
-
-def _bump_ref_epoch() -> None:
-    _ref_epoch[0] = next(_ref_counter)
-
-
 def _watch_ref_change(owner: 'Parameterized', name: str, callback: Callable[[], t.Any]) -> None:
     """Notify ``callback`` when a reference is replaced without a value change."""
     private = owner._param__private
@@ -320,6 +302,7 @@ def _notify_ref_changes(owner, name, ref_changed, settle_changed):
     if settle_changed:
         _notify_async_ref_settle_change(owner, name)
 
+
 def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     """
     Evaluate a function after resolving its dependencies.
@@ -332,8 +315,19 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     kwargs: dict[str, t.Any] = {}
     dinfo: dict[str, t.Any] = getattr(function, "_dinfo", {})
     if dinfo:
-        arg_deps = dinfo.get("dependencies", ())
-        kw_deps: dict[str, t.Any] = dinfo.get("kw", {})
+        if isinstance(dinfo, _LiveDependencyInfo):
+            arg_deps, kw_deps = dinfo.args, dinfo.refs.raw
+            if get_method_owner(function) is None:
+                args = tuple(resolve_value(dep) for dep in arg_deps)
+                # Async binds capture Parameters now but evaluate nested functions when run.
+                bound = hasattr(function, '__bound_function__')
+                kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items()
+                          if not bound or isinstance(dep, Parameter)}
+                return function(*args, **kwargs)
+            # On methods only explicit Parameters are arguments, not references or names.
+        else:
+            arg_deps = dinfo.get("dependencies", ())
+            kw_deps = dinfo.get("kw", {})
         if kw_deps or any(isinstance(d, Parameter) for d in arg_deps):
             resolved_args: list[t.Any] = []
             for dep in arg_deps:
@@ -441,27 +435,12 @@ def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
     reference = transform_reference(reference)
     if hasattr(reference, '_dinfo'):
         dinfo = getattr(reference, '_dinfo', {})
-        args = list(dinfo.get('dependencies', []))
-        kwargs = list(dinfo.get('kw', {}).values())
-        refs = []
-        for arg in (args + kwargs):
-            if isinstance(arg, str):
-                owner = get_method_owner(reference)
-                if owner is None:
-                    msg = f'Cannot resolve reference {arg!r} on {reference!r} since it is not a method.'
-                    raise ValueError(msg)
-                if arg in owner.param:
-                    arg = owner.param[arg]
-                elif '.' in arg:
-                    path = arg.split('.')
-                    arg = owner
-                    for attr in path[:-1]:
-                        arg = getattr(arg, attr)
-                    arg = arg.param[path[-1]]
-                else:
-                    arg = getattr(owner, arg)
-            refs.extend(resolve_ref(arg))
-        return refs
+        if isinstance(dinfo, _LiveDependencyInfo):
+            if not dinfo.args:
+                return dinfo.refs.parameters()
+            return [p for arg in dinfo.args for p in _resolve_dep(reference, arg)] + dinfo.refs.parameters()
+        deps = chain(dinfo.get('dependencies', ()), dinfo.get('kw', {}).values())
+        return [p for arg in deps for p in _resolve_dep(reference, arg)]
     elif isinstance(reference, Parameter):
         return [reference]
     return []
@@ -1390,7 +1369,8 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True):
     """
     deps, dynamic_deps = [], []
     dinfo = getattr(minfo.method, "_dinfo", {})
-    for d in dinfo.get('dependencies', list(minfo.cls.param)):
+    specs = dinfo.args if isinstance(dinfo, _LiveDependencyInfo) else dinfo.get('dependencies', list(minfo.cls.param))
+    for d in specs:
         ddeps, ddynamic_deps = (minfo.cls if minfo.inst is None else minfo.inst).param._spec_to_obj(d, dynamic, intermediate)
         dynamic_deps += ddynamic_deps
         for dep in ddeps:

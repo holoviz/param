@@ -110,14 +110,14 @@ from itertools import chain, count
 from functools import partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
-from .depends import depends
+from .depends import depends, _depends_impl
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator,
+    _watch_ref_change, _WeakInvalidator, _FlatRefs,
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
@@ -2419,23 +2419,14 @@ def bind(
     if isinstance(fn_dep, Parameter) or hasattr(fn_dep, '_dinfo'):
         dependencies['__fn'] = fn_dep
 
-    # Extract dependencies from args and kwargs
     for i, p in enumerate(args):
-        if hasattr(p, '_dinfo'):
-            for j, arg in enumerate(p._dinfo['dependencies']):
-                dependencies[f'__arg{i}_arg{j}'] = arg
-            for kw, kwarg in p._dinfo['kw'].items():
-                dependencies[f'__arg{i}_arg_{kw}'] = kwarg
-        elif isinstance(p, Parameter):
+        if isinstance(p, Parameter) or hasattr(p, '_dinfo'):
             dependencies[f'__arg{i}'] = p
     for kw, v in kwargs.items():
-        if hasattr(v, '_dinfo'):
-            for j, arg in enumerate(v._dinfo['dependencies']):
-                dependencies[f'__kwarg_{kw}_arg{j}'] = arg
-            for pkw, kwarg in v._dinfo['kw'].items():
-                dependencies[f'__kwarg_{kw}_{pkw}'] = kwarg
-        elif isinstance(v, Parameter):
+        if isinstance(v, Parameter):
             dependencies[kw] = v
+        elif hasattr(v, '_dinfo'):
+            dependencies[f'__kwarg_{kw}'] = v
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
         combined_args = []
@@ -2499,9 +2490,6 @@ def bind(
             evaled: Iterable[t.Any] = eval_fn()(*combined_args, **combined_kwargs)
             for val in evaled:
                 yield val
-        wrapper_fn = t.cast('Callable', depends)(**dependencies, watch=watch)(wrapped_gen)
-        t.cast('t.Any', wrapped_gen)._dinfo = wrapper_fn._dinfo
-        t.cast('t.Any', wrapped_gen)._watchers = wrapper_fn._watchers
         wrapped = wrapped_gen
     elif inspect.isasyncgenfunction(function):
         async def wrapped_async_gen(*wargs, **wkwargs):
@@ -2516,12 +2504,8 @@ def bind(
             evaled: t.Any = eval_fn()(*combined_args, **combined_kwargs)
             async for val in evaled:
                 yield val
-        wrapper_fn = t.cast('Callable', depends)(**dependencies, watch=watch)(wrapped_async_gen)
-        t.cast('t.Any', wrapped_async_gen)._dinfo = wrapper_fn._dinfo
-        t.cast('t.Any', wrapped_async_gen)._watchers = wrapper_fn._watchers
         wrapped = wrapped_async_gen
     elif iscoroutinefunction(function):
-        @t.cast('Callable', depends)(**dependencies, watch=watch)
         async def wrapped_coro(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(
                 wargs, wkwargs, asynchronous=True
@@ -2534,7 +2518,6 @@ def bind(
             return await evaled
         wrapped = wrapped_coro
     else:
-        @t.cast('t.Any', depends)(**dependencies, watch=watch)
         def wrapped_sync(*wargs, **wkwargs):
             combined_args, combined_kwargs = combine_arguments(wargs, wkwargs)
             if not process_failures:
@@ -2544,6 +2527,9 @@ def bind(
             return eval_fn()(*combined_args, **combined_kwargs)
         wrapped = wrapped_sync
     t.cast('t.Any', wrapped).__bound_function__ = function
+    wrapper_fn = _depends_impl(wrapped, watch=watch, **dependencies)
+    t.cast('t.Any', wrapped)._dinfo = wrapper_fn._dinfo
+    t.cast('t.Any', wrapped)._watchers = wrapper_fn._watchers
     t.cast('t.Any', wrapped).rx = reactive_ops(wrapped)
     _reactive_display_objs.add(wrapped)
     for name, accessor in _display_accessors.items():
@@ -3666,11 +3652,8 @@ class rx:
         """
         Return this node's override channel, creating it on first use.
 
-        The channel is the parameter a consumer watches to hear that this node's
-        inputs were overridden. A consumer resolves what it depends on once, when
-        it is created, so the channel is minted as soon as a node is consumed as
-        a reference (see ``_rx_transform``) rather than when an override is first
-        set. A node never consumed as a reference never allocates one.
+        Consumers subscribe before the first override, so ``_RxRefs`` includes
+        the channel when a consumer first reads the node's dependencies.
         """
         if self._override_channel is None:
             self._override_channel = Trigger(internal=True)
@@ -4757,6 +4740,22 @@ def _input_live_params(arg: t.Any) -> set[tuple[int, str | None]]:
     return live
 
 
+class _RxRefs(_FlatRefs):
+    """The override channel must be visible even before the first override."""
+
+    __slots__ = ()
+
+    def parameters(self):
+        node = self.raw['__node']
+        return [*node._params, node._ensure_override_channel().param.value]
+
+    def _dynamic(self):
+        return False
+
+    def _flatten(self):
+        return {f'__arg{i}': p for i, p in enumerate(self.parameters())}
+
+
 def _rx_transform(obj):
     if not isinstance(obj, rx):
         return obj
@@ -4768,13 +4767,9 @@ def _rx_transform(obj):
         if obj._skipped or value is Skip or value is Undefined:
             raise Skip
         return value
-    # Binding the override channel wakes a consumer created before an override
-    # exists. Caching is sound because a node's parameters are fixed at
-    # construction, and this runs on every resolve of the reference.
-    binding = bind(
-        resolve, *obj._params, obj._ensure_override_channel().param.value,
-        process_failures=True
-    )
+    binding = bind(resolve, process_failures=True)
+    info = t.cast('t.Any', binding)._dinfo
+    info['kw'] = info.refs = _RxRefs({'__node': obj})
     obj._ref_binding = binding
     return binding
 

@@ -6,7 +6,7 @@ import gc
 import param
 import pytest
 
-from param.parameterized import resolve_ref
+from param.parameterized import resolve_ref, transform_reference
 from param.reactive import bind, rx
 
 
@@ -58,6 +58,17 @@ def test_dependencies_bind_order(p):
     f = bind(lambda b, a: a + b, p.param.b, p.param.a)
     assert f.rx.dependencies == (p.param.b, p.param.a)
     assert rx(f).rx.dependencies == (p.param.b, p.param.a)
+
+
+def test_rx_binding_dependency_view(p):
+    expr = rx(p.param.a)
+    binding = transform_reference(expr)
+    kw = binding._dinfo['kw']
+    assert kw['__arg0'] is p.param.a
+    assert list(kw.values()) == resolve_ref(expr)
+    assert list(bind(abs, expr)._dinfo['kw']) == ['__arg0_arg___arg0', '__arg0_arg___arg1']
+    with pytest.raises(TypeError):
+        kw['__arg0'] = p.param.b
 
 
 def test_dependencies_method(p):

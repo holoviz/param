@@ -755,6 +755,39 @@ class ParameterUnboundSlotSuite:
         self.p.default
 
 
+class DependencyInfoSuite:
+
+    def setup(self):
+        class Source(param.Parameterized):
+            value = param.Number(1)
+
+        self.value = Source().param.value
+        self.bound = param.bind(abs, self.value)
+        self.nested = param.bind(abs, self.bound)
+        self.deep = param.bind(abs, self.nested)
+        self.time_resolve_deep()
+        self.time_read_parameter()
+        self.time_read_nested_values()
+
+    def time_bind(self):
+        param.bind(abs, self.value)
+
+    def time_bind_nested(self):
+        param.bind(abs, self.bound)
+
+    def time_rx(self):
+        param.rx(self.value)
+
+    def time_resolve_deep(self):
+        return param.parameterized.resolve_ref(self.deep)
+
+    def time_read_parameter(self):
+        return self.bound._dinfo['kw']['__arg0']
+
+    def time_read_nested_values(self):
+        return tuple(self.nested._dinfo['kw'].values())
+
+
 class RxChainSuite:
     """Value write on the root of a chain of ``n`` ``rx`` nodes with a watcher on the tail."""
 

@@ -117,10 +117,11 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator, _remove_watchers
+    _watch_ref_change, _WeakInvalidator,
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
+from ._watchers import _remove_watchers
 
 if t.TYPE_CHECKING:
     import builtins

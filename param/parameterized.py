@@ -68,10 +68,10 @@ _P = t.ParamSpec("_P")
 _R = t.TypeVar("_R", covariant=True)
 
 from . import serializer
-from ._watchers import (  # noqa: F401
-    Event, Watcher, _Watcher, _WatcherList, _WatcherStore, _discard_watcher, _find_watcher,
-    _remove_watchers, _same_watcher, _watcher_lists, _watcher_lock,
-    _watcher_registered,
+from ._watchers import (
+    Event, Watcher, _WatcherList, _WatcherStore, _change_watcher, _owner_lock,
+    _remove_watchers,
+    _Watcher,  # noqa: F401 (defined here before the move)
 )
 from ._utils import (
     DEFAULT_SIGNATURE,
@@ -2521,15 +2521,16 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             if obj_param is None:
                 obj_param = obj.param
             if type(watchers) is _WatcherList:
-                if watchers._dead:
-                    watchers._live()
-                ordered = watchers[:]
+                # Skip tombstones in the copy rather than compacting the
+                # shared list, which would drop its index. A Watcher is a
+                # non-empty tuple, so filter(None, ...) keeps every watcher.
+                ordered = list(filter(None, watchers)) if watchers._dead else watchers[:]
                 try:
                     ordered.sort(key=_watcher_precedence)
                 except AttributeError:
-                    # A removal on another thread left a tombstone between
-                    # the compaction and the copy.
-                    ordered = [w for w in ordered if w is not None]
+                    # A removal on another thread left a tombstone after
+                    # _dead was read.
+                    ordered = list(filter(None, ordered))
                     ordered.sort(key=_watcher_precedence)
             elif type(watchers) is list:
                 ordered = watchers[:]
@@ -3042,7 +3043,7 @@ class Parameters:
         private = self_.self._param__private
         store = private.watchers
         if type(store) is _WatcherStore:
-            with _watcher_lock:
+            with _owner_lock(self_.self):
                 # Re-read: another thread may have swapped it, or registered.
                 store = private.watchers
                 if type(store) is _WatcherStore:
@@ -3060,7 +3061,7 @@ class Parameters:
     def watchers(self_, value):
         if self_.self is None:
             raise TypeError('Setting `.param.watchers` is only supported on a Parameterized instance, not class.')
-        with _watcher_lock:
+        with _owner_lock(self_.self):
             self_.self._param__private.watchers = value
 
     @property
@@ -4811,14 +4812,7 @@ class Parameters:
         watcher: Watcher,
         what: str = 'value'
     ):
-        with _watcher_lock:
-            for watchers in _watcher_lists(
-                self_.self, self_.cls, watcher.parameter_names, what, True
-            ):
-                if action == 'append':
-                    watchers.append(watcher)
-                else:
-                    _discard_watcher(watchers, watcher)
+        _change_watcher(self_.self, self_.cls, watcher, what, action == 'append')
 
     def watch(
         self_,

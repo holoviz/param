@@ -2,6 +2,7 @@
 # See "Writing benchmarks" in the asv docs for more information.
 
 import random
+import threading
 
 import param
 
@@ -639,10 +640,19 @@ class WatcherSuite:
         self.p.x0 += 1
 
 
+def _private_watchers_api(name):
+    # The registry helpers are private API in param._watchers; return None
+    # on versions without them so the suites also run against older commits.
+    try:
+        from param import _watchers
+    except ImportError:
+        return None
+    return getattr(_watchers, name, None)
+
+
 def _remove_watchers(watchers):
-    # Bulk removal is private API; fall back to removing one by one on
-    # versions without it so the suite also runs against older commits.
-    bulk = getattr(param.parameterized, '_remove_watchers', None)
+    # Remove one by one on versions without bulk removal.
+    bulk = _private_watchers_api('_remove_watchers')
     if bulk is None:
         for w in watchers:
             w.remove()
@@ -699,7 +709,10 @@ class WatcherDuplicateSuite:
 
 
 class WatcherMembershipSuite:
-    """Check whether removed watchers are still registered."""
+    """
+    Check by identity whether removed watchers are still registered. Older
+    versions have no helper for it and scan the list, as callers had to.
+    """
 
     params = [1000, 10000]
     param_names = ['n']
@@ -713,16 +726,110 @@ class WatcherMembershipSuite:
         self.removed = watchers[::2]
         for w in self.removed:
             p.param.unwatch(w)
-        registered = getattr(param.parameterized, '_watcher_registered', None)
+        registered = _private_watchers_api('_watcher_registered')
         if registered is None:
             lst = p._param__private.watchers['x']['value']
-            registered = lst.__contains__
+
+            def registered(watcher):
+                return any(w is watcher for w in lst)
         self.registered = registered
 
     def time_membership_miss(self, n):
         registered = self.registered
         for w in self.removed:
             registered(w)
+
+
+class WatcherExposedSuite:
+    """
+    Register and remove many watchers on a list exposed by reading
+    ``param.watchers``, which is searched by scanning instead of an index.
+    """
+
+    params = [['registration', 'reverse', 'random'], [1000, 10000]]
+    param_names = ['order', 'n']
+
+    def setup(self, order, n):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.p = P()
+        self.p.param.watchers
+        self.fns = [lambda *events: None for _ in range(n)]
+        indices = list(range(n))
+        if order == 'reverse':
+            indices.reverse()
+        elif order == 'random':
+            random.Random(0).shuffle(indices)
+        self.indices = indices
+
+    def time_watch_unwatch(self, order, n):
+        p = self.p
+        watchers = [p.param.watch(fn, 'x') for fn in self.fns]
+        for i in self.indices:
+            p.param.unwatch(watchers[i])
+
+
+class WatcherInterleavedSuite:
+    """
+    Remove half of many watchers one at a time, setting the parameter to
+    its current value after each removal.
+    """
+
+    params = [['registration', 'random'], [2000]]
+    param_names = ['order', 'n']
+
+    def setup(self, order, n):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.p = P()
+        self.fns = [lambda *events: None for _ in range(n)]
+        indices = list(range(0, n, 2))
+        if order == 'random':
+            random.Random(0).shuffle(indices)
+        self.indices = indices
+
+    def time_remove_and_set(self, order, n):
+        p = self.p
+        watchers = [p.param.watch(fn, 'x') for fn in self.fns]
+        for i in self.indices:
+            p.param.unwatch(watchers[i])
+            p.x = 0
+        _remove_watchers(watchers[1::2])
+
+
+class WatcherThreadsSuite:
+    """
+    Threads that each watch 5 callbacks on their own object, set it and
+    remove them again. Free-threaded builds show contention on any lock
+    shared between unrelated objects.
+    """
+
+    params = [1, 8]
+    param_names = ['threads']
+    rounds = 500
+
+    def setup(self, n):
+        class P(param.Parameterized):
+            x = param.Parameter(0)
+
+        self.objs = [P() for _ in range(n)]
+
+    def _work(self, obj):
+        fns = [lambda *events: None for _ in range(5)]
+        for i in range(self.rounds):
+            watchers = [obj.param.watch(fn, 'x') for fn in fns]
+            obj.x = i
+            for w in watchers:
+                w.remove()
+
+    def time_watch_set_remove(self, n):
+        threads = [threading.Thread(target=self._work, args=(obj,)) for obj in self.objs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
 
 
 class WatcherDispatchSuite:

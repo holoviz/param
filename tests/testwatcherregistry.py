@@ -9,7 +9,7 @@ import param
 import pytest
 
 from param._watchers import (
-    _WatcherList, _WatcherStore, _remove_watchers, _watcher_registered,
+    _WatcherList, _WatcherStore, _owner_lock, _remove_watchers, _watcher_registered,
 )
 from param.parameterized import Watcher
 
@@ -817,8 +817,12 @@ def test_unexposed_removal_leaves_order_and_dispatch(order):
         p.param.unwatch(w)
     keep = [w for w in ws if w not in drop]
     assert contents(lst) == keep
+    raw, slots = list.copy(lst), lst._slots
     assert dispatch(p, log) == [w.fn.label for w in keep]
-    assert not lst._dead
+    # Dispatch skips tombstones in its own copy: the shared list and its
+    # index are left as they were.
+    assert lst._slots is slots
+    assert list.__len__(lst) == len(raw) and all(a is b for a, b in zip(lst, raw))
 
 
 class R(param.Parameterized):
@@ -833,14 +837,14 @@ def _set_code():
         if inspect.isfunction(c.cell_contents)
     )
     lines, start = inspect.getsourcelines(fn)
-    offset = next(i for i, line in enumerate(lines) if 'ordered = watchers[:]' in line)
+    offset = next(i for i, line in enumerate(lines) if 'filter(None, watchers)' in line)
     return fn.__code__, start + offset
 
 
 @pytest.mark.parametrize('tombstone', [False, True])
 def test_removal_before_dispatch_copy_keeps_other_watchers(tombstone):
     # Removes a watcher at the point where another thread could run between
-    # the compaction and the copy of the list in Parameter.__set__.
+    # reading _dead and copying the list in Parameter.__set__.
     r = R()
     log, ws = watch_labels(r, range(12))
     if tombstone:
@@ -930,12 +934,120 @@ class TestWatcherEventLocation:
         assert parameterized.Event is _watchers.Event
         assert parameterized.Watcher.__module__ == 'param.parameterized'
         assert parameterized.Event.__module__ == 'param.parameterized'
+        assert parameterized._Watcher.__module__ == 'param.parameterized'
         assert repr(parameterized.Event('value', 'x', None, None, 1, 2, 'set')).startswith('Event(')
 
     def test_pickle_roundtrip_by_reference(self):
         ev = param.parameterized.Event('value', 'x', None, None, 1, 2, 'set')
         w = param.parameterized.Watcher(None, None, len, 'args', True, ('x',), 'value', False)
-        for obj in (ev, w):
+        base = param.parameterized._Watcher(*w)
+        for obj in (ev, w, base):
             data = pickle.dumps(obj)
             assert b'param.parameterized' in data and b'param._watchers' not in data
             assert pickle.loads(data) == obj
+
+
+def test_bulk_removal_is_all_or_nothing():
+    # Every watcher is validated before any is removed.
+    p = P()
+    log, ws = watch_labels(p, range(4))
+    bad = ws[2]._replace(parameter_names=('bogus',))
+    with pytest.raises(ValueError, match='bogus'):
+        _remove_watchers([ws[0], ws[1], bad, ws[3]])
+    assert all(_watcher_registered(w) for w in ws)
+    assert dispatch(p, log) == [0, 1, 2, 3]
+
+
+def test_watch_with_bad_name_registers_nothing():
+    p = P()
+    log = []
+    with pytest.raises(ValueError, match='bogus'):
+        p.param.watch(Recorder(log, 'x'), ['a', 'bogus'])
+    assert contents(value_list(p)) == []
+    assert dispatch(p, log) == []
+
+
+def test_inplace_multiply_on_list_with_tombstones():
+    p = P()
+    log, ws = watch_labels(p, range(12))
+    lst = value_list(p)
+    p.param.unwatch(ws[4])
+    assert lst._dead == 1
+    lst *= 2
+    keep = [w for w in ws if w is not ws[4]]
+    assert lst._dead == 0 and contents(lst) == keep * 2
+    assert dispatch(p, log) == [w.fn.label for w in keep * 2]
+    p.param.unwatch(ws[0])
+    assert contents(lst) == keep[1:] + keep
+
+
+def test_dispatch_keeps_index_across_interleaved_removal():
+    p = P()
+    log, ws = watch_labels(p, range(100))
+    lst = value_list(p)
+    keep = list(ws)
+    for w in ws[::2]:
+        p.param.unwatch(w)
+        keep.remove(w)
+        slots = lst._slots
+        assert dispatch(p, log) == [x.fn.label for x in keep]
+        assert lst._slots is slots
+
+
+def test_lists_use_their_owners_lock():
+    class S(param.Parameterized):
+        a = param.Number(0)
+        c = param.Number(0, per_instance=False)
+
+    s1, s2 = S(), S()
+    s1.param.watch(lambda e: None, 'a')
+    s1.param.watch(lambda e: None, 'a', what='constant')
+    s1.param.watch(lambda e: None, 'c', what='constant')
+    s2.param.watch(lambda e: None, 'c', what='constant')
+    S.param.watch(lambda e: None, 'a')
+    assert value_list(s1)._lock is _owner_lock(s1)
+    assert s1.param['a'].watchers['constant']._lock is _owner_lock(s1)
+    # A per_instance=False Parameter is shared with the class: its list is
+    # guarded by the class's lock whichever instance registers on it.
+    shared = S.param['c'].watchers['constant']
+    assert s1.param['c'] is S.param['c'] and len(shared) == 2
+    assert shared._lock is _owner_lock(S)
+    assert S.param['a'].watchers['value']._lock is _owner_lock(S)
+
+
+def test_concurrent_watch_on_separate_and_shared_owners():
+    class S(param.Parameterized):
+        a = param.Number(0)
+        c = param.Number(0, per_instance=False)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        objs = [S() for _ in range(4)]
+        barrier = threading.Barrier(len(objs))
+        errors = []
+
+        def work(obj):
+            barrier.wait()
+            try:
+                for i in range(200):
+                    calls = []
+                    ws = [obj.param.watch(lambda e: calls.append(1), 'a') for _ in range(5)]
+                    sw = obj.param.watch(lambda e: None, 'c', what='constant')
+                    obj.a = i + 1
+                    assert len(calls) == 5
+                    _remove_watchers(ws)
+                    sw.remove()
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=work, args=(o,)) for o in objs]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert not errors
+        assert all(contents(value_list(o)) == [] for o in objs)
+        assert list(S.param['c'].watchers['constant']) == []
+    finally:
+        sys.setswitchinterval(interval)

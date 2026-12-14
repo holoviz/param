@@ -3,6 +3,8 @@
 import asyncio
 import copy
 import gc
+import pickle
+import threading
 import warnings
 import weakref
 
@@ -1413,6 +1415,25 @@ def test_param_depends_on_undefined_attribute():
     assert "Dependency 'p2' could not be resolved" in str(excinfo.value)
 
 
+class _WatchedSource(param.Parameterized):
+    a = param.Integer(1)
+
+
+_watched_source = _WatchedSource()
+
+
+class _SourceObserver(param.Parameterized):
+    calls = param.List()
+
+    @param.depends(param.bind(lambda a: a + 1, _watched_source.param.a), watch=True)
+    def f(self):
+        self.calls.append(_watched_source.a)
+
+
+def _value_watchers(obj, name='a'):
+    return obj.param.watchers.get(name, {}).get('value', [])
+
+
 class TestParamDependsReferences:
     """``depends(watch=True)`` on an ``rx`` expression or a bound function."""
 
@@ -1633,9 +1654,10 @@ class TestParamDependsReferences:
 
             x = param.Integer(0)
 
-        Q()
+        q = Q()
         p.a = 2
         assert order == ['method', 'user']
+        del q
 
     async def test_method_async_on_rx_and_string(self, p):
         expr = p.param.a.rx() + 1
@@ -1687,3 +1709,95 @@ class TestParamDependsReferences:
         copy.deepcopy(p)
         p.a = 3
         assert q.calls == [3]
+
+    def test_pickle_source_omits_observer(self):
+        n_watchers = len(_value_watchers(_watched_source))
+        q = _SourceObserver()
+        q.private = 'DRW-SENTINEL-ONLY'
+        data = pickle.dumps(_watched_source)
+        assert b'DRW-SENTINEL-ONLY' not in data
+        restored = pickle.loads(data)
+        assert len(_value_watchers(restored)) == n_watchers
+        restored.a += 1
+        assert q.calls == []
+        _watched_source.a += 1
+        assert q.calls == [_watched_source.a]
+
+    def test_deepcopy_source_with_uncopyable_observer(self):
+        n_watchers = len(_value_watchers(_watched_source))
+        q = _SourceObserver()
+        q.lock = threading.Lock()
+        source_copy = copy.deepcopy(_watched_source)
+        assert len(_value_watchers(source_copy)) == n_watchers
+        source_copy.a += 1
+        assert q.calls == []
+        _watched_source.a += 1
+        assert q.calls == [_watched_source.a]
+
+    @pytest.mark.parametrize('kind', ['rx', 'bind'])
+    def test_method_on_keyword_reference(self, p, kind):
+        if kind == 'rx':
+            dep = p.param.a.rx() + 1
+        else:
+            dep = param.bind(lambda a: a + 1, p.param.a)
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(x=dep, watch=True)
+            def f(self):
+                self.calls.append(p.a)
+
+        q = Q()
+        p.a = 3
+        assert q.calls == [3]
+        assert q.param.method_dependencies('f') == []
+
+    def test_method_on_positional_and_keyword_references(self, p):
+        expr = p.param.a.rx() + 1
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(expr, y=p.param.b, z=param.bind(lambda a: a, p.param.a), watch=True)
+            def f(self):
+                self.calls.append((p.a, p.b))
+
+        q = Q()
+        p.b = 5
+        p.a = 4
+        assert q.calls == [(1, 5), (4, 5)]
+        with param.parameterized.batch_call_watchers(p):
+            p.a = 6
+            p.b = 7
+        assert q.calls == [(1, 5), (4, 5), (6, 7)]
+
+    def test_function_direct_with_bind_first(self, p):
+        calls = []
+        f = param.bind(lambda a, b: calls.append((a, b)), p.param.a)
+        wrapped = param.depends(f, p.param.b, watch=True)
+        p.b = 3
+        assert calls == [(1, 3)]
+        assert callable(wrapped)
+
+    def test_function_decorated_after_bind_explicitly(self, p):
+        calls = []
+        f = param.bind(lambda a, b: calls.append((a, b)), p.param.a)
+        param.depends(p.param.b, watch=True)(f)
+        p.b = 3
+        assert calls == [(1, 3)]
+
+    def test_method_on_parameter_then_bind(self, p):
+        bound = param.bind(lambda a: a * 10, p.param.a)
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(p.param.b, bound, watch=True)
+            def f(self):
+                self.calls.append(bound())
+
+        q = Q()
+        p.a = 2
+        p.b = 3
+        assert q.calls == [20, 20]

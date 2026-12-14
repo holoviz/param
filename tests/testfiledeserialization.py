@@ -1,8 +1,8 @@
 """Test deserialization routines that read from file."""
 import unittest
 
-import pytest
 import param
+import pytest
 import sys
 
 from unittest import skipIf
@@ -75,7 +75,7 @@ feather_skip = skipIf(feather is None, "pyarrow.feather is not available")
 parquet_skip = skipIf(parquet is None, "fastparquet and pyarrow are not available")
 hdf5_skip = skipIf(hdf5 is None, "pytables is not available")
 
-# Recent PyTables warns when pandas stores metadata (e.g. the index name) as a
+# PyTables 3.12 (already in conda-forge's 3.11.1 build 14) warns when pandas stores metadata (e.g. the index name) as a
 # pickled attribute. Matching on the message keeps this working for releases
 # that do not have tables.exceptions.PickleSecurityWarning.
 hdf5_pickle_warning = pytest.mark.filterwarnings(

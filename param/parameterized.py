@@ -2501,10 +2501,13 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             if obj_param is None:
                 obj_param = obj.param
             if type(watchers) is _WatcherList:
-                # Skip tombstones in the copy rather than compacting the
-                # shared list, which would drop its index. A Watcher is a
-                # non-empty tuple, so filter(None, ...) keeps every watcher.
-                ordered = list(filter(None, watchers)) if watchers._dead else watchers[:]
+                # Copy first, atomically, then skip tombstones in the copy:
+                # filtering the shared list would iterate it while another
+                # thread may compact it. A Watcher is a non-empty tuple, so
+                # filter(None, ...) keeps every watcher.
+                ordered = watchers[:]
+                if watchers._dead:
+                    ordered = list(filter(None, ordered))
                 try:
                     ordered.sort(key=_watcher_precedence)
                 except AttributeError:

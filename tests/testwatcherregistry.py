@@ -829,7 +829,7 @@ class R(param.Parameterized):
     a = param.Parameter(0)
 
 
-def _set_code():
+def _set_code(marker):
     import inspect
     # Parameter.__set__ is wrapped by instance_descriptor.
     fn = next(
@@ -837,25 +837,19 @@ def _set_code():
         if inspect.isfunction(c.cell_contents)
     )
     lines, start = inspect.getsourcelines(fn)
-    offset = next(i for i, line in enumerate(lines) if 'filter(None, watchers)' in line)
+    offset = next(i for i, line in enumerate(lines) if marker in line)
     return fn.__code__, start + offset
 
 
-@pytest.mark.parametrize('tombstone', [False, True])
-def test_removal_before_dispatch_copy_keeps_other_watchers(tombstone):
-    # Removes a watcher at the point where another thread could run between
-    # reading _dead and copying the list in Parameter.__set__.
-    r = R()
-    log, ws = watch_labels(r, range(12))
-    if tombstone:
-        ws[7].remove()
-    code, line = _set_code()
+def _set_pausing_at(obj, marker, action):
+    """Set ``obj.a`` and run ``action`` once when ``__set__`` reaches ``marker``."""
+    code, line = _set_code(marker)
     hits = []
 
     def local(frame, event, arg):
         if event == 'line' and frame.f_lineno == line and not hits:
             hits.append(line)
-            ws[3].remove()
+            action()
         return local
 
     def tracer(frame, event, arg):
@@ -864,12 +858,48 @@ def test_removal_before_dispatch_copy_keeps_other_watchers(tombstone):
     old = sys.gettrace()
     sys.settrace(tracer)
     try:
-        r.a = 1
+        obj.a = 1
     finally:
         sys.settrace(old)
     assert hits
+
+
+@pytest.mark.parametrize('tombstone', [False, True])
+def test_removal_before_dispatch_copy_keeps_other_watchers(tombstone):
+    # Removes a watcher just before Parameter.__set__ copies the list.
+    r = R()
+    log, ws = watch_labels(r, range(12))
+    if tombstone:
+        ws[7].remove()
+    _set_pausing_at(r, 'ordered = watchers[:]', ws[3].remove)
     assert r.a == 1
     assert log == [i for i in range(12) if i != 3 and not (tombstone and i == 7)]
+
+
+@pytest.mark.parametrize('tombstones', [0, 30])
+def test_compaction_after_dispatch_copy_keeps_every_copied_watcher(tombstones):
+    # Another thread removes enough watchers to compact the shared list
+    # between Parameter.__set__ copying it and reading _dead. Every watcher
+    # in the copy is still called, and tombstones in it are skipped even
+    # though the compaction reset _dead.
+    r = R()
+    log, ws = watch_labels(r, range(80))
+    for w in ws[1:1 + tombstones]:
+        w.remove()
+    lst = value_list(r)
+    assert lst._dead == tombstones
+    live = [w.fn.label for w in contents(lst)]
+
+    def remove():
+        # Stop at the removal that compacts the list.
+        for w in ws[1 + tombstones:-1]:
+            w.remove()
+            if not lst._dead:
+                break
+        assert None not in lst and len(lst) < 80 - tombstones
+
+    _set_pausing_at(r, 'if watchers._dead:', remove)
+    assert log == live
 
 
 def test_concurrent_set_and_remove_delivers_to_survivors():
@@ -1051,3 +1081,122 @@ def test_concurrent_watch_on_separate_and_shared_owners():
         assert list(S.param['c'].watchers['constant']) == []
     finally:
         sys.setswitchinterval(interval)
+
+
+def _owners_on_two_stripes(cls):
+    a = cls()
+    while True:
+        b = cls()
+        if _owner_lock(b) is not _owner_lock(a):
+            return a, b
+
+
+def test_plain_list_shared_by_two_owners_removes_the_right_watcher():
+    # A list put in place through param.watchers on two owners is guarded by
+    # its own lock, not by either owner's: a removal on one owner cannot run
+    # between another owner's removal finding its position and deleting it.
+    p, q = _owners_on_two_stripes(P)
+    shared = []
+    p.param.watchers = {'a': {'value': shared}}
+    q.param.watchers = {'a': {'value': shared}}
+    a = p.param.watch(lambda e: None, 'a')
+    b = q.param.watch(lambda e: None, 'a')
+    c = p.param.watch(lambda e: None, 'a')
+    assert shared == [a, b, c]
+
+    code = param._watchers._discard_watcher.__code__
+    import inspect
+    lines, start = inspect.getsourcelines(param._watchers._discard_watcher)
+    line = start + next(i for i, ln in enumerate(lines) if 'if i >= 0:' in ln)
+    other = threading.Thread(target=a.remove, daemon=True)
+    paused = []
+
+    def local(frame, event, arg):
+        if event == 'line' and frame.f_lineno == line and not paused:
+            paused.append(True)
+            other.start()
+            # Blocked on the list's lock until this removal finishes.
+            other.join(0.2)
+            paused.append(other.is_alive())
+        return local
+
+    def tracer(frame, event, arg):
+        return local if frame.f_code is code else None
+
+    old = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        b.remove()
+    finally:
+        sys.settrace(old)
+    other.join(10)
+    assert not other.is_alive()
+    assert paused == [True, True]
+    assert shared == [c]
+
+
+class _RegistersOnEq:
+    """Callable whose ``__eq__`` registers a watcher on another owner."""
+
+    def __init__(self, target, barrier):
+        self.target = target
+        self.barrier = barrier
+
+    def __call__(self, *events):
+        pass
+
+    def __eq__(self, other):
+        try:
+            self.barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        self.target.param.watch(lambda e: None, 'a')
+        return False
+
+    __hash__ = object.__hash__
+
+
+def test_fallback_equality_runs_outside_the_lock():
+    # Removing a stale handle compares fields, which runs user code. With
+    # each owner's comparison registering on the other owner, comparing
+    # under the owner's lock would deadlock two threads.
+    p, q = _owners_on_two_stripes(P)
+    barrier = threading.Barrier(2, timeout=2)
+    stale = []
+    for owner, target in ((p, q), (q, p)):
+        w = owner.param.watch(lambda e: None, 'a')
+        w.remove()
+        stale.append(w)
+        owner.param.watch(_RegistersOnEq(target, barrier), 'a')
+    errors = []
+
+    def remove(w):
+        try:
+            w.remove()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=remove, args=(w,), daemon=True) for w in stale]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    assert not any(th.is_alive() for th in threads)
+    assert not errors
+    assert len(contents(value_list(p))) == len(contents(value_list(q))) == 2
+
+
+def test_exposed_list_remove_matches_list_semantics():
+    p = P()
+    w = p.param.watch(print, 'a')
+    twin = Watcher(*w)
+    lst = p.param.watchers['a']['value']
+    lst.insert(0, twin)
+    assert lst == [twin, w] and twin is not w
+    # Like list.remove: the first item equal to the argument goes.
+    lst.remove(w)
+    assert len(lst) == 1 and lst[0] is w
+    lst.remove(w)
+    assert lst == []
+    with pytest.raises(ValueError):
+        lst.remove(w)

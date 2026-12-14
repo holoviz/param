@@ -2031,3 +2031,28 @@ def test_changed_comparison_runs_once_per_event(count_changed, what):
     set_x([{'a': 1}] if what == 'value' else 3)
     assert len(count_changed) == 1
     assert acc.call_count() == 1
+
+
+def test_param_legacy_watchers_alias_discards_queued_watchers():
+    # HoloViews' annotators clear the batched queue the Param 1.x way.
+    class P(param.Parameterized):
+        x = param.Number(0)
+        y = param.Number(0)
+
+    a = P()
+    calls = []
+    a.param.watch(lambda *e: calls.append(len(e)), 'x')
+    a.param.watch(lambda *e: None, 'y')
+
+    a.param._BATCH_WATCH = True
+    a.x = 1
+    a.param._BATCH_WATCH = False
+    assert a.param._watchers is a.param._state_watchers
+    assert len(a.param._watchers) == 1
+    a.param._watchers = []
+    a.param._events = []
+    assert a.param._state_watchers == []
+
+    with batch_call_watchers(a):
+        a.y = 5
+    assert calls == []

@@ -3128,6 +3128,10 @@ class Parameters:
     def _state_watchers(self_, value):
         self_.self_or_cls._param__private.parameters_state['watchers'] = value
 
+    # Param 1.x name of the batched-watcher queue, still assigned by
+    # downstream code (e.g. HoloViews' annotators) to discard queued watchers.
+    _watchers = _state_watchers
+
     @property
     def watchers(self_):
         """Dictionary of instance watchers."""

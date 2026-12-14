@@ -3129,7 +3129,8 @@ class Parameters:
         self_.self_or_cls._param__private.parameters_state['watchers'] = value
 
     # Param 1.x name of the batched-watcher queue, still assigned by
-    # downstream code (e.g. HoloViews' annotators) to discard queued watchers.
+    # downstream code (e.g. HoloViews' annotators) to discard queued watchers;
+    # new code should use discard_events.
     _watchers = _state_watchers
 
     @property

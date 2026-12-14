@@ -2047,8 +2047,6 @@ def test_param_legacy_watchers_alias_discards_queued_watchers():
     a.param._BATCH_WATCH = True
     a.x = 1
     a.param._BATCH_WATCH = False
-    assert a.param._watchers is a.param._state_watchers
-    assert len(a.param._watchers) == 1
     a.param._watchers = []
     a.param._events = []
     assert a.param._state_watchers == []

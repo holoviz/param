@@ -645,3 +645,44 @@ def test_nested_schema_describes_only_a_single_declared_class():
     assert props['either']['anyOf'][0] == {'type': 'object'}
     assert props['rec']['anyOf'][0] == {'type': 'object'}
     assert 'properties' in props['child']['anyOf'][0]
+
+
+class _LegacyInner(param.Parameterized):
+    x = param.Integer(1)
+
+
+class _LegacyOuter(param.Parameterized):
+    n = param.Integer(0, bounds=(0, 10), doc="A number")
+    child = param.ClassSelector(class_=_LegacyInner, default=None)
+    kids = param.List(item_type=_LegacyInner)
+
+
+@pytest.mark.parametrize('mode', ['json', 'dict'])
+def test_legacy_schema_is_flat_mapping_of_properties(mode):
+    kwargs = {'mode': mode, 'safe': False}
+    document = _LegacyOuter.param.schema(**kwargs)
+    legacy = _LegacyOuter.param.schema(legacy=True, **kwargs)
+    assert list(legacy) == list(document['properties'])
+    assert legacy['n'] == document['properties']['n']
+    assert '$schema' not in legacy
+
+
+def test_legacy_schema_inlines_defs():
+    legacy = _LegacyOuter.param.schema(legacy=True)
+    assert '$ref' not in json.dumps(legacy)
+    assert legacy['child']['anyOf'][0]['properties']['x']['type'] == 'integer'
+    assert legacy['kids']['items']['properties']['x']['type'] == 'integer'
+
+
+def test_legacy_schema_subset_and_instance():
+    obj = _LegacyOuter(n=3)
+    legacy = obj.param.schema(legacy=True, subset=['n'])
+    assert legacy == {'n': obj.param.schema(subset=['n'])['properties']['n']}
+
+
+def test_legacy_schema_refuses_recursive_class():
+    class Rec(param.Parameterized):
+        me = param.ClassSelector(class_=param.Parameterized, default=None)
+    Rec.param.me.class_ = Rec
+    with pytest.raises(ValueError, match='recursive'):
+        Rec.param.schema(legacy=True)

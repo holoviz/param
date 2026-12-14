@@ -78,8 +78,8 @@ from ._refs import (  # noqa: F401
     register_reference_transform,
 )
 from ._watchers import (
-    Event, Watcher, _WatcherList, _WatcherStore, _change_watcher, _owner_lock,
-    _remove_watchers,
+    Event, Watcher, _WatcherList, _WatcherStore, _WatchersView, _build_store,
+    _change_watcher, _owner_lock, _remove_watchers,
     _Watcher,  # noqa: F401 (defined here before the move)
 )
 from ._utils import (
@@ -2496,8 +2496,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
             # Copy watchers here since they may be modified inplace during
             # iteration. Slicing then sorting in place is faster than
-            # sorted() on a list subclass such as _WatcherList, but the
-            # param.watchers setter also accepts other iterables.
+            # sorted() on a list subclass such as _WatcherList, but
+            # Parameter.watchers is public and may hold other iterables.
             if obj_param is None:
                 obj_param = obj.param
             if type(watchers) is _WatcherList:
@@ -3020,32 +3020,27 @@ class Parameters:
 
     @property
     def watchers(self_):
-        """Dictionary of instance watchers."""
+        """
+        Live mapping of the instance's watchers,
+        ``{parameter_name: {what: watchers}}``.
+
+        Each ``watchers`` sequence reads like a list of the registered
+        watchers; its list methods (e.g. ``reverse()``) change the
+        registry. Assigning to ``.param.watchers`` or to one of its
+        entries replaces those registrations with copies of the given
+        sequences.
+        """
         if self_.self is None:
             raise TypeError('Accessing `.param.watchers` is only supported on a Parameterized instance, not class.')
-        private = self_.self._param__private
-        store = private.watchers
-        if type(store) is _WatcherStore:
-            with _owner_lock(self_.self):
-                # Re-read: another thread may have swapped it, or registered.
-                store = private.watchers
-                if type(store) is _WatcherStore:
-                    # Whoever gets the dict may change its lists in ways the
-                    # _WatcherList index can't see: expose them before the
-                    # dict is published.
-                    for by_what in store.values():
-                        for watchers in by_what.values():
-                            if type(watchers) is _WatcherList:
-                                watchers._expose()
-                    store = private.watchers = dict(store)
-        return store
+        return _WatchersView(self_.self)
 
     @watchers.setter
     def watchers(self_, value):
         if self_.self is None:
             raise TypeError('Setting `.param.watchers` is only supported on a Parameterized instance, not class.')
+        store = _build_store(self_.self, value)
         with _owner_lock(self_.self):
-            self_.self._param__private.watchers = value
+            self_.self._param__private.watchers = store
 
     @property
     def self_or_cls(self_) -> Parameterized | type[Parameterized]:
@@ -6658,24 +6653,26 @@ class Parameterized(metaclass=ParameterizedMetaclass):
 
         # When making a copy the internal watchers have to be
         # recreated and point to the new instance
-        if _param__private.watchers:
-            param_watchers = _param__private.watchers
-            for p, attrs in param_watchers.items():
-                for attr, watchers in attrs.items():
-                    new_watchers = []
-                    for watcher in watchers:
-                        if watcher is None:
-                            continue
-                        watcher_args = list(watcher)
-                        if watcher.inst is not None:
-                            watcher_args[0] = self
-                        fn = watcher.fn
-                        if hasattr(fn, '_watcher_name'):
-                            watcher_args[2] = _m_caller(self, fn._watcher_name)
-                        elif get_method_owner(fn) is watcher.inst:
-                            watcher_args[2] = getattr(self, fn.__name__)
-                        new_watchers.append(Watcher(*watcher_args))
-                    param_watchers[p][attr] = _WatcherList(new_watchers, exposed=True)
+        store = _WatcherStore()
+        lock = _owner_lock(self)
+        for p, attrs in _param__private.watchers.items():
+            store[p] = by_what = {}
+            for attr, watchers in attrs.items():
+                new_watchers = []
+                for watcher in watchers:
+                    if watcher is None:
+                        continue
+                    watcher_args = list(watcher)
+                    if watcher.inst is not None:
+                        watcher_args[0] = self
+                    fn = watcher.fn
+                    if hasattr(fn, '_watcher_name'):
+                        watcher_args[2] = _m_caller(self, fn._watcher_name)
+                    elif get_method_owner(fn) is watcher.inst:
+                        watcher_args[2] = getattr(self, fn.__name__)
+                    new_watchers.append(Watcher(*watcher_args))
+                by_what[attr] = _WatcherList(new_watchers, lock=lock)
+        _param__private.watchers = store
 
         state.pop('param', None)
 

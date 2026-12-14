@@ -9,7 +9,8 @@ import param
 import pytest
 
 from param._watchers import (
-    _WatcherList, _WatcherStore, _owner_lock, _remove_watchers, _watcher_registered,
+    _WatcherList, _WatcherSequence, _WatcherStore, _WatchersView, _list_lock,
+    _owner_lock, _remove_watchers, _watcher_registered,
 )
 from param.parameterized import Watcher
 
@@ -45,7 +46,7 @@ def dispatch(obj, log, name='a'):
 
 
 def value_list(obj, name='a'):
-    # The list as Param holds it, without exposing it through param.watchers.
+    # The indexed list as Param holds it, behind the param.watchers view.
     return obj._param__private.watchers[name]['value']
 
 
@@ -54,7 +55,7 @@ def contents(lst):
     return [w for w in lst if w is not None]
 
 
-def exposed_list(obj, name='a'):
+def view_list(obj, name='a'):
     return obj.param.watchers[name]['value']
 
 
@@ -85,10 +86,12 @@ def test_registry_lists_are_lists():
     assert p.param.watchers == {'a': {'value': [w]}}
 
 
-def test_class_and_what_watchers_use_registry():
+def test_class_and_what_watchers_use_plain_lists():
+    # Parameter.watchers is a public dict anyone holding the Parameter may
+    # change, so its lists stay plain lists, searched by identity.
     w = P.param.watch(print, 'a')
     try:
-        assert type(P.param['a'].watchers['value']) is _WatcherList
+        assert type(P.param['a'].watchers['value']) is list
         assert _watcher_registered(w)
     finally:
         P.param.unwatch(w)
@@ -96,7 +99,7 @@ def test_class_and_what_watchers_use_registry():
 
     p = P()
     w = p.param.watch(print, 'a', what='bounds')
-    assert type(p.param['a'].watchers['bounds']) is _WatcherList
+    assert type(p.param['a'].watchers['bounds']) is list
     assert _watcher_registered(w)
     p.param.unwatch(w)
     assert p.param['a'].watchers['bounds'] == []
@@ -218,31 +221,24 @@ def test_reverse_changes_dispatch_order():
 
 @pytest.mark.parametrize('mutate', [
     lambda lst, ws, extra: lst.reverse(),
-    lambda lst, ws, extra: list.reverse(lst),
     lambda lst, ws, extra: lst.__setitem__(slice(1, 3), [extra]),
-    lambda lst, ws, extra: list.__setitem__(lst, 1, extra),
-    lambda lst, ws, extra: list.__setitem__(lst, slice(None), [extra, *ws[::-1]]),
+    lambda lst, ws, extra: lst.__setitem__(1, extra),
+    lambda lst, ws, extra: lst.__setitem__(slice(None), [extra, *ws[::-1]]),
     lambda lst, ws, extra: lst.insert(0, extra),
-    lambda lst, ws, extra: list.insert(lst, 2, extra),
-    lambda lst, ws, extra: list.append(lst, extra),
+    lambda lst, ws, extra: lst.append(extra),
     lambda lst, ws, extra: lst.extend([extra]),
     lambda lst, ws, extra: lst.__iadd__([extra]),
     lambda lst, ws, extra: lst.remove(ws[2]),
-    lambda lst, ws, extra: list.remove(lst, ws[2]),
     lambda lst, ws, extra: lst.pop(0),
-    lambda lst, ws, extra: list.pop(lst, 1),
+    lambda lst, ws, extra: lst.pop(),
     lambda lst, ws, extra: lst.__delitem__(slice(0, 2)),
-    lambda lst, ws, extra: list.__delitem__(lst, 0),
+    lambda lst, ws, extra: lst.__delitem__(0),
     lambda lst, ws, extra: lst.sort(key=lambda w: -w.fn.label),
-    lambda lst, ws, extra: list.sort(lst, key=lambda w: -w.fn.label),
     lambda lst, ws, extra: lst.clear(),
-    lambda lst, ws, extra: list.clear(lst),
-    lambda lst, ws, extra: lst.__imul__(2),
-    lambda lst, ws, extra: lst.__imul__(0),
-    lambda lst, ws, extra: (list.insert(lst, 0, extra), list.pop(lst)),
+    lambda lst, ws, extra: (lst.insert(0, extra), lst.pop()),
 ], ids=lambda f: None)
 @pytest.mark.parametrize('index_built', [False, True])
-def test_external_mutation(mutate, index_built):
+def test_mutation_through_view(mutate, index_built):
     p = P()
     log, ws = watch_labels(p, range(5))
     extra = Watcher(*ws[0])._replace(fn=Recorder(log, 99))
@@ -251,10 +247,11 @@ def test_external_mutation(mutate, index_built):
         p.param._register_watcher('append', ws[4])
         value_list(p)._index()
         assert value_list(p)._slots is not None
-    lst = exposed_list(p)
-    assert lst._exposed and lst._slots is None
+    lst = view_list(p)
+    assert type(lst) is _WatcherSequence
     mutate(lst, ws, extra)
     model = list(lst)
+    assert type(value_list(p)) is _WatcherList
     assert dispatch(p, log) == [w.fn.label for w in model]
     for w in [extra, *ws]:
         assert _watcher_registered(w) is any(x is w for x in model)
@@ -416,13 +413,18 @@ def test_setstate_upgrades_plain_lists():
     assert type(value_list(clone)) is _WatcherList
 
 
-def test_watchers_setter_and_plain_lists():
+def test_watchers_setter_copies_into_indexed_lists():
     p = P()
     log, (w,) = watch_labels(p, ['w'])
-    p.param.watchers = {'a': {'value': [w]}}
+    given = {'a': {'value': [w]}}
+    p.param.watchers = given
     assert dispatch(p, log) == ['w']
     x = p.param.watch(Recorder(log, 'x'), 'a')
-    assert type(value_list(p)) is list
+    assert type(p._param__private.watchers) is _WatcherStore
+    assert type(value_list(p)) is _WatcherList
+    assert given == {'a': {'value': [w]}}
+    given['a']['value'].clear()
+    assert dispatch(p, log) == ['w', 'x']
     assert _watcher_registered(x)
     p.param.unwatch(w)
     assert dispatch(p, log) == ['x']
@@ -518,35 +520,126 @@ def test_counting_watchers_for_leak_checks():
     assert sum(len(w) for kinds in p.param.watchers.values() for w in kinds.values()) == 3
 
 
-def test_param_watchers_exposes_lists():
+def test_param_watchers_is_a_live_view():
     p = P()
     w = p.param.watch(print, 'a')
-    assert type(p._param__private.watchers) is _WatcherStore
     lst = value_list(p)
-    assert not lst._exposed
-    store = p.param.watchers
-    assert type(store) is dict and store is p.param.watchers
-    assert lst._exposed and store['a']['value'] is lst
-    # Lists created later in a dict someone else holds are exposed too.
-    p.param.watch(print, 'b')
-    assert store['b']['value']._exposed
+    view = p.param.watchers
+    assert type(view) is _WatchersView
+    assert type(p._param__private.watchers) is _WatcherStore and value_list(p) is lst
+    assert view == {'a': {'value': [w]}} and {'a': {'value': [w]}} == view
+    assert view['a'] == {'value': [w]} and view['a']['value'] == [w]
+    assert view != {'a': {'value': []}}
+    assert repr(view) == repr({'a': {'value': [w]}})
+    assert list(view) == ['a'] and len(view) == 1 and dict(view.items())['a']['value'] == [w]
+    with pytest.raises(KeyError):
+        view['b']
+    with pytest.raises(KeyError):
+        view['a']['bounds']
+    # Registrations made after reading show up in the same view.
+    x = p.param.watch(print, 'b')
+    assert view['b']['value'] == [x]
     p.param.unwatch(w)
-    assert lst == []
+    assert view['a']['value'] == [] and not view['a']['value']
+    # The setter replaces the store, and existing views follow it.
+    seq = view['b']['value']
+    p.param.watchers = {}
+    assert view == {} and len(seq) == 0 and list(seq) == []
+
+
+def test_view_mappings_change_the_registry():
+    p = P()
+    log, (w, x) = watch_labels(p, ['w', 'x'])
+    view = p.param.watchers
+    given = [x, w]
+    view['a'] = {'value': given}
+    assert type(value_list(p)) is _WatcherList and value_list(p) is not given
+    assert dispatch(p, log) == ['x', 'w']
+    view['a']['value'] = [w]
+    assert type(value_list(p)) is _WatcherList
+    assert dispatch(p, log) == ['w']
+    p.param.unwatch(w)
+    assert dispatch(p, log) == [] and given == [x, w]
+    y = p.param.watch(Recorder(log, 'y'), 'a')
+    del view['a']['value']
+    assert dispatch(p, log) == [] and not _watcher_registered(y)
+    p.param.watch(Recorder(log, 'z'), 'a')
+    del view['a']
+    assert 'a' not in view and dispatch(p, log) == []
+    view.setdefault('a', {}).setdefault('value', []).append(y)
+    assert type(value_list(p)) is _WatcherList and _watcher_registered(y)
+    assert dispatch(p, log) == ['y']
+    view.clear()
+    assert view == {} and dispatch(p, log) == []
+
+
+def test_view_sequence_reads_like_a_list():
+    p = P()
+    _, ws = watch_labels(p, range(12))
+    p.param.unwatch(ws[3])
+    p.param.unwatch(ws[7])
+    live = [w for i, w in enumerate(ws) if i not in (3, 7)]
+    seq = view_list(p)
+    assert value_list(p)._dead == 2
+    assert len(seq) == 10 and list(seq) == live and list(reversed(seq)) == live[::-1]
+    assert seq[0] is live[0] and seq[-1] is live[-1] and seq[3] is live[3]
+    assert seq[2:5] == live[2:5]
+    assert seq.index(live[4]) == 4 and seq.count(live[4]) == 1
+    assert Watcher(*live[1]) in seq and ws[3] not in seq
+    assert seq.copy() == live and type(seq.copy()) is list
+    assert seq == view_list(p) and seq != live[:-1]
+    assert repr(seq) == repr(live)
+    with pytest.raises(TypeError):
+        hash(seq)
+    with pytest.raises(TypeError):
+        seq *= 2
+
+
+def test_unwatch_after_reading_watchers_uses_the_index():
+    p = P()
+    ws = [p.param.watch(print, 'a') for _ in range(50)]
+    for _ in p.param.watchers['a']['value']:
+        pass
+    p.param.unwatch(ws[10])
+    lst = value_list(p)
+    assert lst._slots is not None and lst._dead == 1
+    _remove_watchers(ws[20:30])
+    assert lst._slots is not None and len(view_list(p)) == 39
+
+
+def test_same_setter_dict_on_two_owners_stays_independent():
+    p, q = P(), P()
+    shared = {'a': {'value': []}}
+    p.param.watchers = shared
+    q.param.watchers = shared
+    a = p.param.watch(print, 'a')
+    b = q.param.watch(print, 'a')
+    assert p.param.watchers == {'a': {'value': [a]}}
+    assert q.param.watchers == {'a': {'value': [b]}}
+    assert shared == {'a': {'value': []}}
 
 
 @pytest.mark.parametrize('roundtrip', [copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p))])
-def test_copies_keep_saved_watchers_alias_live(roundtrip):
+def test_saved_view_follows_copies(roundtrip):
     p = PickleOwner()
     p.param.watch(p.cb, 'a')
     p.saved = p.param.watchers
     clone = roundtrip(p)
-    assert clone.saved is clone.param.watchers
-    assert clone.param.watchers['a']['value']._exposed
+    assert type(clone.saved) is _WatchersView and clone.saved == clone.param.watchers
+    assert clone.saved['a']['value'][0].inst is clone
     clone.a += 1
     assert clone.calls == 1
-    clone.saved.clear()
+    clone.saved['a']['value'].clear()
     clone.a += 1
     assert clone.calls == 1
+    assert len(p.param.watchers['a']['value']) == 1
+
+
+def test_view_pickles_and_copies_by_owner():
+    p = PickleOwner()
+    w = p.param.watch(p.cb, 'a')
+    assert copy.copy(p.param.watchers)['a']['value'] == [w]
+    assert copy.copy(view_list(p)) == [w]
 
 
 @pytest.mark.parametrize('roundtrip', [copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p))])
@@ -597,38 +690,40 @@ def test_indexed_list_tracks_list_methods(mutate):
     assert dispatch(p, log) == [w.fn.label for w in model]
 
 
-def test_exposed_copy_ahead_removes_first_occurrence():
+def test_view_copy_ahead_removes_first_occurrence():
     p = P()
     log, (a, m, b, tail) = watch_labels(p, ['a', 'm', 'b', 'tail'])
     p.param.unwatch(tail)
-    lst = exposed_list(p)
-    list.__setitem__(lst, 0, b)
+    lst = view_list(p)
+    lst[0] = b
     b.remove()
     assert [w.fn.label for w in lst] == ['m', 'b']
     assert dispatch(p, log) == ['m', 'b']
 
 
-def test_exposed_identity_before_equal_watcher():
+def test_view_identity_before_equal_watcher():
     # The identical watcher is removed even when an equal one comes first.
     p = P()
     log, (a, m) = watch_labels(p, ['a', 'm'])
-    lst = exposed_list(p)
+    lst = view_list(p)
     equal = Watcher(*a)
-    list.__setitem__(lst, slice(None), [equal, m, a])
+    lst[:] = [equal, m, a]
     a.remove()
     assert len(lst) == 2 and lst[0] is equal and lst[1] is m
 
 
-def test_setter_plain_list_removes_identity_first():
+def test_setter_list_removes_identity_first():
     p = P()
     log, (a, b) = watch_labels(p, ['a', 'b'])
     equal = Watcher(*b)
     plain = [equal, a, b]
     p.param.watchers = {'a': {'value': plain}}
     b.remove()
-    assert len(plain) == 2 and plain[0] is equal and plain[1] is a
+    lst = view_list(p)
+    assert len(lst) == 2 and lst[0] is equal and lst[1] is a
     Watcher(*a).remove()
-    assert len(plain) == 1 and plain[0] is equal
+    assert len(lst) == 1 and lst[0] is equal
+    assert len(plain) == 3
 
 
 def test_watchers_setter_accepts_tuples_for_dispatch():
@@ -639,8 +734,8 @@ def test_watchers_setter_accepts_tuples_for_dispatch():
 
 
 @pytest.mark.parametrize('n', [4, 40])
-@pytest.mark.parametrize('exposed', [False, True])
-def test_bulk_removal_fallback_in_request_order(n, exposed):
+@pytest.mark.parametrize('view', [False, True])
+def test_bulk_removal_fallback_in_request_order(n, view):
     # [a, b, m, a] with a and b equal: removing [Watcher(*a), a] one at a
     # time removes the first a by fields, then the other a by identity.
     p = P()
@@ -649,21 +744,21 @@ def test_bulk_removal_fallback_in_request_order(n, exposed):
     b = Watcher(*a)
     m = p.param.watch(Recorder(log, 'm'), 'a')
     filler = [p.param.watch(Recorder(log, i), 'a') for i in range(n)]
-    lst = exposed_list(p) if exposed else value_list(p)
+    lst = view_list(p) if view else value_list(p)
     lst[:] = [a, b, m, a, *filler]
     expected = [b, m, *filler[1::2]]
     _remove_watchers([Watcher(*a), a, *filler[::2]])
     assert len(contents(lst)) == len(expected) and all(x is y for x, y in zip(contents(lst), expected))
 
 
-@pytest.mark.parametrize('exposed', [False, True])
-def test_bulk_removal_matches_sequential(exposed):
+@pytest.mark.parametrize('view', [False, True])
+def test_bulk_removal_matches_sequential(view):
     rng = random.Random(7)
     for _ in range(20):
         p, q = P(), P()
         log, wp = watch_labels(p, range(60))
         _, wq = watch_labels(q, range(60))
-        lst = exposed_list(p) if exposed else value_list(p)
+        lst = view_list(p) if view else value_list(p)
         if rng.random() < 0.5:
             p.param.unwatch(wp[-1])
             p.param._register_watcher('append', wp[-1])
@@ -685,12 +780,12 @@ def test_bulk_removal_matches_sequential(exposed):
         assert dispatch(p, log) == [w.fn.label for w in expected]
 
 
-@pytest.mark.parametrize('exposed', [False, True])
+@pytest.mark.parametrize('view', [False, True])
 @pytest.mark.parametrize('seed', [0, 1, 2])
-def test_concurrent_removal_keeps_other_watchers(seed, exposed):
+def test_concurrent_removal_keeps_other_watchers(seed, view):
     p = P()
     ws = [p.param.watch(lambda *events: None, 'a') for _ in range(2000)]
-    lst = exposed_list(p) if exposed else value_list(p)
+    lst = view_list(p) if view else value_list(p)
     shuffled = list(ws)
     random.Random(seed).shuffle(shuffled)
     removed = shuffled[:1600]
@@ -744,7 +839,7 @@ class Q(param.Parameterized):
     a = param.Number(0, bounds=(-1e9, 1e9))
 
 
-def test_class_level_lists_are_exposed_to_direct_mutation():
+def test_class_level_plain_lists_tolerate_direct_mutation():
     Q.param.a.watchers.pop('value', None)
     log = []
     a, m, b, tail = (Q.param.watch(Recorder(log, n), 'a') for n in ['a', 'm', 'b', 'tail'])
@@ -758,7 +853,7 @@ def test_class_level_lists_are_exposed_to_direct_mutation():
         Q.param.a.watchers.pop('value', None)
 
 
-def test_metadata_lists_are_exposed_to_direct_mutation():
+def test_metadata_plain_lists_tolerate_direct_mutation():
     q = Q()
     log = []
     a, m, b, tail = (q.param.watch(Recorder(log, n), 'a', 'bounds') for n in ['a', 'm', 'b', 'tail'])
@@ -792,7 +887,7 @@ def test_concurrent_first_read_keeps_registration():
                 t.start()
             for t in threads:
                 t.join()
-            assert seen[0] is seen[1] is q.param.watchers
+            assert seen[0] == seen[1] == q.param.watchers
             assert len(seen[0]['a']['value']) == 1
             q.a = 1
             assert calls == [1]
@@ -808,7 +903,7 @@ def test_watchers_setter_accepts_mapping_for_dispatch():
 
 
 @pytest.mark.parametrize('order', ['front', 'middle', 'random'])
-def test_unexposed_removal_leaves_order_and_dispatch(order):
+def test_removal_leaves_order_and_dispatch(order):
     p = P()
     log, ws = watch_labels(p, range(300))
     drop = {'front': ws[:250], 'middle': ws[50:250], 'random': random.Random(3).sample(ws, 250)}[order]
@@ -1036,13 +1131,15 @@ def test_lists_use_their_owners_lock():
     s2.param.watch(lambda e: None, 'c', what='constant')
     S.param.watch(lambda e: None, 'a')
     assert value_list(s1)._lock is _owner_lock(s1)
-    assert s1.param['a'].watchers['constant']._lock is _owner_lock(s1)
-    # A per_instance=False Parameter is shared with the class: its list is
-    # guarded by the class's lock whichever instance registers on it.
+    assert _list_lock(value_list(s1)) is _owner_lock(s1)
+    # Parameter.watchers lists are plain lists guarded by their own
+    # identity, whichever owner registers on them: a per_instance=False
+    # Parameter is shared by the class and every instance.
     shared = S.param['c'].watchers['constant']
     assert s1.param['c'] is S.param['c'] and len(shared) == 2
-    assert shared._lock is _owner_lock(S)
-    assert S.param['a'].watchers['value']._lock is _owner_lock(S)
+    assert type(shared) is list
+    for lst in (shared, s1.param['a'].watchers['constant'], S.param['a'].watchers['value']):
+        assert _list_lock(lst) is _list_lock(lst)
 
 
 def test_concurrent_watch_on_separate_and_shared_owners():
@@ -1091,17 +1188,22 @@ def _owners_on_two_stripes(cls):
             return a, b
 
 
+class Shared(param.Parameterized):
+    c = param.Number(0, per_instance=False)
+
+
 def test_plain_list_shared_by_two_owners_removes_the_right_watcher():
-    # A list put in place through param.watchers on two owners is guarded by
-    # its own lock, not by either owner's: a removal on one owner cannot run
-    # between another owner's removal finding its position and deleting it.
-    p, q = _owners_on_two_stripes(P)
-    shared = []
-    p.param.watchers = {'a': {'value': shared}}
-    q.param.watchers = {'a': {'value': shared}}
-    a = p.param.watch(lambda e: None, 'a')
-    b = q.param.watch(lambda e: None, 'a')
-    c = p.param.watch(lambda e: None, 'a')
+    # The list of a per_instance=False Parameter is shared by every owner
+    # and guarded by its own lock, not by either owner's: a removal on one
+    # owner cannot run between another owner's removal finding its position
+    # and deleting it.
+    shared = Shared.param['c'].watchers['constant'] = []
+    p, q = _owners_on_two_stripes(Shared)
+    while _list_lock(shared) in (_owner_lock(p), _owner_lock(q)):
+        shared = Shared.param['c'].watchers['constant'] = []
+    a = p.param.watch(lambda e: None, 'c', what='constant')
+    b = q.param.watch(lambda e: None, 'c', what='constant')
+    c = p.param.watch(lambda e: None, 'c', what='constant')
     assert shared == [a, b, c]
 
     code = param._watchers._discard_watcher.__code__

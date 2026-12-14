@@ -740,10 +740,10 @@ class WatcherMembershipSuite:
             registered(w)
 
 
-class WatcherExposedSuite:
+class WatcherAfterReadSuite:
     """
-    Register and remove many watchers on a list exposed by reading
-    ``param.watchers``, which is searched by scanning instead of an index.
+    Register and remove many watchers on an owner whose ``param.watchers``
+    has been read and iterated, which must not change how removal works.
     """
 
     params = [['registration', 'reverse', 'random'], [1000, 10000]]
@@ -754,7 +754,10 @@ class WatcherExposedSuite:
             x = param.Parameter(0)
 
         self.p = P()
-        self.p.param.watchers
+        self.p.param.watch(lambda *events: None, 'x')
+        for watchers in self.p.param.watchers.values():
+            for ws in watchers.values():
+                list(ws)
         self.fns = [lambda *events: None for _ in range(n)]
         indices = list(range(n))
         if order == 'reverse':

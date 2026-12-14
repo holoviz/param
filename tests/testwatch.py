@@ -11,6 +11,8 @@ import unittest
 import warnings
 import weakref
 
+from collections.abc import Mapping, Sequence
+
 import param
 import pytest
 
@@ -772,11 +774,11 @@ class TestWatch(unittest.TestCase):
         obj.param.watch(lambda: '', ['a', 'b'])
 
         pw = obj.param.watchers
-        assert isinstance(pw, dict)
+        assert isinstance(pw, Mapping)
         for pname in ('a', 'b'):
             assert pname in pw
             assert 'value' in pw[pname]
-            assert isinstance(pw[pname]['value'], list) and len(pw[pname]['value']) == 1
+            assert isinstance(pw[pname]['value'], Sequence) and len(pw[pname]['value']) == 1
             assert isinstance(pw[pname]['value'][0], param.parameterized.Watcher)
 
     def test_watch_watchers_modified(self):

@@ -1709,6 +1709,8 @@ class ParameterMetaclass(type):
         else:
             all_slots.update(dict.fromkeys(classdict['__slots__']))
 
+        # Bookkeeping, not an inheritable Parameter attribute.
+        all_slots.pop('_unset_slots', None)
         classdict['_all_slots_'] = list(all_slots)
 
         # No special handling for a __dict__ slot; should there be?
@@ -1732,6 +1734,15 @@ class _ParameterBase(metaclass=ParameterMetaclass):
     Base Parameter class used to dynamically update the signature of all
     the Parameters.
     """
+
+    __slots__ = ['_unset_slots']
+    _unset_slots: set[str] | None
+
+    def __new__(cls, *args, **kwargs):
+        # Subclasses can initialize their slots before calling super().__init__.
+        obj = super().__new__(cls)
+        object.__setattr__(obj, '_unset_slots', set())
+        return obj
 
     @classmethod
     def _modified_slots_defaults(cls) -> dict[str, t.Any]:
@@ -2170,15 +2181,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
         object.__setattr__(self, 'name', None)
         object.__setattr__(self, 'owner', None)
-        object.__setattr__(self, 'allow_refs', allow_refs)
-        object.__setattr__(self, 'nested_refs', nested_refs)
-        object.__setattr__(self, 'precedence', precedence)
-        object.__setattr__(self, 'default', default)
-        object.__setattr__(self, 'default_factory', default_factory)
-        object.__setattr__(self, 'doc', doc)
-        object.__setattr__(self, 'constant', constant_value)
-        object.__setattr__(self, 'readonly', readonly)
-        object.__setattr__(self, '_label', label)
         object.__setattr__(self, 'instantiate', instantiate_value)
 
         if pickle_default_value is False:
@@ -2187,11 +2189,32 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 category=_ParamDeprecationWarning,
                 stacklevel=_find_stack_level(),
             )
-        object.__setattr__(self, 'pickle_default_value', pickle_default_value)
         object.__setattr__(self, 'allow_None', allow_none_value)
-        object.__setattr__(self, 'metadata', metadata)
         object.__setattr__(self, 'watchers', {})
-        object.__setattr__(self, 'per_instance', per_instance)
+        self._init_slots(
+            allow_refs=allow_refs, nested_refs=nested_refs, precedence=precedence,
+            default=default, default_factory=default_factory, doc=doc,
+            constant=constant_value, readonly=readonly, _label=label,
+            pickle_default_value=pickle_default_value, metadata=metadata,
+            per_instance=per_instance,
+        )
+
+    def _init_slots(self, **slots: t.Any) -> None:
+        """Set constructor slots without firing watchers or losing inheritance information."""
+        unset = self._unset_slots
+        assert unset is not None
+        defaults = self._slot_defaults
+        for key, value in slots.items():
+            if value is Undefined:
+                unset.add(key)
+                value = defaults.get(key, Undefined)
+                # Computed defaults depend on other slots which may not yet be
+                # initialized. Resolve them on demand until binding.
+                if value is Undefined or (key != 'default_factory' and callable(value)):
+                    continue
+            else:
+                unset.discard(key)
+            object.__setattr__(self, key, value)
 
     @classmethod
     def serialize(cls, value):
@@ -2388,7 +2411,13 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             except AttributeError:
                 pass
 
-        super().__setattr__(attribute, value)
+        if is_slot and self._unset_slots is not None:
+            if value is Undefined and old is not NotImplemented and attribute not in self._unset_slots:
+                # A computed default needs the slot to be empty again.
+                object.__delattr__(self, attribute)
+            self._init_slots(**{attribute: value})
+        else:
+            super().__setattr__(attribute, value)
         if is_slot and attribute in _PARAMETER_CACHE_ATTRS and value is not old:
             self._invalidate_init_cache()
         if has_watcher and old is not NotImplemented:
@@ -2418,25 +2447,15 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         private.params_to_ref = None
         private.params_with_default_factory = None
 
-    def __getattribute__(self, key: str) -> t.Any:
-        """
-        Allow slot values to be Undefined in an "unbound" parameter, i.e. one
-        that is not (yet) owned by a Parameterized object, in which case their
-        value will be retrieved from the _slot_defaults dictionary.
-        """
-        v = object.__getattribute__(self, key)
-        # Safely checks for name (avoiding recursion) to decide if this object is unbound
-        if v is Undefined and key != "name" and getattr(self, "name", None) is None:
-            try:
-                v = self._slot_defaults[key]
-            except KeyError as e:
-                raise KeyError(
-                    f'Slot {key!r} on unbound parameter {self.__class__.__name__!r} '
-                    'has no default value defined in `_slot_defaults`'
-                ) from e
-            if callable(v):
-                v = v(self)
-        return v
+    def __getattr__(self, key: str) -> t.Any:
+        if key not in self._all_slots_ or not self._unset_slots or key not in self._unset_slots:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {key!r}")
+        if key not in self._slot_defaults:
+            raise KeyError(
+                f'Slot {key!r} on unbound parameter {self.__class__.__name__!r} '
+                'has no default value defined in `_slot_defaults`'
+            )
+        return self._slot_defaults[key](self)
 
     def _on_set(self, attribute, old, value):
         """
@@ -2462,8 +2481,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         instance's value, if one has been set - otherwise produce the
         class's value (default).
         """
-        # Slot reads go through Parameter.__getattribute__, so `name` is
-        # bound to a local rather than read twice.
         name = self.name
         if name is None:
             raise ValueError("Parameter name is not set")
@@ -2504,8 +2521,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         object stored in a constant or read-only Parameter (e.g. one
         item in a list).
         """
-        # Slot reads go through Parameter.__getattribute__, so `name` is bound
-        # to a local and reused below rather than re-read from the slot.
         name = self.name
         if name is None:
             raise RuntimeError(
@@ -2684,7 +2699,9 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         All Parameters have slots, not a dict, so we have to support
         pickle and deepcopy ourselves.
         """
-        return {slot: getattr(self, slot) for slot in getattr(self.__class__, "_all_slots_", ())}
+        unset = self._unset_slots
+        return {slot: Undefined if unset and slot in unset else getattr(self, slot)
+                for slot in getattr(self.__class__, "_all_slots_", ())}
 
     def __copy__(self) -> Parameter:
         cls = self.__class__
@@ -2692,13 +2709,18 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         if _IS_PYPY:
             # Workaround for PyPy segfaults (https://github.com/pypy/pypy/issues/5400)
             duplicate.__setstate__(self.__getstate__())
+        elif self._unset_slots is not None:
+            # Copy all slots, including those omitted by subclass picklers (e.g. Path).
+            duplicate._init_slots(**Parameter.__getstate__(self))
         else:
+            object.__setattr__(duplicate, '_unset_slots', None)
             for slot in cls._all_slots_:
                 object.__setattr__(duplicate, slot, getattr(self, slot))
         return duplicate
 
     def __setstate__(self, state: dict[str, t.Any]):
-        # set values of __slots__ (instead of in non-existent __dict__)
+        # Older pickles contain resolved values even for omitted slots.
+        object.__setattr__(self, '_unset_slots', set() if state.get('name') is None else None)
         for k, v in state.items():
             setattr(self, k, v)
 
@@ -2809,7 +2831,7 @@ class String(Parameter[_T]):
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
         )
-        object.__setattr__(self, 'regex', regex)
+        self._init_slots(regex=regex)
         self._validate(self.default)
 
     def _validate_regex(self, val: t.Any, regex: str | re.Pattern[str] | None):
@@ -5819,6 +5841,9 @@ class ParameterizedMetaclass(type):
                 type_change = True
         del slots['instantiate']
 
+        # After binding, each resolved value can be inherited by a subclass.
+        unset = param._unset_slots or ()
+        object.__setattr__(param, '_unset_slots', None)
         callables: dict[str, t.Any] = {}
         slot_values: dict[str, t.Any] = {}
         slot_overridden = False
@@ -5832,6 +5857,8 @@ class ParameterizedMetaclass(type):
                 # Class may not define parameter or slot might not be
                 # there because could be a more general type of Parameter
                 new_param = scls.__dict__.get(param_name)
+                if new_param is param and slot in unset:
+                    continue
                 if new_param is None or not hasattr(new_param, slot):
                     continue
 
@@ -5864,7 +5891,7 @@ class ParameterizedMetaclass(type):
                     callables[slot] = default_val
                 else:
                     slot_values[slot] = default_val
-            elif slot == 'allow_refs':
+            elif slot == 'allow_refs' and slot not in unset:
                 # Track Parameters that explicitly declared no refs
                 explicit_no_refs = private.explicit_no_refs
                 if param.name is None:

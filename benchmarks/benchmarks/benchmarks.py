@@ -720,12 +720,29 @@ class ParameterizedFirstSetValueSuite:
         p.x = 2.0
 
 
+class ParameterBoundSlotSuite:
+
+    # A setup hook would make ASV time each set of four reads in isolation.
+    def __init__(self):
+        class Parent(param.Parameterized):
+            x = param.Number(1.0, bounds=(0, 10))
+
+        self.parent = Parent
+        self.p = Parent.param.x
+
+    def time_slot_reads(self):
+        p = self.p
+        p.owner
+        p.name
+        p.precedence
+        p.default
+
+    def time_subclass_creation(self):
+        class Child(self.parent):
+            x = param.Number(step=0.5)
+
+
 class ParameterUnboundSlotSuite:
-    """
-    Slot access on an unbound Parameter, where a slot still holding
-    ``Undefined`` falls back to ``_slot_defaults`` in
-    ``Parameter.__getattribute__``.
-    """
 
     def setup(self):
         self.p = param.Number(default=1.0)

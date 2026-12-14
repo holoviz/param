@@ -35,6 +35,56 @@ def pickler(request):
     return request.param
 
 
+def test_pickle_unbound_parameter():
+    """Only omitted slots inherit after a round trip, even if a default was read."""
+    n = param.Number(step=None)
+    assert n.default == 0
+    restored = pickle.loads(pickle.dumps(n))
+
+    class Parent(param.Parameterized):
+        x = param.Number(3, step=2)
+
+    class Child(Parent):
+        x = restored
+
+    assert Child.x == 3
+    assert Child.param.x.step is None
+
+
+def test_load_legacy_parameter():
+    # pickle.dumps(param.Number(step=2), protocol=4) on 75392f7, before
+    # unbound Parameters kept track of omitted slots across pickling.
+    n = pickle.loads(
+        b'\x80\x04\x95H\x01\x00\x00\x00\x00\x00\x00'
+        b'\x8c\x10param.parameters\x94'
+        b'\x8c\x06Number\x94\x93\x94)\x81\x94}\x94('
+        b'\x8c\x04name\x94N'
+        b'\x8c\x07default\x94G\x00\x00\x00\x00\x00\x00\x00\x00'
+        b'\x8c\x0fdefault_factory\x94N'
+        b'\x8c\x03doc\x94N'
+        b'\x8c\nprecedence\x94N'
+        b'\x8c\x0binstantiate\x94\x89'
+        b'\x8c\x08constant\x94\x89'
+        b'\x8c\x08readonly\x94\x89'
+        b'\x8c\x14pickle_default_value\x94\x88'
+        b'\x8c\nallow_None\x94\x89'
+        b'\x8c\x0cper_instance\x94\x88'
+        b'\x8c\x08watchers\x94}\x94'
+        b'\x8c\x05owner\x94N'
+        b'\x8c\nallow_refs\x94\x89'
+        b'\x8c\x0bnested_refs\x94\x89'
+        b'\x8c\x06_label\x94N'
+        b'\x8c\x08metadata\x94N'
+        b'\x8c\x06bounds\x94N'
+        b'\x8c\nsoftbounds\x94N'
+        b'\x8c\x10inclusive_bounds\x94\x88\x88\x86\x94'
+        b'\x8c\x04step\x94K\x02ub.'
+    )
+    assert n.default == 0
+    assert n.step == 2
+    assert n.bounds is None
+
+
 class P1(param.Parameterized):
     x = param.Parameter()
 

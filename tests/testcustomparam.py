@@ -1,5 +1,8 @@
 """Unit tests for checking the API defended to create custom Parameters."""
 
+import copy
+import inspect
+
 import param
 import pytest
 
@@ -113,6 +116,76 @@ def test_customparam_inheritance_override(custom_parameter_with_slot):
     assert B.param.c.doc == 'bar'
     assert B().param.c.doc == 'bar'
 
+
+def test_plain_slots_before_and_after_binding():
+    """Validation in a subclass can read defaults before the Parameter has a name."""
+    class Count(param.Number):
+        _slot_defaults = dict(param.Number._slot_defaults, default=2, step=1)
+
+    count = Count()
+    assert Count.__getattribute__ is object.__getattribute__
+    assert count.default == inspect.signature(Count).parameters['default'].default == 2
+    assert count.step == inspect.signature(Count).parameters['step'].default == 1
+    assert count.bounds is None
+
+    class Parent(param.Parameterized):
+        n = Count(4, bounds=(0, 10), step=2, doc='count')
+
+    class Child(Parent):
+        n = count
+
+    class Grandchild(Child):
+        n = Count(step=1, doc=None)
+
+    assert Child.param.n.step == 2
+    assert Grandchild.param.n.step == 1
+    assert Grandchild.param.n.doc is None
+    assert Grandchild.param.n.bounds == (0, 10)
+    assert repr(Grandchild(name='test')) == "Grandchild(n=4, name='test')"
+
+
+def test_computed_slot_default_before_binding():
+    """The input to a computed default can be assigned later in the constructor."""
+    class Scaled(param.Number):
+        __slots__ = ['scale']
+        _slot_defaults = dict(param.Number._slot_defaults, scale=lambda p: p.step * 2)
+
+        def __init__(self):
+            self.scale = param.Undefined
+            super().__init__(step=3)
+
+    n = Scaled()
+    assert n.scale == 6
+    n.scale = 10
+    n.scale = param.Undefined
+    n.step = 4
+    assert n.scale == 8
+
+    class P(param.Parameterized):
+        x = n
+
+    assert P.param.x.scale == 8
+
+
+def test_unbound_slot_assignment_after_copy():
+    """Assigning the default explicitly must override inheritance only on the copy."""
+    class Parent(param.Parameterized):
+        a = param.Number(3, step=2)
+        b = param.Number(3, step=2)
+
+    original = param.Number()
+    duplicate = copy.copy(original)
+    duplicate.step = None
+
+    class Child(Parent):
+        a = original
+        b = duplicate
+
+    assert Child.a == Child.b == 3
+    assert Child.param.a.step == 2
+    assert Child.param.b.step is None
+
+
 def test_inheritance_parameter_attribute_without_default():
 
     class CustomParameter(param.Parameter):
@@ -123,7 +196,6 @@ def test_inheritance_parameter_attribute_without_default():
 
         def __init__(self, foo=param.Undefined, **params):
             super().__init__(**params)
-            # To trigger Parameter.__getattribute__
             self.foo = foo
             if self.foo == 'bar':
                 pass

@@ -3320,15 +3320,15 @@ class rx:
             stack.extend(node._direct_inputs())
             stack.extend(node._ref_inputs())
 
-    def _downstream(self) -> Iterator[t.Any]:
+    def _downstream(self, *seeds: t.Any) -> Iterator[t.Any]:
         """
-        Yield this node and every ``rx`` node that derives its value from it,
-        transitively. The reverse of ``_upstream()``, walking ``_readers``
-        instead of ``_direct_inputs()``. Weak: a reader collected between two
-        calls simply drops out.
+        Yield this node (or ``seeds``, if given) and every ``rx`` node that
+        derives its value from them, transitively. The reverse of
+        ``_upstream()``, walking ``_readers`` instead of ``_direct_inputs()``.
+        Weak: a reader collected between two calls simply drops out.
         """
         seen: set[int] = set()
-        stack: list[rx] = [self]
+        stack: list[t.Any] = list(seeds) if seeds else [self]
         while stack:
             node = stack.pop()
             if (id_node := id(node)) in seen:
@@ -3672,21 +3672,8 @@ class rx:
         adds everything reading their result. Nodes reading the same *inputs*
         without reading this node's result are deliberately left out.
         """
-        nodes = []
-        seen = set()
         seeds = [self] if self._shared is None else [self, self._shared]
-        queue = list(seeds)
-        while queue:
-            node = queue.pop()
-            if id(node) in seen:
-                continue
-            seen.add(id(node))
-            nodes.append(node)
-            for ref in tuple(node._readers or ()):
-                reader = ref()
-                if reader is not None:
-                    queue.append(reader)
-        return seeds, nodes
+        return seeds, list(self._downstream(*seeds))
 
     def _dirty_overrides(self, *events):
         """

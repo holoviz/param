@@ -2384,6 +2384,40 @@ class TestOpenSelectorOptions:
         o = self._Open.param.from_dict({'tags': ['a'], 'choice': 'b'})
         assert (o.tags, o.choice) == (['a'], 'b')
 
+    def test_safe_load_does_not_grow_shared_options(self):
+        class Open(param.Parameterized):
+            tags = param.ListSelector(default=[], objects=['x'], check_on_set=False)
+            choice = param.Selector(default='a', objects=['a'], check_on_set=False)
+
+        for i in range(3):
+            o = Open.param.from_dict({'tags': [f't{i}'], 'choice': f'c{i}'})
+            assert (o.tags, o.choice) == ([f't{i}'], f'c{i}')
+        existing = Open()
+        existing.param.from_dict({'tags': ['u'], 'choice': 'u'})
+        assert (existing.tags, existing.choice) == (['u'], 'u')
+        assert Open.param.tags.objects == ['x']
+        assert Open.param.choice.objects == ['a']
+        assert existing.param.choice.objects == ['a']
+        assert not existing.param.choice.secret and not existing.param.tags.secret
+
+    def test_watchers_see_loaded_open_selector_value_unredacted(self):
+        class Open(param.Parameterized):
+            choice = param.Selector(default='a', objects=['a'], check_on_set=False)
+
+        o = Open()
+        seen = []
+        o.param.watch(lambda e: seen.append((o.param.choice.secret, o.param.to_dict()['choice'])), 'choice')
+        o.param.from_dict({'choice': 'b'})
+        assert seen == [(False, 'b')]
+        assert Open.param.choice.objects == ['a']
+
+    def test_unsafe_load_still_adds_options(self):
+        class Open(param.Parameterized):
+            choice = param.Selector(default='a', objects=['a'], check_on_set=False)
+
+        Open.param.from_dict({'choice': 'trusted'}, safe=False)
+        assert Open.param.choice.objects == ['a', 'trusted']
+
 
 class TestTypedPrimitiveContainers:
 

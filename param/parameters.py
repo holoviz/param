@@ -17,6 +17,7 @@ Parameters and Parameterized classes.
 """
 from __future__ import annotations
 
+import contextvars
 import copy
 import datetime as dt
 import enum
@@ -2686,6 +2687,11 @@ class _SignatureSelector(Parameter[_T]):
         return defaults
 
 
+
+# Set while the safe dict loader assigns values, so open selectors do not add
+# untrusted values to the options every instance shares.
+_FROZEN_OPTIONS: contextvars.ContextVar[bool] = contextvars.ContextVar('_FROZEN_OPTIONS', default=False)
+
 class Selector(SelectorBase, _SignatureSelector[_T]):
     """
     Parameter whose value must be one object from a list of possible objects.
@@ -2845,8 +2851,9 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         to check each item instead.
         """
         # The options are shared by every instance and exposed through
-        # get_range() and schemas, so a secret value is never added to them.
-        if self.secret:
+        # get_range() and schemas, so a secret value, or one set while loading
+        # untrusted input, is never added to them.
+        if self.secret or _FROZEN_OPTIONS.get():
             return
         if val not in self.objects:
             self._objects.append(val)

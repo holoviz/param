@@ -4,6 +4,7 @@ Parameterized objects.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import functools
 import json
@@ -20,7 +21,7 @@ from ._jsonschema import REDACTED
 from ._utils import Skip, _is_auto_name
 
 if t.TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
     from .parameterized import Parameter, Parameterized
 
@@ -353,6 +354,20 @@ def _coerce_numpy_scalar(val: t.Any) -> t.Any:
             if type(item) in _SAFE_SCALAR_TYPES:
                 return item
     return val
+
+
+@contextlib.contextmanager
+def _frozen_options(enabled: bool) -> Generator[None]:
+    """Keep open selectors from adding values to their shared options while ``enabled``."""
+    from .parameters import _FROZEN_OPTIONS
+    if not enabled:
+        yield
+        return
+    token = _FROZEN_OPTIONS.set(True)
+    try:
+        yield
+    finally:
+        _FROZEN_OPTIONS.reset(token)
 
 
 def _is_safe_scalar(val: t.Any) -> bool:
@@ -1213,6 +1228,10 @@ class DictSerialization(Serialization):
         ]
 
         def build() -> Parameterized:
+            with _frozen_options(ctx.safe):
+                return _build()
+
+        def _build() -> Parameterized:
             instance = target_cls(**{k: v for k, v in values.items() if k not in held})
             # Keep the secret/serializable settings of the instance this replaces.
             for name, (secret, serializable) in policy.items():
@@ -1256,7 +1275,9 @@ class DictSerialization(Serialization):
 
         def update() -> None:
             try:
-                params.update(values)
+                # Untrusted input never grows an open selector's shared options.
+                with _frozen_options(ctx.safe):
+                    params.update(values)
             except Exception:
                 with discard_events(pobj):
                     for k, v in originals.items():

@@ -1711,28 +1711,44 @@ class TestParamDependsReferences:
         assert q.calls == [3]
 
     def test_pickle_source_omits_observer(self):
-        n_watchers = len(_value_watchers(_watched_source))
         q = _SourceObserver()
         q.private = 'DRW-SENTINEL-ONLY'
         data = pickle.dumps(_watched_source)
         assert b'DRW-SENTINEL-ONLY' not in data
         restored = pickle.loads(data)
-        assert len(_value_watchers(restored)) == n_watchers
+        assert _value_watchers(restored) == []
         restored.a += 1
         assert q.calls == []
         _watched_source.a += 1
         assert q.calls == [_watched_source.a]
 
     def test_deepcopy_source_with_uncopyable_observer(self):
-        n_watchers = len(_value_watchers(_watched_source))
         q = _SourceObserver()
         q.lock = threading.Lock()
         source_copy = copy.deepcopy(_watched_source)
-        assert len(_value_watchers(source_copy)) == n_watchers
+        assert _value_watchers(source_copy) == []
         source_copy.a += 1
         assert q.calls == []
         _watched_source.a += 1
         assert q.calls == [_watched_source.a]
+
+    @pytest.mark.parametrize('kind', ['bind', 'depends'])
+    def test_standalone_callback_assigned_in_class_body(self, p, kind):
+        calls = []
+        if kind == 'bind':
+            func = param.bind(calls.append, p.param.a, watch=True)
+        else:
+            @param.depends(x=p.param.a, watch=True)
+            def func(*, x):
+                calls.append(x)
+
+        class Q(param.Parameterized):
+            listener = func
+
+        q = Q()
+        p.a = 3
+        assert calls == [3]
+        assert q
 
     @pytest.mark.parametrize('kind', ['rx', 'bind'])
     def test_method_on_keyword_reference(self, p, kind):

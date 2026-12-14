@@ -5675,13 +5675,18 @@ class ParameterizedMetaclass(type):
         for dname, method, dinfo in dependers:
             watch = dinfo.get('watch', False)
             on_init = dinfo.get('on_init', False)
+            # A function defined elsewhere and merely assigned to the class
+            # keeps its own watchers and is not subscribed per instance.
+            qualname = getattr(method, '__qualname__', '')
+            is_method = qualname.rpartition('.')[0] == mcs.__qualname__
             minfo = MInfo(inst=None, cls=mcs, name=dname, method=method)
-            deps, dynamic_deps = _params_depended_on(minfo, dynamic=False, kw=bool(watch))
+            deps, dynamic_deps = _params_depended_on(
+                minfo, dynamic=False, kw=bool(watch) and is_method
+            )
             if watch:
                 _watch.append((dname, watch == 'queued', on_init, deps, dynamic_deps))
                 fn_watchers = getattr(method, '_watchers', None)
-                qualname = getattr(method, '__qualname__', '')
-                if fn_watchers and qualname.rpartition('.')[0] == mcs.__qualname__:
+                if fn_watchers and is_method:
                     # depends() cannot tell a method from a function, so it
                     # watched the method's Parameter and reference deps as a
                     # plain function, which would call it without self.

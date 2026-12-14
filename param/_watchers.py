@@ -4,12 +4,136 @@ from __future__ import annotations
 import threading
 import typing as t
 
-from collections import deque
+from collections import deque, namedtuple
+from functools import cached_property
+
+from ._utils import _add_doc, iscoroutinefunction
 
 if t.TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-    from .parameterized import Parameterized, Watcher
+    from .parameterized import Parameterized
+
+
+Event = namedtuple("Event", "what name obj cls old new type")
+_add_doc(Event,
+    """
+    Object representing an event that triggers a Watcher.
+
+    `what`: What is being watched on the Parameter (either value or a slot name)
+
+    `name`: Name of the Parameter that was set or triggered
+
+    `obj`: Parameterized instance owning the watched Parameter, or None
+
+    `cls`: Parameterized class owning the watched Parameter
+
+    `old`: Previous value of the item being watched
+
+    `new`: New value of the item being watched
+
+    `type`: `triggered` if this event was triggered explicitly), `changed` if
+    the item was set and watching for `onlychanged`, `set` if the item was set,
+    or  None if type not yet known
+    """)
+
+_Watcher = namedtuple("_Watcher", "inst cls fn mode onlychanged parameter_names what queued precedence")
+
+Event.__module__ = 'param.parameterized'
+
+
+class Watcher(_Watcher):
+    """
+    Object declaring a callback function to invoke when an Event is
+    triggered on a watched item.
+
+    `inst`: Parameterized instance owning the watched Parameter, or
+    None
+
+    `cls`: Parameterized class owning the watched Parameter
+
+    `fn`: Callback function to invoke when triggered by a watched
+    Parameter
+
+    `mode`: 'args' for param.watch (call `fn` with PInfo object
+    positional args), or 'kwargs' for param.watch_values (call `fn`
+    with <param_name>:<new_value> keywords)
+
+    `onlychanged`: If True, only trigger for actual changes, not
+    setting to the current value
+
+    `parameter_names`: List of Parameters to watch, by name
+
+    `what`: What to watch on the Parameters (either 'value' or a slot
+    name)
+
+    `queued` : Immediately invoke callbacks triggered during processing
+    of an Event (if False), or queue them up for processing
+    later, after this event has been handled (if True)
+
+    `precedence` : A numeric value which determines the precedence of
+    the watcher.  Lower precedence values are executed
+    with higher priority.
+
+    Call `.remove()` on the returned `Watcher` to stop it from being
+    triggered.
+    """
+
+    def __new__(cls_, *args, **kwargs):
+        """Create a new instance of the class, setting a default precedence value.
+
+        This method allows creating a `Watcher` instance without explicitly
+        specifying a `precedence` value. If `precedence` is not provided, it
+        defaults to `0`.
+
+        Parameters
+        ----------
+        *args : Any
+            Positional arguments to initialize the instance.
+        **kwargs : Any
+            Keyword arguments to initialize the instance.
+
+        Returns
+        -------
+        An instance of the Watcher with the specified or default values.
+        """
+        values = dict(zip(cls_._fields, args))
+        values.update(kwargs)
+        if 'precedence' not in values:
+            values['precedence'] = 0
+        return super().__new__(cls_, **values)
+
+    def __str__(self):
+        cls = type(self)
+        attrs = ', '.join([f'{f}={getattr(self, f)!r}' for f in cls._fields])
+        return f"{cls.__name__}({attrs})"
+
+    def remove(self) -> None:
+        """
+        Remove this watcher, stopping it from being triggered by
+        subsequent events on the parameters it is watching.
+
+        Examples
+        --------
+        >>> import param
+        >>> class MyClass(param.Parameterized):
+        ...     a = param.Number(default=1)
+        ...
+        ...     def callback(self, event):
+        ...         print(f"Triggered by {event.name}")
+        ...
+        >>> instance = MyClass()
+        >>> watcher = instance.param.watch(instance.callback, 'a')
+        >>> watcher.remove()
+        """
+        (self.cls if self.inst is None else self.inst).param.unwatch(self)
+
+    @cached_property
+    def _is_coroutine(self) -> bool:
+        return iscoroutinefunction(self.fn)
+
+
+Watcher.__module__ = 'param.parameterized'
 
 
 def _same_watcher(a: Watcher, b: Watcher) -> bool:

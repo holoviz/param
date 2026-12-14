@@ -226,6 +226,11 @@ def full_groupby(l, key=lambda x: x):
         d[key(item)].append(item)
     return d.items()
 
+def _add_doc(obj, docstring):
+    """Add a docstring to a namedtuple."""
+    obj.__doc__ = docstring
+
+
 def iscoroutinefunction(function):
     """Whether the function is an asynchronous generator or a coroutine."""
     # Partial unwrapping not required starting from Python 3.11.0

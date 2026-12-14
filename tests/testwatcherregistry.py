@@ -919,3 +919,23 @@ def test_duplicate_handle_removal_matches_plain_list():
         ws.remove(w)
         assert contents(lst) == ws
         assert dispatch(p, log) == [x.fn.label for x in ws]
+
+
+class TestWatcherEventLocation:
+    """Watcher and Event live in param._watchers but keep their public identity."""
+
+    def test_module_and_reexports(self):
+        from param import _watchers, parameterized
+        assert parameterized.Watcher is _watchers.Watcher
+        assert parameterized.Event is _watchers.Event
+        assert parameterized.Watcher.__module__ == 'param.parameterized'
+        assert parameterized.Event.__module__ == 'param.parameterized'
+        assert repr(parameterized.Event('value', 'x', None, None, 1, 2, 'set')).startswith('Event(')
+
+    def test_pickle_roundtrip_by_reference(self):
+        ev = param.parameterized.Event('value', 'x', None, None, 1, 2, 'set')
+        w = param.parameterized.Watcher(None, None, len, 'args', True, ('x',), 'value', False)
+        for obj in (ev, w):
+            data = pickle.dumps(obj)
+            assert b'param.parameterized' in data and b'param._watchers' not in data
+            assert pickle.loads(data) == obj

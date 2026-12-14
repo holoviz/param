@@ -1523,6 +1523,61 @@ def _m_caller(
     return caller
 
 
+async def _noop_coro() -> None:
+    return None
+
+
+def _dead_ref() -> None:
+    return None
+
+
+class _WeakMethodCall:
+    """
+    Call a method on an instance that is only held weakly.
+
+    Used for ``depends(watch=True)`` watchers registered on another
+    object, so that object does not keep the instance alive. Once the
+    instance is collected the watchers in ``watchers`` are removed.
+    """
+
+    __slots__ = ('__weakref__', '_is_async', '_name', '_ref', 'watchers')
+
+    def __init__(self, obj: Parameterized | None, name: str, is_async: bool):
+        self._ref = _dead_ref if obj is None else weakref.ref(obj, self._release)
+        self._name = name
+        self._is_async = is_async
+        self.watchers: list[Watcher] = []
+
+    def _release(self, ref: weakref.ref) -> None:
+        watchers, self.watchers = self.watchers, []
+        for watcher in watchers:
+            watcher.remove()
+
+    def __call__(self) -> t.Any:
+        inst = self._ref()
+        if inst is None:
+            return _noop_coro() if self._is_async else None
+        return getattr(inst, self._name)()
+
+    def __reduce__(self):
+        return (_WeakMethodCall, (self._ref(), self._name, self._is_async))
+
+
+def _weak_m_caller(
+    self,
+    method_name: str,
+    what: str = 'value',
+    changed: t.Any = None,
+    callback: t.Callable[..., None] | None = None
+) -> tuple[t.Callable[..., t.Any], _WeakMethodCall]:
+    """Like ``_m_caller`` but holding the instance weakly."""
+    is_async = iscoroutinefunction(getattr(self, method_name))
+    _caller = _async_caller if is_async else _sync_caller
+    function = _WeakMethodCall(self, method_name, is_async)
+    caller = partial(_caller, what=what, changed=changed, callback=callback, function=function)
+    return caller, function
+
+
 def _add_doc(obj, docstring):
     """Add a docstring to a namedtuple."""
     obj.__doc__ = docstring
@@ -3702,6 +3757,14 @@ class Parameters:
             subparams, callback, what = self_._resolve_dynamic_deps(
                 obj, dynamic_dep, param_dep, attribute)
 
+        if dynamic_dep is None and dep_obj is not obj:
+            # A constant dependency on another object (a Parameter of it or
+            # an rx/bind reference resolving to it) must not keep obj alive.
+            mcaller, weak_call = _weak_m_caller(obj, name, what, subparams, callback)
+            watcher = dep_obj.param._watch(
+                mcaller, params, param_dep.what, queued=queued, precedence=-1)
+            weak_call.watchers.append(watcher)
+            return watcher
         mcaller = _m_caller(obj, name, what, subparams, callback)
         return dep_obj.param._watch(
             mcaller, params, param_dep.what, queued=queued, precedence=-1)
@@ -5603,6 +5666,16 @@ class ParameterizedMetaclass(type):
             deps, dynamic_deps = _params_depended_on(minfo, dynamic=False)
             if watch:
                 _watch.append((dname, watch == 'queued', on_init, deps, dynamic_deps))
+                fn_watchers = getattr(method, '_watchers', None)
+                qualname = getattr(method, '__qualname__', '')
+                if fn_watchers and qualname.rpartition('.')[0] == mcs.__qualname__:
+                    # depends() cannot tell a method from a function, so it
+                    # watched the method's Parameter and reference deps as a
+                    # plain function, which would call it without self.
+                    # Instances watch these deps themselves (_update_deps).
+                    for watcher in fn_watchers:
+                        watcher.remove()
+                    method._watchers = []
 
         # Resolve dependencies in class hierarchy
         _inherited: list[t.Any] = []

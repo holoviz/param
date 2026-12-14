@@ -84,6 +84,8 @@ def depends(
     if (
         dependencies and callable(dependencies[0])
         and not isinstance(dependencies[0], (str, Parameter))
+        # A bound function (param.bind) is a reference to depend on.
+        and not hasattr(dependencies[0], "__bound_function__")
         # An rx expression is callable but is a dependency, not the function.
         and transform_reference(dependencies[0]) is dependencies[0]
     ):

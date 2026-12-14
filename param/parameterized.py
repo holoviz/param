@@ -30,9 +30,8 @@ from contextlib import contextmanager, ExitStack
 from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
-from collections.abc import Mapping
 from functools import cached_property, partial, wraps, reduce
-from itertools import chain, count
+from itertools import chain
 from operator import itemgetter, attrgetter
 from types import FunctionType, MethodType
 
@@ -42,7 +41,7 @@ if t.TYPE_CHECKING:
     from .reactive import reactive_ops
 
     from collections.abc import (
-        Callable, Iterable, Iterator, Generator
+        Callable, Iterable, Iterator, Generator, Mapping
     )
 
     from typing_extensions import Self, Unpack
@@ -69,6 +68,15 @@ _P = t.ParamSpec("_P")
 _R = t.TypeVar("_R", covariant=True)
 
 from . import serializer
+from ._refs import (  # noqa: F401
+    _bump_ref_epoch,
+    _FlatRefs,
+    _LiveDependencyInfo,
+    _ref_epoch,
+    _reference_transforms,
+    _resolve_dep,
+    register_reference_transform,
+)
 from ._utils import (
     DEFAULT_SIGNATURE,
     ParamDeprecationWarning as _ParamDeprecationWarning,
@@ -202,21 +210,6 @@ docstring_describe_params = True  # Add parameter description to class
 object_count = 0
 warning_count = 0
 
-# Hook to apply to depends and bind arguments to turn them into valid parameters
-_reference_transforms: list[t.Callable[[t.Any], t.Any]] = []
-
-def register_reference_transform(transform):
-    """
-    Append a transform to extract potential parameter dependencies
-    from an object.
-
-    Parameters
-    ----------
-    transform: Callable[Any, Any]
-
-    """
-    return _reference_transforms.append(transform)
-
 def transform_reference(arg):
     """
     Apply transforms to turn objects which should be treated like
@@ -275,18 +268,6 @@ class _WeakInvalidator:
         if method is not None:
             return method(*events)
 
-# Bumped whenever an object's references change, so `rx` can memoise walks
-# over the graph those references are part of. `next()` on a count does not
-# lose concurrent bumps the way `+= 1` can; this relies on the GIL or on
-# CPython's per-object locking.
-_ref_counter = count(1)
-_ref_epoch = [0]
-
-
-def _bump_ref_epoch() -> None:
-    _ref_epoch[0] = next(_ref_counter)
-
-
 def _watch_ref_change(owner: 'Parameterized', name: str, callback: Callable[[], t.Any]) -> None:
     """Notify ``callback`` when a reference is replaced without a value change."""
     private = owner._param__private
@@ -315,102 +296,6 @@ def _notify_ref_changes(owner, name, ref_changed, settle_changed):
     if settle_changed:
         _notify_async_ref_settle_change(owner, name)
 
-
-class _FlatRefs(Mapping[str, 'Parameter']):
-    """Read-only keyword dependencies, with the names used by HoloViews streams."""
-
-    __slots__ = ('_refs', '_bound', '_cache')
-
-    def __init__(self, refs, bound=False):
-        self._refs = refs
-        self._bound = bound
-        self._cache = None
-
-    def parameters(self):
-        return [p for ref in self._refs.values() for p in resolve_ref(ref)]
-
-    def _dynamic(self):
-        return any(_has_dotted_spec(ref) for ref in self._refs.values())
-
-    def _flatten(self):
-        flat = {}
-        for key, ref in self._refs.items():
-            if isinstance(ref, (Parameter, str)):
-                flat[key] = ref
-                continue
-            if not self._bound or key == '__fn':
-                # A name that passed for the argument itself would make
-                # HoloViews call the function with the wrong value.
-                base = key if self._bound else f'__kwarg_{key}'
-                for i, p in enumerate(resolve_ref(ref)):
-                    name = base if not i else f'{base}_arg{i}'
-                    while i and name in self._refs:
-                        name += '_'
-                    flat[name] = p
-                continue
-            info = ref._dinfo
-            args = info.args if isinstance(info, _LiveDependencyInfo) else info.get('dependencies', ())
-            for i, arg in enumerate(args):
-                name = f'{key}_arg{i}'
-                for j, p in enumerate(_resolve_dep(ref, arg)):
-                    flat[name if not j else f'{name}_arg{j}'] = p
-            prefix = f'{key}_' if key.startswith('__kwarg_') else f'{key}_arg_'
-            for name, p in info.get('kw', {}).items():
-                flat[prefix + name] = p
-        return flat
-
-    def _flat(self) -> dict[str, Parameter]:
-        epoch = _ref_epoch[0]
-        cache = self._cache
-        if cache is None or cache[0] != epoch:
-            # A dotted spec follows values that no epoch bump announces, so
-            # views over one are recomputed on every read.
-            dynamic = self._dynamic()
-            self._cache = cache = (None if dynamic else epoch, self._flatten())
-        return cache[1]
-
-    def __getitem__(self, key):
-        return self._flat()[key]
-
-    def __iter__(self):
-        return iter(self._flat())
-
-    def __len__(self):
-        return len(self._flat())
-
-
-def _has_dotted_spec(ref) -> bool:
-    """Whether resolving ``ref`` follows a dotted string spec such as ``'sub.a'``."""
-    ref = transform_reference(ref)
-    info = getattr(ref, '_dinfo', None)
-    if info is None:
-        return False
-    if isinstance(info, _LiveDependencyInfo):
-        if info['kw']._dynamic():
-            return True
-        nested = info.args
-    else:
-        nested = (*info.get('dependencies', ()), *info.get('kw', {}).values())
-    return any(
-        ('.' in dep) if isinstance(dep, str) else _has_dotted_spec(dep)
-        for dep in nested
-    )
-
-
-class _LiveDependencyInfo(dict):
-    """A shallow dict copy shares the view, while copying ``kw`` takes a snapshot."""
-
-    __slots__ = ('args',)
-
-    def __init__(self, info, args, kw, watch, on_init, bound):
-        self.args = args
-        if args and any(hasattr(arg, '_dinfo') for arg in args):
-            args = _FlatRefs({str(i): arg for i, arg in enumerate(args)}).values()
-        super().__init__(info, dependencies=args, kw=_FlatRefs(kw, bound), watch=watch, on_init=on_init)
-
-    @property
-    def refs(self):
-        return self['kw']._refs
 
 
 def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
@@ -549,26 +434,6 @@ def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
         return [reference]
     return []
 
-
-def _resolve_dep(reference, arg) -> list[Parameter]:
-    if isinstance(arg, Parameter):
-        return [arg]
-    if isinstance(arg, str):
-        owner = get_method_owner(reference)
-        if owner is None:
-            msg = f'Cannot resolve reference {arg!r} on {reference!r} since it is not a method.'
-            raise ValueError(msg)
-        if arg in owner.param:
-            arg = owner.param[arg]
-        elif '.' in arg:
-            path = arg.split('.')
-            arg = owner
-            for attr in path[:-1]:
-                arg = getattr(arg, attr)
-            arg = arg.param[path[-1]]
-        else:
-            arg = getattr(owner, arg)
-    return resolve_ref(arg)
 
 
 class UndefinedType(enum.Enum):

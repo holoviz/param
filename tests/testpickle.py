@@ -35,11 +35,12 @@ def pickler(request):
     return request.param
 
 
-def test_pickle_unbound_parameter():
+@pytest.mark.parametrize('pickler', [cloudpickle, pickle], indirect=True)
+def test_pickle_unbound_parameter(pickler):
     """Only omitted slots inherit after a round trip, even if a default was read."""
     n = param.Number(step=None)
     assert n.default == 0
-    restored = pickle.loads(pickle.dumps(n))
+    restored = pickler.loads(pickler.dumps(n))
 
     class Parent(param.Parameterized):
         x = param.Number(3, step=2)

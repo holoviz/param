@@ -722,7 +722,6 @@ class ParameterizedFirstSetValueSuite:
 
 class ParameterBoundSlotSuite:
 
-    # A setup hook would make ASV time each set of four reads in isolation.
     def __init__(self):
         class Parent(param.Parameterized):
             x = param.Number(1.0, bounds=(0, 10))

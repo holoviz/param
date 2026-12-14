@@ -112,7 +112,7 @@ class CustomParameter(Parameter):
 
 ```
 
-To make Parameter attributes work as expected, we have overridden `Parameter.__getattribute__` to detect whether the attribute value has been set to something that is not `Undefined`, and if not, to fall back to returning the default value declared in `_slot_defaults`:
+Until a `Parameter` is bound to a class, unset attributes fall back to `_slot_defaults`. Reading an attribute leaves it free to inherit a value from a parent class:
 
 ```python
 print(CustomParameter(some_attribute=0).some_attribute)
@@ -121,6 +121,8 @@ print(CustomParameter(some_attribute=0).some_attribute)
 print(CustomParameter().some_attribute)  # Fallback case
 # 10
 ```
+
+In a custom `Parameter`, use ordinary assignment (`self.some_attribute = some_attribute`) as in the example above. Assigning `Undefined` this way clears the slot. Writing `Undefined` with `object.__setattr__` bypasses that logic, so an unbound read returns `Undefined` itself. Param still treats it as unset when binding the `Parameter` to a class.
 
 #### Default value of `name` accounted for
 

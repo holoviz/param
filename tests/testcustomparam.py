@@ -117,13 +117,16 @@ def test_customparam_inheritance_override(custom_parameter_with_slot):
     assert B().param.c.doc == 'bar'
 
 
+def test_bound_parameter_reads_bypass_python_getattribute():
+    assert param.Number.__getattribute__ is object.__getattribute__
+
+
 def test_plain_slots_before_and_after_binding():
     """Validation in a subclass can read defaults before the Parameter has a name."""
     class Count(param.Number):
         _slot_defaults = dict(param.Number._slot_defaults, default=2, step=1)
 
     count = Count()
-    assert Count.__getattribute__ is object.__getattribute__
     assert count.default == inspect.signature(Count).parameters['default'].default == 2
     assert count.step == inspect.signature(Count).parameters['step'].default == 1
     assert count.bounds is None
@@ -210,14 +213,15 @@ def test_computed_slot_default_before_binding():
     assert P.param.x.scale == 8
 
 
-def test_unbound_slot_assignment_after_copy():
+@pytest.mark.parametrize('copier', [copy.copy, copy.deepcopy])
+def test_unbound_slot_assignment_after_copy(copier):
     """Assigning the default explicitly must override inheritance only on the copy."""
     class Parent(param.Parameterized):
         a = param.Number(3, step=2)
         b = param.Number(3, step=2)
 
     original = param.Number()
-    duplicate = copy.copy(original)
+    duplicate = copier(original)
     duplicate.step = None
 
     class Child(Parent):

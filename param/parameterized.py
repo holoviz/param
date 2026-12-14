@@ -21,6 +21,7 @@ import operator
 import os
 import re
 import sys
+import threading
 import types
 import typing as t
 import warnings
@@ -584,17 +585,26 @@ class _Batch:
     """State for one `batch()` transaction: objects touched so far, in
     touch order, and whether it has already been flushed (so a task
     that outlives the block falls back to ordinary behavior instead of
-    queuing into a transaction that will never drain again). While a
+    queuing into a transaction that will never drain again), and the
+    thread that opened it: a thread started inside the block inherits
+    the context on builds where `sys.flags.thread_inherit_context` is
+    set (the default on free-threaded builds), but must not join the
+    transaction, which only the opening thread drains. While a
     pass is flushing, ``recent`` also records each touch, so the pass can
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'recent')
+    __slots__ = ('touched', 'closed', 'owner', 'recent')
 
     def __init__(self):
         self.touched: dict[t.Any, None] = {}
         self.closed = False
+        self.owner = threading.get_ident()
         self.recent: list[t.Any] | None = None
+
+    @property
+    def active(self) -> bool:
+        return not self.closed and self.owner == threading.get_ident()
 
 
 # The transaction active in this context, or None. A ContextVar rather
@@ -616,7 +626,7 @@ def _is_batched(obj) -> bool:
     object already individually batched must still be registered.
     """
     current = _param_batch.get()
-    if current is not None and not current.closed:
+    if current is not None and not current.closed and current.owner == threading.get_ident():
         current.touched[obj] = None
         if current.recent is not None:
             current.recent.append(obj)
@@ -875,6 +885,8 @@ def batch() -> Generator[None, None, None]:
     [22]
     """
     outer = _param_batch.get()
+    if outer is not None and not outer.active:
+        outer = None
     outermost = outer is None
     current: _Batch = outer if outer is not None else _Batch()
     token = _param_batch.set(current)

@@ -1,5 +1,6 @@
 """Unit test for watch mechanism."""
 import asyncio
+import contextvars
 import copy
 import gc
 import pickle
@@ -1366,6 +1367,45 @@ class TestBatch:
 
         assert p_calls == [99]
         assert q_calls == [88]
+
+    def test_batch_not_joined_by_thread_inheriting_its_context(self):
+        # Threads inherit the context of the thread that starts them when
+        # sys.flags.thread_inherit_context is set (the default on
+        # free-threaded builds); copy_context reproduces that anywhere.
+        class P(param.Parameterized):
+            x = param.Number(default=1)
+
+        p = P()
+        calls = []
+        p.param.watch(lambda e: calls.append((e.new, threading.get_ident())), 'x')
+
+        with batch():
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(setattr, p, 'x', 2)
+            )
+            thread.start()
+            thread.join(timeout=5)
+            assert calls == [(2, thread.ident)]
+
+    def test_batch_in_thread_inheriting_context_flushes_itself(self):
+        class P(param.Parameterized):
+            x = param.Number(default=1)
+            y = param.Number(default=1)
+
+        p = P()
+        calls = []
+        p.param.watch(lambda *events: calls.append(sorted(e.name for e in events)), ['x', 'y'])
+
+        def worker():
+            with batch():
+                p.x = 2
+                p.y = 2
+
+        with batch():
+            thread = threading.Thread(target=contextvars.copy_context().run, args=(worker,))
+            thread.start()
+            thread.join(timeout=5)
+            assert calls == [['x', 'y']]
 
     def test_batch_does_not_change_ordinary_unbatched_watch_behavior(self):
         class P(param.Parameterized):

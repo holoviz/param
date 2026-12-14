@@ -377,3 +377,33 @@ def test_fan_in_sees_every_sibling_updated(p):
     bind(lambda x, y: calls.append((x, y)), a, b, watch=True)
     p.a = 3
     assert calls == [(13, 6)]
+
+
+def test_two_triggers_one_write_call_once(p):
+    calls = []
+    bind(lambda x, y: calls.append((x, y)), p.param.a.rx() + 10, p.param.a.rx() * 2, watch=True)
+    p.a = 3
+    assert calls == [(13, 6)]
+
+
+@pytest.mark.parametrize('batched', ['update', 'batch'])
+def test_trigger_and_parameter_call_once(p, batched):
+    calls = []
+    bind(lambda x, y: calls.append((x, y)), p.param.a.rx() + 1, p.param.b, watch=True)
+    if batched == 'update':
+        p.param.update(a=5, b=7)
+    else:
+        with param.batch():
+            p.a = 5
+            p.b = 7
+    assert calls == [(6, 7)]
+
+
+def test_triggers_on_two_owners_in_batch_call_once(p):
+    q = P()
+    calls = []
+    bind(lambda x, y: calls.append((x, y)), p.param.a.rx() + 1, q.param.b.rx() * 2, watch=True)
+    with param.batch():
+        p.a = 5
+        q.b = 7
+    assert calls == [(6, 14)]

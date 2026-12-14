@@ -30,7 +30,7 @@ def watched(watchers):
 
 
 def trigger_of(node):
-    return transform_reference(node)._local_deps[0]
+    return resolve_ref(transform_reference(node)._local_deps[0], local=True)[0]
 
 
 @pytest.fixture
@@ -273,3 +273,70 @@ def test_depends_method_on_rx(p):
         p.a = 1
         p.b = 1
     assert q.calls == [5, 2]
+
+
+def test_operand_creates_no_trigger(p):
+    x = p.param.a.rx()
+    y = p.param.b.rx()
+    expr = x + y
+    assert expr.rx.value == 3
+    assert y._change_trigger is None
+    assert x._change_trigger is None
+    assert expr._change_trigger is None
+
+
+def test_default_resolve_ref_creates_no_trigger(p):
+    expr = p.param.a.rx() + 1
+    resolve_ref(expr)
+    transform_reference(expr)._dinfo
+    assert expr._change_trigger is None
+
+
+def test_bind_without_watch_creates_no_trigger(p):
+    expr = p.param.a.rx() + 1
+    bind(lambda x: x, expr)
+    assert expr._change_trigger is None
+
+
+def test_allow_refs_creates_one_trigger(p):
+    expr = p.param.a.rx() + 1
+    c = Consumer(value=expr)
+    trigger = expr._change_trigger
+    assert trigger is not None
+    Consumer(value=expr)
+    assert expr._change_trigger is trigger
+    p.a = 5
+    assert c.value == 6
+
+
+def test_depends_watch_creates_one_trigger(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+    param.depends(expr, watch=True)(calls.append)
+    trigger = expr._change_trigger
+    assert trigger is not None
+    p.a = 3
+    assert calls == [4]
+    assert expr._change_trigger is trigger
+
+
+def test_bind_watch_creates_one_trigger(p):
+    expr = p.param.a.rx() + 1
+    calls = []
+    bind(calls.append, expr, watch=True)
+    trigger = expr._change_trigger
+    bind(calls.append, expr, watch=True)
+    assert expr._change_trigger is trigger
+    p.a = 3
+    assert calls == [4, 4]
+
+
+def test_late_trigger_watches_current_inputs(p):
+    expr = p.param.a.rx() + 1
+    resolve_ref(expr)
+    p.a = 10
+    assert expr.rx.value == 11
+    c = Consumer(value=expr)
+    assert c.value == 11
+    p.a = 20
+    assert c.value == 21

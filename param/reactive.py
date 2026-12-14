@@ -4230,7 +4230,7 @@ class rx:
         callback = bind(evaluate, *params, process_failures=True)
         # Like `_rx_transform`: `_dinfo` keeps the flattened parameters Panel
         # reads, while param's own display hook watches the change trigger.
-        t.cast('t.Any', callback)._local_deps = [self._ensure_change_trigger().param.value]
+        t.cast('t.Any', callback)._local_deps = [_ChangeTriggerRef(self)]
         return callback
 
     def _clone(self, operation=None, copy=False, **kwargs) -> Self:
@@ -4905,6 +4905,26 @@ def _input_live_params(arg: t.Any) -> set[tuple[int, str | None]]:
     return live
 
 
+class _ChangeTriggerRef:
+    """
+    Local dependency standing in for a node's change trigger until
+    ``resolve_ref(local=True)`` expands it.
+
+    The trigger and its input watcher are only created once a consumer
+    actually watches them; an rx used as an operand or resolved through
+    the flattened ``_dinfo`` never needs one.
+    """
+
+    __slots__ = ('_node',)
+
+    def __init__(self, node: rx):
+        self._node = node
+
+    @property
+    def _local_deps(self) -> list[Parameter]:
+        return [self._node._ensure_change_trigger().param.value]
+
+
 def _rx_transform(obj):
     if not isinstance(obj, rx):
         return obj
@@ -4925,7 +4945,7 @@ def _rx_transform(obj):
     )
     # `_dinfo` keeps the flattened parameters other packages read; param's own
     # consumers watch only the change trigger.
-    t.cast('t.Any', binding)._local_deps = [obj._ensure_change_trigger().param.value]
+    t.cast('t.Any', binding)._local_deps = [_ChangeTriggerRef(obj)]
     obj._ref_binding = binding
     return binding
 

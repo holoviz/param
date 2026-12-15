@@ -169,15 +169,17 @@ def _resolve_class_dep(reference, arg) -> list[Parameter]:
     that are missing now or replaced later.
     """
     if isinstance(arg, str):
-        owner = _pm.get_method_owner(reference)
+        owner: t.Any = _pm.get_method_owner(reference)
+        target: t.Any
         if arg in owner.param:
-            arg = owner.param[arg]
+            target = owner.param[arg]
         elif '.' in arg:
             *path, last = arg.split('.')
-            arg = owner
+            target = owner
             for attr in path:
-                arg = getattr(arg, attr)
-            arg = arg.param[last]
+                target = getattr(target, attr)
+            target = target.param[last]
         else:
-            arg = getattr(owner, arg)
+            target = getattr(owner, arg)
+        arg = target
     return _pm.resolve_ref(arg)

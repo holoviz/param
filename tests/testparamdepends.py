@@ -1,6 +1,12 @@
 """Unit test for param.depends."""
 
 import asyncio
+import copy
+import gc
+import pickle
+import threading
+import warnings
+import weakref
 
 import param
 import pytest
@@ -1409,6 +1415,25 @@ def test_param_depends_on_undefined_attribute():
     assert "Dependency 'p2' could not be resolved" in str(excinfo.value)
 
 
+class _WatchedSource(param.Parameterized):
+    a = param.Integer(1)
+
+
+_watched_source = _WatchedSource()
+
+
+class _SourceObserver(param.Parameterized):
+    calls = param.List()
+
+    @param.depends(param.bind(lambda a: a + 1, _watched_source.param.a), watch=True)
+    def f(self):
+        self.calls.append(_watched_source.a)
+
+
+def _value_watchers(obj, name='a'):
+    return obj.param.watchers.get(name, {}).get('value', [])
+
+
 class TestParamDependsReferences:
     """``depends`` on an ``rx`` expression or a bound function."""
 
@@ -1575,8 +1600,6 @@ class TestParamDependsReferences:
         bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
         calls = []
 
-        # Keyword, since a bound function passed first is taken as the
-        # function being decorated in `depends(func, *deps)`.
         @param.depends(x=bound, watch=True)
         def fn(x):
             calls.append(x)
@@ -1605,10 +1628,7 @@ class TestParamDependsReferences:
 
             @param.depends(expr, watch=True)
             def record(self):
-                # As for a Parameter dependency, `depends` also registers a
-                # function-level watcher that passes the value as `self`.
-                if isinstance(self, Q):
-                    self.calls.append(expr.rx.value)
+                self.calls.append(expr.rx.value)
 
         q = Q()
         p.a = 3
@@ -1617,3 +1637,328 @@ class TestParamDependsReferences:
             p.a = 1
             p.b = 1
         assert q.calls == [5, 2]
+
+    def test_function_on_bind_positional(self, p):
+        bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
+        calls = []
+
+        @param.depends(bound, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        p.a = 3
+        assert calls == [6]
+
+    def test_method_on_rx_calls_bound_method(self, p):
+        expr = p.param.a.rx() + 1
+        calls = []
+
+        class Q(param.Parameterized):
+            @param.depends(expr, watch=True)
+            def f(self):
+                calls.append(self.name)
+
+        q = Q()
+        p.a = 2
+        assert calls == [q.name]
+
+    def test_method_on_parameter_calls_bound_method(self, p):
+        calls = []
+
+        class Q(param.Parameterized):
+            @param.depends(p.param.a, watch=True)
+            def f(self, *args):
+                calls.append((self, args))
+
+        q = Q()
+        p.a = 2
+        assert calls == [(q, ())]
+
+    def test_method_on_rx_two_instances(self, p):
+        expr = p.param.a.rx() + 1
+        calls = []
+
+        class Q(param.Parameterized):
+            @param.depends(expr, watch=True)
+            def f(self):
+                calls.append((self, expr.rx.value))
+
+        q1, q2 = Q(), Q()
+        p.a = 2
+        assert sorted(calls, key=lambda c: c[0].name) == [(q1, 3), (q2, 3)]
+
+    @pytest.mark.parametrize('kind', ['rx', 'bind', 'parameter'])
+    def test_method_on_reference_instance_collected(self, p, kind):
+        if kind == 'rx':
+            dep = p.param.a.rx() + 1
+        elif kind == 'bind':
+            dep = param.bind(lambda a: a + 1, p.param.a)
+        else:
+            dep = p.param.a
+        calls = []
+
+        class Q(param.Parameterized):
+            @param.depends(dep, watch=True)
+            def f(self, *args):
+                calls.append(self.name)
+
+        n_watchers = len(p.param.watchers.get('a', {}).get('value', []))
+        q = Q()
+        ref = weakref.ref(q)
+        del q
+        gc.collect()
+        assert ref() is None
+        assert len(p.param.watchers.get('a', {}).get('value', [])) == n_watchers
+        p.a = 2
+        assert calls == []
+
+    def test_method_on_rx_falsey_owner_collected(self):
+        class Falsey(param.Parameterized):
+            a = param.Integer(1)
+
+            def __bool__(self):
+                return False
+
+        p = Falsey()
+        expr = p.param.a.rx() + 1
+        calls = []
+
+        class Q(param.Parameterized):
+            @param.depends(expr, watch=True)
+            def f(self):
+                calls.append(self.name)
+
+        n_watchers = len(p.param.watchers['a']['value'])
+        q = Q()
+        name = q.name
+        p.a = 2
+        assert calls == [name]
+        del q
+        gc.collect()
+        assert len(p.param.watchers['a']['value']) == n_watchers
+        p.a = 3
+        assert calls == [name]
+
+    def test_method_on_bind(self, p):
+        bound = param.bind(lambda a: a * 10, p.param.a)
+        calls = []
+
+        class Q(param.Parameterized):
+            @param.depends(bound, watch=True)
+            def f(self):
+                calls.append((self, bound()))
+
+        q = Q()
+        p.a = 2
+        assert calls == [(q, 20)]
+
+    def test_method_indirect_on_rx(self, p):
+        expr = p.param.a.rx() + 1
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(expr)
+            def compute(self):
+                return expr.rx.value
+
+            @param.depends('compute', watch=True)
+            def report(self):
+                self.calls.append(self.compute())
+
+        q = Q()
+        p.a = 4
+        assert q.calls == [5]
+
+    def test_method_on_rx_order_with_earlier_user_watcher(self, p):
+        expr = p.param.a.rx() + 1
+        order = []
+        p.param.watch(lambda e: order.append('user'), 'a')
+
+        class Q(param.Parameterized):
+            @param.depends(expr, 'x', watch=True)
+            def f(self):
+                order.append('method')
+
+            x = param.Integer(0)
+
+        q = Q()
+        p.a = 2
+        assert order == ['method', 'user']
+        del q
+
+    async def test_method_async_on_rx_and_string(self, p):
+        expr = p.param.a.rx() + 1
+
+        class Q(param.Parameterized):
+            x = param.Integer(0)
+
+            calls = param.List()
+
+            @param.depends(expr, 'x', watch=True)
+            async def f(self):
+                self.calls.append((expr.rx.value, self.x))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            q = Q()
+            p.a = 4
+            await asyncio.sleep(0.01)
+            q.x = 5
+            await asyncio.sleep(0.01)
+            gc.collect()
+        assert q.calls == [(5, 0), (5, 5)]
+        assert not [w for w in caught if 'never awaited' in str(w.message)]
+
+    def test_method_dependencies_unchanged(self, p):
+        expr = p.param.a.rx() + p.param.b
+
+        class Q(param.Parameterized):
+            x = param.Integer(0)
+
+            @param.depends(expr, 'x', watch=True)
+            def f(self):
+                pass
+
+        q = Q()
+        deps = [(d.inst, d.name) for d in q.param.method_dependencies('f')]
+        assert deps[:2] == [(p, 'a'), (p, 'b')]
+        assert deps[-1] == (q, 'x')
+
+    def test_owner_of_method_dependency_deepcopy(self, p):
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(p.param.a, watch=True)
+            def f(self):
+                self.calls.append(p.a)
+
+        q = Q()
+        copy.deepcopy(p)
+        p.a = 3
+        assert q.calls == [3]
+
+    def test_pickle_source_omits_observer(self):
+        q = _SourceObserver()
+        q.private = 'DRW-SENTINEL-ONLY'
+        data = pickle.dumps(_watched_source)
+        assert b'DRW-SENTINEL-ONLY' not in data
+        restored = pickle.loads(data)
+        assert _value_watchers(restored) == []
+        restored.a += 1
+        assert q.calls == []
+        _watched_source.a += 1
+        assert q.calls == [_watched_source.a]
+
+    def test_deepcopy_source_with_uncopyable_observer(self):
+        q = _SourceObserver()
+        q.lock = threading.Lock()
+        source_copy = copy.deepcopy(_watched_source)
+        assert _value_watchers(source_copy) == []
+        source_copy.a += 1
+        assert q.calls == []
+        _watched_source.a += 1
+        assert q.calls == [_watched_source.a]
+
+    @pytest.mark.parametrize('kind', ['bind', 'depends'])
+    def test_standalone_callback_assigned_in_class_body(self, p, kind):
+        calls = []
+        if kind == 'bind':
+            func = param.bind(calls.append, p.param.a, watch=True)
+        else:
+            @param.depends(x=p.param.a, watch=True)
+            def func(*, x):
+                calls.append(x)
+
+        class Q(param.Parameterized):
+            listener = func
+
+        q = Q()
+        p.a = 3
+        assert calls == [3]
+        assert q
+
+    @pytest.mark.parametrize('kind', ['rx', 'bind'])
+    def test_method_on_keyword_reference(self, p, kind):
+        if kind == 'rx':
+            dep = p.param.a.rx() + 1
+        else:
+            dep = param.bind(lambda a: a + 1, p.param.a)
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(x=dep, watch=True)
+            def f(self):
+                self.calls.append(p.a)
+
+        q = Q()
+        p.a = 3
+        assert q.calls == [3]
+        assert q.param.method_dependencies('f') == []
+
+    def test_method_on_keyword_bind_tracks_rx_overrides(self, p):
+        """A method watching a nested expression sees overrides made after registration."""
+        expr = p.param.a.rx() + 1
+        bound = param.bind(abs, expr)
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(x=bound, watch=True)
+            def record(self):
+                self.calls.append(bound())
+
+        q = Q()
+        expr.rx.overrides[0] = 4
+        del expr.rx.overrides[0]
+        assert q.calls == [5, 2]
+
+    def test_method_on_positional_and_keyword_references(self, p):
+        expr = p.param.a.rx() + 1
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(expr, y=p.param.b, z=param.bind(lambda a: a, p.param.a), watch=True)
+            def f(self):
+                self.calls.append((p.a, p.b))
+
+        q = Q()
+        p.b = 5
+        p.a = 4
+        assert q.calls == [(1, 5), (4, 5)]
+        with param.parameterized.batch_call_watchers(p):
+            p.a = 6
+            p.b = 7
+        assert q.calls == [(1, 5), (4, 5), (6, 7)]
+
+    def test_function_direct_with_bind_first(self, p):
+        calls = []
+        f = param.bind(lambda a, b: calls.append((a, b)), p.param.a)
+        wrapped = param.depends(f, p.param.b, watch=True)
+        p.b = 3
+        assert calls == [(1, 3)]
+        assert callable(wrapped)
+
+    def test_function_decorated_after_bind_explicitly(self, p):
+        calls = []
+        f = param.bind(lambda a, b: calls.append((a, b)), p.param.a)
+        param.depends(p.param.b, watch=True)(f)
+        p.b = 3
+        assert calls == [(1, 3)]
+
+    def test_method_on_parameter_then_bind(self, p):
+        bound = param.bind(lambda a: a * 10, p.param.a)
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(p.param.b, bound, watch=True)
+            def f(self):
+                self.calls.append(bound())
+
+        q = Q()
+        p.a = 2
+        p.b = 3
+        assert q.calls == [20, 20]

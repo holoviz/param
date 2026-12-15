@@ -80,10 +80,25 @@ def depends(
         Whether to invoke the function/method when the instance is created,
         by default ``False``.
 
+    Notes
+    -----
+    ``depends(func, *deps)`` also accepts the function directly. A bound
+    function (:func:`param.bind`) passed first on its own, or followed only
+    by string specs, is a dependency, so ``@depends(bound, watch=True)``
+    decorates the next function. Followed by other dependencies it is
+    still the function being wrapped; to depend on it in that case, pass
+    it after another dependency, e.g. ``@depends(p.param.b, bound)``.
     """
     if (
         dependencies and callable(dependencies[0])
         and not isinstance(dependencies[0], (str, Parameter))
+        # A bound function (param.bind) alone or followed by string specs is
+        # a reference to depend on; followed by other dependencies it is
+        # the function to wrap, as in `depends(func, *deps)`.
+        and not (
+            hasattr(dependencies[0], "__bound_function__") and not kw
+            and all(isinstance(dep, str) for dep in dependencies[1:])
+        )
         # An rx expression is callable but is a dependency, not the function.
         and transform_reference(dependencies[0]) is dependencies[0]
     ):

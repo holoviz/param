@@ -95,6 +95,7 @@ from ._utils import (
     descendents,  # noqa: F401
     gen_types,
 )
+from ._watchers import _WeakMethodCall, _drop_weak_watchers
 
 _IS_PYPY = sys.implementation.name == "pypy"
 
@@ -1346,7 +1347,7 @@ def _parse_dependency_spec(spec):
     return obj or None, attr, what or 'value'
 
 
-def _params_depended_on(minfo, dynamic=True, intermediate=True):
+def _params_depended_on(minfo, dynamic=True, intermediate=True, kw=False):
     """
     Resolve dependencies declared on a Parameterized method.
 
@@ -1357,13 +1358,22 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True):
     on 'a.b.c' dependencies on 'a' and 'b' are returned as long as
     intermediate=True.
 
+    With kw=True keyword dependencies are included too; methods do not
+    receive them as arguments, but watch=True must still subscribe to them.
+
     Returns lists of concrete dependencies on available parameters
     and dynamic dependencies specifications which have to resolved
     if the referenced sub-objects are defined.
     """
     deps, dynamic_deps = [], []
     dinfo = getattr(minfo.method, "_dinfo", {})
-    specs = dinfo.args if isinstance(dinfo, _LiveDependencyInfo) else dinfo.get('dependencies', list(minfo.cls.param))
+    if isinstance(dinfo, _LiveDependencyInfo):
+        specs, keywords = dinfo.args, dinfo.refs.raw
+    else:
+        specs = dinfo.get('dependencies', list(minfo.cls.param))
+        keywords = dinfo.get('kw', {})
+    if kw:
+        specs = chain(specs, keywords.values())
     for d in specs:
         ddeps, ddynamic_deps = (minfo.cls if minfo.inst is None else minfo.inst).param._spec_to_obj(d, dynamic, intermediate)
         dynamic_deps += ddynamic_deps
@@ -1489,17 +1499,24 @@ def _m_caller(
     method_name: str,
     what: str = 'value',
     changed: t.Any = None,
-    callback: t.Callable[..., None] | None = None
+    callback: t.Callable[..., None] | None = None,
+    weak: bool = False,
 ) -> t.Callable[..., t.Any]:
     """
     Wrap a method call adding support for scheduling a callback
     before it is executed and skipping events if a subobject has
     changed but its values have not.
+
+    With ``weak=True`` the instance is only held weakly, for watchers
+    registered on another object (see :class:`_WeakMethodCall`).
     """
-    function = getattr(self, method_name)
-    _caller = _async_caller if iscoroutinefunction(function) else _sync_caller
+    method = getattr(self, method_name)
+    is_async = iscoroutinefunction(method)
+    function = _WeakMethodCall(self, method_name, is_async) if weak else method
+    _caller = _async_caller if is_async else _sync_caller
     caller = partial(_caller, what=what, changed=changed, callback=callback, function=function)
-    t.cast("t.Any", caller)._watcher_name = method_name
+    if not weak:
+        t.cast("t.Any", caller)._watcher_name = method_name
     return caller
 
 
@@ -2683,7 +2700,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         pickle and deepcopy ourselves.
         """
         # Store Undefined for empty slots so older versions can still inherit them.
-        return {slot: _raw_slot(self, slot) for slot in self._all_slots_}
+        state = {slot: _raw_slot(self, slot) for slot in self._all_slots_}
+        if state.get('watchers'):
+            state['watchers'] = _drop_weak_watchers(state['watchers'])
+        return state
 
     def __copy__(self) -> Parameter:
         cls = self.__class__
@@ -3682,9 +3702,15 @@ class Parameters:
             subparams, callback, what = self_._resolve_dynamic_deps(
                 obj, dynamic_dep, param_dep, attribute)
 
-        mcaller = _m_caller(obj, name, what, subparams, callback)
-        return dep_obj.param._watch(
+        # A constant dependency on another object (a Parameter of it or
+        # an rx/bind reference resolving to it) must not keep obj alive.
+        weak = dynamic_dep is None and dep_obj is not obj
+        mcaller = _m_caller(obj, name, what, subparams, callback, weak=weak)
+        watcher = dep_obj.param._watch(
             mcaller, params, param_dep.what, queued=queued, precedence=-1)
+        if weak:
+            t.cast("t.Any", mcaller).keywords['function'].watcher = watcher
+        return watcher
 
     @_recursive_repr()
     def _repr_html_(self_, open=True):
@@ -5579,10 +5605,25 @@ class ParameterizedMetaclass(type):
         for dname, method, dinfo in dependers:
             watch = dinfo.get('watch', False)
             on_init = dinfo.get('on_init', False)
+            # A function defined elsewhere and merely assigned to the class
+            # keeps its own watchers and is not subscribed per instance.
+            qualname = getattr(method, '__qualname__', '')
+            is_method = qualname.rpartition('.')[0] == mcs.__qualname__
             minfo = MInfo(inst=None, cls=mcs, name=dname, method=method)
-            deps, dynamic_deps = _params_depended_on(minfo, dynamic=False)
+            deps, dynamic_deps = _params_depended_on(
+                minfo, dynamic=False, kw=bool(watch) and is_method
+            )
             if watch:
                 _watch.append((dname, watch == 'queued', on_init, deps, dynamic_deps))
+                fn_watchers = getattr(method, '_watchers', None)
+                if fn_watchers and is_method:
+                    # depends() cannot tell a method from a function, so it
+                    # watched the method's Parameter and reference deps as a
+                    # plain function, which would call it without self.
+                    # Instances watch these deps themselves (_update_deps).
+                    for watcher in fn_watchers:
+                        watcher.remove()
+                    method._watchers = []
 
         # Resolve dependencies in class hierarchy
         _inherited: list[t.Any] = []
@@ -6474,7 +6515,12 @@ class _InstancePrivate:
         self.values = {} if values is None else values
 
     def __getstate__(self):
-        return {slot: getattr(self, slot) for slot in self.__slots__}
+        state = {slot: getattr(self, slot) for slot in self.__slots__}
+        state['watchers'] = {
+            name: _drop_weak_watchers(watchers)
+            for name, watchers in self.watchers.items()
+        }
+        return state
 
     def __setstate__(self, state):
         for k, v in state.items():

@@ -2960,6 +2960,149 @@ def _watcher_count(owner):
     watchers = owner._param__private.watchers
     return sum(len(lst) for what in watchers.values() for lst in what.values())
 
+class TestReaderGraph:
+    """Value and notification semantics across function and operator boundaries."""
+
+    def test_batch_reads_each_write_but_notifies_once(self):
+        source = _Source()
+        middle = rx(bind(operator.mul, source.param.x, 10))
+        leaf = rx(bind(operator.add, middle, 1))
+        seen = []
+        leaf.rx.watch(seen.append, onlychanged=False)
+        assert leaf.rx.value == 11
+
+        with batch():
+            source.x = 2
+            assert leaf.rx.stale
+            assert leaf.rx.value == 21
+            source.x = 3
+            assert leaf.rx.value == 31
+            assert not seen
+        assert seen == [31]
+
+    def test_diamond_and_intermediate_watcher_see_both_new_inputs(self):
+        source = _Source()
+        root = rx(source.param.x)
+        left = rx(bind(operator.mul, root, 10))
+        right = rx(bind(operator.mul, root, 100))
+        leaf = rx(bind(lambda a, b: (a, b), left, right))
+        assert leaf.rx.value == (10, 100)
+        middle, end = [], []
+        left.rx.watch(lambda value: middle.append((value, leaf.rx.value)), onlychanged=False)
+        leaf.rx.watch(end.append, onlychanged=False)
+
+        source.x = 2
+        assert middle == [(20, (20, 200))]
+        assert end == [(20, 200)]
+
+    def test_allow_refs_updates_before_source_watchers(self):
+        class Sink(param.Parameterized):
+            value = param.Number(allow_refs=True)
+
+        source = _Source()
+        middle = rx(bind(operator.mul, rx(source.param.x), 2))
+        sink = Sink(value=middle)
+        events, reads = [], []
+        sink.param.watch(lambda e: events.append((e.old, e.new)), 'value')
+        source.param.watch(lambda e: reads.append(sink.value), 'x')
+        leaf = rx(bind(operator.add, rx(sink.param.value), 1))
+        assert leaf.rx.value == 3
+
+        source.x = 4
+        assert events == [(2, 8)]
+        assert reads == [8]
+        assert leaf.rx.value == 9
+        sink.value = 12
+        source.x = 5
+        assert leaf.rx.value == 13
+
+    def test_unread_branch_stays_lazy(self):
+        source = _Source()
+        root = rx(source.param.x)
+        calls = []
+        branch = rx(bind(lambda v: calls.append(v) or v, root))
+        leaf = rx(bind(abs, branch))
+        sibling = root + 1
+        assert leaf.rx.value == 1
+        calls.clear()
+
+        source.x = -3
+        assert sibling.rx.value == -2
+        assert calls == []
+        assert leaf.rx.value == 3
+        assert calls == [-3]
+
+    def test_nested_bind_and_depends_as_root_and_operand(self):
+        source, offset = _Source(), _Source(x=3)
+        root = rx(source.param.x)
+
+        @param.depends(root, extra=bind(operator.neg, offset.param.x))
+        def total(value, extra):
+            return value + extra
+
+        bound = bind(abs, total)
+        expression = rx(bound) + bound
+        assert expression.rx.value == 4
+        with batch():
+            source.x = 6
+            assert expression.rx.value == 6
+            offset.x = 2
+            assert expression.rx.value == 8
+
+    def test_accessor_copies_and_sibling_operators(self):
+        source = _Source()
+        root = rx(bind(complex, rx(source.param.x), 2))
+        real, imag = root.real + 1, root.imag * 2
+        leaf = rx(bind(operator.add, real, imag))
+        assert leaf.rx.value == 6
+        source.x = 7
+        assert leaf.rx.value == 12
+        assert root.rx.value == 7 + 2j
+
+    def test_mask_and_restore_a_shared_input(self):
+        source = _Source()
+        root = rx(source.param.x)
+        branch = root + 1
+        leaf = rx(bind(operator.add, branch, root))
+        assert leaf.rx.value == 3
+        branch.rx.overrides[0] = 10
+        assert leaf.rx.value == 12
+        source.x = 4
+        assert leaf.rx.value == 15
+        del branch.rx.overrides[0]
+        assert leaf.rx.value == 9
+
+    async def test_async_completion_reaches_bound_readers(self):
+        async def double(value):
+            await asyncio.sleep(0)
+            return value * 2
+
+        root = rx(1)
+        middle = root.rx.pipe(double)
+        leaf = rx(bind(operator.add, middle, 1))
+        seen = []
+        leaf.rx.watch(seen.append)
+        assert leaf.rx.value is None
+        await async_wait_until(lambda: seen == [3])
+        root.rx.value = 5
+        await async_wait_until(lambda: seen == [3, 11])
+        assert leaf.rx.value == 11
+
+    def test_dispose_stops_at_bind_boundary(self):
+        source = _Source()
+        root = rx(source.param.x)
+        middle = rx(bind(abs, root))
+        leaf = middle + 1
+        assert leaf.rx.value == 2
+        assert middle not in set(root.rx.downstream())
+        assert root not in set(middle.rx.upstream())
+        leaf.rx.dispose()
+        with pytest.raises(RuntimeError, match='disposed'):
+            _ = middle.rx.value
+        source.x = 4
+        assert root.rx.value == 4
+
+
 class TestDisposeAndLifecycle:
     """Unwatching, ``.rx.dispose()``, and node lifecycle."""
 

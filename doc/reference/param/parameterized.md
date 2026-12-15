@@ -124,6 +124,7 @@ of {py:class}`Parameterized` classes and instances.
   parameterized.register_reference_transform
   parameterized.resolve_ref
   parameterized.resolve_value
+  parameterized.watch_ref
   script_repr
 ```
 

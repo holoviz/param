@@ -497,6 +497,9 @@ def resolve_ref(reference: t.Any, recursive: bool = False, *, flat: t.Literal[Tr
 @t.overload
 def resolve_ref(reference: t.Any, recursive: bool = False, *, flat: t.Literal[False]) -> list[Parameter | rx]: ...
 
+@t.overload
+def resolve_ref(reference: t.Any, recursive: bool = False, *, flat: bool) -> list[Parameter] | list[Parameter | rx]: ...
+
 def resolve_ref(
     reference: t.Any, recursive: bool = False, *, flat: bool = True,
 ) -> list[Parameter] | list[Parameter | rx]:

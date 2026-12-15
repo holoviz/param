@@ -1215,3 +1215,61 @@ def test_redefine_subscriptions_release_retired_owner():
     gc.collect()
     assert ref() is None
     assert watched == bound == dependent == [10]
+
+
+class Increment(param.ParameterizedFunction):
+    step = param.Integer(1)
+
+    def __call__(self, x):
+        return x + self.step
+
+
+class CallableObject:
+    def __call__(self, old):
+        return old + 1
+
+
+@pytest.mark.parametrize('value', [dict, Increment.instance(), CallableObject()], ids=['class', 'parameterized_function', 'callable_object'])
+def test_redefine_with_non_function_callable_is_a_value(value):
+    r = rx(0)
+    out = r.rx.pipe(lambda v: v)
+    r.rx.redefine(value)
+    assert out.rx.value is value
+
+
+def test_redefine_with_bound_method_is_a_transform():
+    class Offset:
+        def apply(self, old):
+            return old + 5
+
+    r = rx(1)
+    out = r * 2
+    r.rx.redefine(Offset().apply)
+    assert out.rx.value == 12
+
+
+def test_redefine_notifies_with_the_same_event_as_overrides():
+    a, b = rx(1), rx(10)
+    mid = a.rx.pipe(lambda v, k: v + k, k=0)
+    out = mid * 2
+    events = []
+    param.parameterized.watch_ref(out, lambda *es: events.extend((e.obj, e.name, e.what) for e in es))
+    mid.rx.overrides['k'] = 5
+    assert len(events) == 1
+    override_event = events.pop()
+    mid.rx.redefine(b)
+    assert events == [override_event]
+
+
+def test_set_value_on_redefined_root_explains_redefine():
+    r = rx(1)
+    r.rx.redefine(rx(5))
+    with pytest.raises(AttributeError, match='was redefined'):
+        r.rx.value = 3
+
+
+def test_set_value_on_derived_expression_keeps_generic_error():
+    r = rx(1)
+    out = r + 1
+    with pytest.raises(AttributeError, match='derived expression cannot be set'):
+        out.rx.value = 3

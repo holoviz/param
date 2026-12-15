@@ -1463,9 +1463,11 @@ class reactive_ops:
 
         ``new`` may be an expression, any other reference (a ``Parameter``, a
         bound function, a widget) or a plain value. It may also be a function,
-        called with a copy of the current definition detached from the node,
-        that returns the new definition; this wraps the existing computation
-        without creating a cycle:
+        lambda or bound method, called with a copy of the current definition
+        detached from the node, that returns the new definition; this wraps
+        the existing computation without creating a cycle. Any other callable,
+        such as a class, a ``ParameterizedFunction`` or an object defining
+        ``__call__``, becomes the new value like any other object:
 
         >>> import param
         >>> a, b = param.rx(1), param.rx(10)
@@ -1488,8 +1490,8 @@ class reactive_ops:
         Parameters
         ----------
         new : rx, reference, value or callable
-            The new definition, or a function returning it from the detached
-            current definition.
+            The new definition, or a function, lambda or bound method
+            returning it from the detached current definition.
         dispose : bool, optional
             Whether to dispose of old inputs nothing else reads anymore, as
             :meth:`dispose` would, instead of leaving them to be collected.
@@ -2238,6 +2240,12 @@ class reactive_ops:
                 "the output of a function."
             )
         elif self._reactive._root is not self._reactive:
+            if self._reactive._was_redefined:
+                raise AttributeError(
+                    "The value of this expression cannot be set because it was "
+                    "redefined with `.rx.redefine`; set the value on the "
+                    "expression it was redefined as instead."
+                )
             raise AttributeError(
                 "The value of a derived expression cannot be set. Ensure you "
                 "set the value on the root node wrapping a concrete value, e.g.:"
@@ -2700,6 +2708,11 @@ def _collect_marker(*args, **kwargs):
     raise NotImplementedError
 
 
+def _channel_event(channel):
+    """Event delivered to the consumers of an rx node through its override channel."""
+    return _ParameterEvent('value', 'value', channel, type(channel), False, True, None)
+
+
 def _safe_is_equal(a, b):
     """
     Like `Comparator.is_equal`, but never lets a value's own `==` (e.g. a
@@ -3053,6 +3066,7 @@ class rx:
     _graph_watchers: set[weakref.ref] | None = None
     _redefine_handles: dict[object, Callable[[], t.Any]] | None = None
     _redefined: bool = False
+    _was_redefined: bool = False
 
     # This node's own invalidation watchers, run early by `_dispose()`.
     _finalizers: list[weakref.finalize] | None = None
@@ -3906,6 +3920,7 @@ class rx:
         self._operation_inputs = []
         self._prev = new
         self._shared = shared
+        self._was_redefined = True
         if shared is None:
             self._method = None
         for node in self._direct_inputs():
@@ -3975,13 +3990,12 @@ class rx:
             subscribers.extend(active)
         if subscribers:
             channel = self._ensure_override_channel()
-            event = _ParameterEvent('value', str(id(self)), self, type(self), False, True, None)
-            channel.param._dispatch_subscribers(subscribers, event=event, redefining=True)
+            channel.param._dispatch_subscribers(subscribers, event=_channel_event(channel), redefining=True)
 
     def _redefine(self, new: t.Any, dispose: bool = False) -> None:
         """See ``reactive_ops.redefine``."""
         self._check_disposed()
-        if callable(new) and not isinstance(new, rx) and not hasattr(new, '_dinfo'):
+        if isinstance(new, (FunctionType, MethodType)) and not hasattr(new, '_dinfo'):
             new = new(self._detached_copy())
         if not isinstance(new, rx):
             new = rx(new)
@@ -4161,8 +4175,7 @@ class rx:
         self._notify_overrides()
         if invalidation.subscribers:
             channel = self._ensure_override_channel()
-            event = _ParameterEvent('value', 'value', channel, type(channel), False, True, None)
-            channel.param._dispatch_subscribers(invalidation.subscribers, event=event)
+            channel.param._dispatch_subscribers(invalidation.subscribers, event=_channel_event(channel))
 
     def _watch_override(self, refs) -> list[weakref.finalize]:
         """

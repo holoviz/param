@@ -146,6 +146,9 @@ class ReactiveError:
 
     def __init__(self, exception: Exception, node=None):
         self.exception = exception
+        if node is not None:
+            # Keep the node once user code can reach it from the error.
+            node = _expose(node)
         self.node = weakref.ref(node) if node is not None else None
 
     @property
@@ -1698,7 +1701,7 @@ class reactive_ops:
             return
         upstream = reactive._upstream()
         next(upstream, None)  # Skip itself.
-        yield from upstream
+        yield from map(_expose, upstream)
 
     def inputs(self) -> dict[int | str, 'rx']:
         """
@@ -1753,7 +1756,7 @@ class reactive_ops:
             if key in overrides:
                 arg = overrides[key]
             if isinstance(arg, rx):
-                inputs[key] = arg
+                inputs[key] = _expose(arg)
         return inputs
 
     def downstream(self) -> Iterator['rx']:
@@ -1792,7 +1795,7 @@ class reactive_ops:
             return
         downstream = reactive._downstream()
         next(downstream, None)  # Skip itself.
-        yield from downstream
+        yield from map(_expose, downstream)
 
     def updating(self) -> 'rx':
         """
@@ -2380,6 +2383,7 @@ class reactive_ops:
         updating. If this was the only reader of one of its inputs, that
         input is disposed too; one still read elsewhere is left alone.
         ``cascade=False`` disposes only this expression, never its inputs,
+        though it stops reading them so they can be disposed next. Use it
         for a reader ``dispose()`` cannot see, e.g. a ``Parameter`` with
         ``allow_refs=True``, or a :func:`bind`/``pn.bind`` consumer. Either
         way, using a disposed expression afterwards (reading its value, or
@@ -2805,7 +2809,14 @@ def current_node() -> rx | None:
         The node being resolved, or ``None`` if called outside of an
         operation's evaluation.
     """
-    return _current_node.get()
+    node = _current_node.get()
+    return None if node is None else _expose(node)
+
+
+def _expose(node):
+    """Mark ``node`` as reachable by user code, so disposing a reader leaves it alone."""
+    node._hidden = False
+    return node
 
 
 _PREV_GENERATION = object()
@@ -3051,6 +3062,12 @@ class rx:
     _source_invalidators: list[_WeakInvalidator] | None = None
 
     _disposed: bool = False
+
+    # Set on the intermediate node an operator builds from its input, which
+    # only the operator's result reads, so disposing that result releases it.
+    # Cleared once public introspection hands the node out (``_expose``),
+    # since a caller may then hold it and it is no longer private.
+    _hidden: bool = False
 
     # `__eq__` builds an expression, not a bool, so it can't disagree with a
     # hash; restored explicitly so a node can be a `dict` key or `set` member.
@@ -4075,10 +4092,18 @@ class rx:
         # the next write until its owner disconnects it.
         if not self._subscribers:
             self._release_watchers()
-        if cascade:
-            for node in self._direct_inputs():
-                if not node._drop_reader(self):
-                    node._dispose(cascade=cascade, _cascaded=True, _protected=_protected)
+        for node in self._direct_inputs():
+            if not node._drop_reader(self) and (cascade or node._hidden):
+                node._dispose(cascade=cascade, _cascaded=True, _protected=_protected)
+        prev = self._prev
+        if (
+            _source_masked(self._operation) and isinstance(prev, rx) and prev._hidden
+            and not any(sibling._prev is prev for sibling in self._operation_siblings())
+        ):
+            # The private copy of the masked source is unused while masked
+            # but still reads that source, so release it, without cascading
+            # into the source: that is not an active input of this node.
+            prev._dispose(cascade=False, _cascaded=True, _protected=_protected)
         self._notify_settle_change()
 
     def _release_watchers(self):
@@ -4582,7 +4607,9 @@ class rx:
     def _resolve_accessor(self) -> Self:
         if not self._method:
             # No method is yet set, as in `dfi.A`, so return a copied clone.
-            return self._clone(copy=True)
+            new = self._clone(copy=True)
+            new._hidden = True
+            return new
         # This is executed when one runs e.g. `dfi.A > 1`, in which case after
         # dfi.A the _method 'A' is set (in __getattribute__) which allows
         # _resolve_accessor to record the attribute access as an operation.
@@ -4593,7 +4620,9 @@ class rx:
             'reverse': False
         }
         self._method = None
-        return self._clone(operation)
+        new = self._clone(operation)
+        new._hidden = True
+        return new
 
     def __getattribute__(self, name):
         # Private names and the namespace never proxy; checking them before
@@ -4653,6 +4682,7 @@ class rx:
         extras = [d for d in dir(current) if not d.startswith('_')]
         if (name in extras or current is Undefined) and name not in super().__dir__():
             new = self._resolve_accessor()
+            new._hidden = False
             # Setting the method name for a potential use later by e.g. an
             # operator or method, as in `dfi.A > 2`. or `dfi.A.max()`
             new._method = name
@@ -4665,6 +4695,7 @@ class rx:
 
     def __call__(self, *args, **kwargs):
         new = self._clone(copy=True)
+        new._hidden = True
         method = new._method or '__call__'
         if method == '__call__' and self._depth == 0 and not hasattr(self._current, '__call__') and not self._lazy:
             return self.set_display(*args, **kwargs)

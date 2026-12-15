@@ -3904,6 +3904,118 @@ class TestDisposeAndLifecycle:
         a.rx.value = 7
         assert a.rx.value == 7
 
+    def test_reactive_dispose_cascade_false_detaches_from_inputs(self):
+        a = rx(1)
+        b = a + 1
+        c = a.rx.pipe(lambda x, y: x + y, a)
+        assert (b.rx.value, c.rx.value) == (2, 2)
+
+        b.rx.dispose(cascade=False)
+        c.rx.dispose(cascade=False)
+
+        assert not a._disposed
+        assert not any(ref() is not None for ref in a._readers or ())
+        a.rx.dispose()
+        assert a._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_attribute_node_held_elsewhere(self):
+        a = rx(1 + 2j)
+        real = a.real
+        b = real + 1
+        assert b.rx.value == 2
+
+        b.rx.dispose(cascade=False)
+
+        assert not real._disposed
+        a.rx.value = 3
+        assert real.rx.value == 3
+        real.rx.dispose()
+        assert a._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_input_handed_out_by_inputs(self):
+        a = rx(1 + 2j)
+        b = a.real + 1
+        held = b.rx.inputs()[0]
+
+        b.rx.dispose(cascade=False)
+
+        a.rx.value = 4 + 3j
+        assert held.rx.value == 4
+
+    def test_reactive_dispose_cascade_false_keeps_node_handed_out_by_upstream(self):
+        a = rx(1)
+        b = a + 1
+        held = [node for node in b.rx.upstream() if node is not a]
+        assert held
+        bound = bind(lambda x: x * 10, held[0])
+
+        b.rx.dispose(cascade=False)
+
+        a.rx.value = 3
+        assert not held[0]._disposed
+        assert bound() == 30
+
+    def test_reactive_dispose_cascade_false_releases_masked_source_mirror(self):
+        a = rx(1)
+        b = a + 1
+        b.rx.overrides[0] = 3
+        assert b.rx.value == 4
+
+        b.rx.dispose(cascade=False)
+        a.rx.dispose()
+
+        assert a._disposed
+        assert b._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_masked_source_mirror_a_sibling_reads(self):
+        a = rx(1)
+        b = a + 1
+        c = b + 1
+        b.rx.overrides[0] = 3
+        assert c.rx.value == 5
+
+        c.rx.dispose(cascade=False)
+        del b.rx.overrides[0]
+
+        assert b.rx.value == 2
+        a.rx.value = 5
+        assert b.rx.value == 6
+
+    def test_reactive_dispose_does_not_cascade_through_masked_source(self):
+        a = rx(1)
+        b = a + 1
+        b.rx.overrides[0] = 10
+        assert b.rx.value == 11
+
+        b.rx.dispose()
+
+        assert not a._disposed
+        assert a.rx.value == 1
+        a.rx.dispose()
+        assert a._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_error_node(self):
+        class Source(param.Parameterized):
+            x = param.Integer(default=1)
+
+        source = Source()
+
+        def f(x):
+            if x == 2:
+                raise ValueError('boom')
+            return x
+
+        a = rx(bind(f, source.param.x), error_mode='propagate')
+        b = a + 1
+        assert b.rx.value == 2
+
+        source.x = 2
+        held = b.rx.value.node()
+        b.rx.dispose(cascade=False)
+        source.x = 3
+
+        assert held.rx.value == 3
+
     def test_reactive_disposed_node_raises_on_value_read(self):
         a = rx(1)
         b = a + 1

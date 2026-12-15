@@ -1894,7 +1894,7 @@ class TestComputeParams:
 
     @staticmethod
     def _walk(node):
-        ps = list(node._fn_params)
+        ps = list(dict.fromkeys(node._fn_params))
         if node._trigger:
             ps.append(node._trigger.param.value)
         prev = node._prev
@@ -1927,14 +1927,31 @@ class TestComputeParams:
         for n in (grand, parent, node):
             assert n._internal_params == self._walk(n)
 
-    def test_duplicate_bind_arguments_kept(self):
+    def test_duplicate_bind_arguments_deduplicated(self):
         class P(param.Parameterized):
             x = param.Integer(default=1)
 
         p = P()
         node = rx(param.bind(lambda a, b: a + b, p.param.x, p.param.x)) + 1
         assert node._internal_params == self._walk(node)
-        assert [q.name for q in node._internal_params] == ['x', 'x']
+        assert [q.name for q in node._internal_params] == ['x']
+        p.x = 2
+        assert node.rx.value == 5
+
+    def test_diamonds_do_not_repeat_params(self):
+        class P(param.Parameterized):
+            x = param.Integer(default=1)
+
+        p = P()
+        node = rx(param.bind(lambda a: a, p.param.x))
+        for _ in range(6):
+            left = rx(param.bind(lambda a: a, node))
+            right = rx(param.bind(lambda a: a, node))
+            node = rx(param.bind(lambda a, b: a + b, left, right))
+        assert len(node._params) == len(set(map(id, node._params)))
+        assert len(node._fn_params) == len(set(map(id, node._fn_params)))
+        p.x = 2
+        assert node.rx.value == 128
 
 
 class TestStale:

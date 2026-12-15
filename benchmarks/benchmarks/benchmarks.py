@@ -927,3 +927,43 @@ class RxComposeSuite:
             node = node + nodes[i // 2]
             nodes.append(node)
             node.rx.value
+
+
+class RxDiamondSuite:
+    """Build and read ``depth`` stacked diamonds of function-rooted ``rx`` nodes."""
+
+    params = [10, 16]
+    param_names = ['depth']
+
+    def setup(self, depth):
+        class Source(param.Parameterized):
+            a = param.Integer(1)
+
+        self.source = Source()
+
+    def _build(self, depth):
+        node = param.rx(param.bind(lambda a: a, self.source.param.a))
+        for _ in range(depth):
+            left = param.rx(param.bind(lambda a: a, node))
+            right = param.rx(param.bind(lambda a: a, node))
+            node = param.rx(param.bind(lambda a, b: a + b, left, right))
+        node.rx.value
+        return node
+
+    def time_build_and_read(self, depth):
+        self._build(depth)
+
+    def track_build_memory(self, depth):
+        import gc
+        import tracemalloc
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            node = self._build(depth)
+            return tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+            del node
+
+    track_build_memory.unit = 'bytes'

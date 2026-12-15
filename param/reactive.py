@@ -3513,7 +3513,9 @@ class rx:
 
     @cached_property
     def _fn_params(self) -> list[Parameter]:
-        return list(_expand_inputs(self._fn_inputs))
+        # Inputs sharing an ancestor repeat its parameters, and keeping the
+        # repeats would double them at every diamond in the graph.
+        return list(dict.fromkeys(_expand_inputs(self._fn_inputs)))
 
     @cached_property
     def _ref_capable_params(self) -> list[tuple[Parameterized, str]]:

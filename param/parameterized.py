@@ -248,7 +248,7 @@ class _WeakInvalidator:
     collected as soon as nothing else references it; once collected the call
     becomes a no-op and the now-dead watcher is removed by a finalizer (see
     ``rx._watch_invalidation``). Defined here rather than in ``reactive`` so
-    ``_call_watcher`` can recognize an unbatched invalidator without an import.
+    ``_dispatch_event`` can recognize an unbatched invalidator without an import.
     """
 
     __slots__ = ('_ref', '_watcher', '_unbatched', '__weakref__')
@@ -4096,20 +4096,28 @@ class Parameters:
         watchers unless the event is being triggered.
         """
         changed = None
+        invalidated: set[int] | None = None
         for watcher in watchers:
             if watcher.onlychanged and not self_._TRIGGER:
                 if changed is None:
                     changed = self_._changed(event)
                 if not changed:
                     continue
-            self_._call_watcher(watcher, event)
+            fn = watcher.fn
+            if isinstance(fn, _WeakInvalidator) and fn._unbatched:
+                # Several direct inputs can reach the same reader. Walk it once
+                # per write, even inside a batch, and start afresh on reentry.
+                if invalidated is None:
+                    invalidated = set()
+                fn(event, invalidated)
+            else:
+                self_._call_watcher(watcher, event)
 
     def _call_watcher(self_, watcher: Watcher, event: Event):
         """Invoke the given watcher appropriately given an Event object."""
-        fn = watcher.fn
         self_or_cls = self_.self_or_cls
         state = self_or_cls._param__private.parameters_state
-        if not (isinstance(fn, _WeakInvalidator) and fn._unbatched) and _is_batched(self_or_cls):
+        if _is_batched(self_or_cls):
             state['events'].append(event)
             state_watchers = state['watchers']
             if not any(watcher is w for w in state_watchers):

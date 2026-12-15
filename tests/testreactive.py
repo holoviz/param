@@ -2963,6 +2963,62 @@ def _watcher_count(owner):
 class TestReaderGraph:
     """Value and notification semantics across function and operator boundaries."""
 
+    def test_transitive_readers_add_no_source_watchers(self):
+        source = _Source()
+        root = rx(source.param.x)
+        baseline = _watcher_count(source)
+        middle = rx(bind(abs, root))
+        leaf = rx(bind(abs, middle)) + middle
+        assert _watcher_count(source) == baseline
+        assert source.param.x in leaf.rx.dependencies
+        assert source.param.x in param.parameterized.resolve_ref(leaf)
+        assert _watcher_count(source) == baseline
+        assert leaf.rx.value == 2
+        source.x = -3
+        assert leaf.rx.value == 6
+
+    def test_first_subscription_on_deep_bind_chain_does_not_recurse(self):
+        source = _Source()
+        leaf = rx(source.param.x)
+        for _ in range(350):
+            leaf = rx(bind(abs, leaf))
+        source.x = 2
+        assert leaf.rx.dependencies[0] is source.param.x
+        assert leaf.rx.stale
+
+    def test_bind_reader_is_weak(self):
+        root = rx(1)
+        node = rx(bind(abs, root))
+        ref = weakref.ref(node)
+        del node
+        gc.collect()
+        assert ref() is None
+        root.rx.value = 2
+        assert root.rx.value == 2
+
+    def test_disposed_bind_input_raises_on_next_source_change(self):
+        source = _Source()
+        root = rx(source.param.x)
+        leaf = rx(bind(abs, root)) + 1
+        assert leaf.rx.value == 2
+        root.rx.dispose()
+        assert leaf.rx.value == 2
+        source.x = 5
+        with pytest.raises(RuntimeError, match='disposed'):
+            _ = leaf.rx.value
+
+    def test_masked_bound_operand_stays_clean_until_restored(self):
+        source = rx(1)
+        branch = rx(1).rx.pipe(operator.add, bind(abs, source))
+        leaf = rx(bind(operator.neg, branch))
+        assert leaf.rx.value == -2
+        branch.rx.overrides[1] = 5
+        assert leaf.rx.value == -6
+        source.rx.value = 4
+        assert not leaf.rx.stale
+        del branch.rx.overrides[1]
+        assert leaf.rx.value == -5
+
     def test_batch_reads_each_write_but_notifies_once(self):
         source = _Source()
         middle = rx(bind(operator.mul, source.param.x, 10))
@@ -4730,28 +4786,24 @@ class TestGarbageCollection:
         assert call_count == 2
 
     def test_reactive_derived_node_is_garbage_collected(self):
-        def watcher_count(source):
-            watchers = source._internal_params[0].owner._param__private.watchers
-            return sum(len(lst) for what in watchers.values() for lst in what.values())
-
+        source = _Source()
         a = param.rx(1)
-        baseline = watcher_count(a)
-        assert baseline == 2
-
-        b = a + 1
+        baseline = _watcher_count(source)
+        b = a + source.param.x
         assert b.rx.value == 2
-        assert watcher_count(a) > baseline
+        assert _watcher_count(source) > baseline
 
         ref = weakref.ref(b)
         del b
         gc.collect()
         assert ref() is None
-        assert watcher_count(a) == baseline
+        assert _watcher_count(source) == baseline
 
-        c = a + 10
+        c = a + source.param.x
         a.rx.value = 5
+        source.x = 10
         assert c.rx.value == 15
-        assert watcher_count(a) > baseline
+        assert _watcher_count(source) > baseline
 
 
 def _rx_from_closure():

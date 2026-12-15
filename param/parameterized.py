@@ -422,18 +422,6 @@ def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
         )
     warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
 
-def reference_inputs(reference: t.Any, recursive: bool = False) -> list[Parameter | rx]:
-    """Return the Parameters and rx nodes read directly by a reference.
-
-    Unlike :func:`resolve_ref`, stop at each expression instead of expanding
-    its source parameters. Set recursive=True to inspect nested containers.
-    """
-    # reactive imports Parameterized.
-    from .reactive import _dependency_inputs, _iter_leaves
-    values = _iter_leaves(reference) if recursive else (reference,)
-    return [dep for value in values for dep in _dependency_inputs(value)]
-
-
 def watch_ref(
     reference: t.Any, fn: Callable, *, recursive: bool = False, queued: bool = False, precedence: int = 0,
 ) -> list[Watcher]:
@@ -461,7 +449,7 @@ def watch_ref(
     if isinstance(owner, Parameterized) and hasattr(reference, '_dinfo'):
         deps = owner.param._method_dependencies(reference.__name__)
         return _watch_method_inputs(deps, fn, queued, precedence)
-    return _watch_inputs(reference_inputs(reference, recursive), fn, queued, precedence)
+    return _watch_inputs(resolve_ref(reference, recursive, flat=False), fn, queued, precedence)
 
 
 def _watch_method_inputs(deps, fn, queued, precedence):
@@ -503,8 +491,35 @@ def _watch_inputs(inputs, fn, queued, precedence):
     return watchers
 
 
-def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
-    """Resolve all parameters a dynamic reference depends on."""
+@t.overload
+def resolve_ref(reference: t.Any, recursive: bool = False, *, flat: t.Literal[True] = True) -> list[Parameter]: ...
+
+@t.overload
+def resolve_ref(reference: t.Any, recursive: bool = False, *, flat: t.Literal[False]) -> list[Parameter | rx]: ...
+
+def resolve_ref(
+    reference: t.Any, recursive: bool = False, *, flat: bool = True,
+) -> list[Parameter] | list[Parameter | rx]:
+    """Return the dependencies of a dynamic reference without evaluating it.
+
+    By default, expand reactive expressions into their source Parameters.
+    Set ``flat=False`` to return direct inputs instead, keeping each ``rx``
+    expression intact. Set ``recursive=True`` to inspect references inside
+    lists, tuples, sets, dictionaries and slices.
+
+    Examples
+    --------
+    >>> import param
+    >>> expr = param.rx(1) + 2
+    >>> label = param.bind(str, expr)
+    >>> param.parameterized.resolve_ref(label, flat=False)[0] is expr
+    True
+    """
+    if not flat:
+        # reactive imports Parameterized.
+        from .reactive import _dependency_inputs, _iter_leaves
+        values = _iter_leaves(reference) if recursive else (reference,)
+        return [dep for value in values for dep in _dependency_inputs(value)]
     if recursive:
         if isinstance(reference, (list, tuple, set)):
             return [r for v in reference for r in resolve_ref(v, recursive)]
@@ -1453,7 +1468,7 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True, *, direct=False)
         specs = chain(specs, dinfo.refs.raw.values())
     for d in specs:
         if direct and not isinstance(d, (str, Parameter)):
-            for dep in reference_inputs(d):
+            for dep in resolve_ref(d, flat=False):
                 if isinstance(dep, Parameter):
                     deps.extend(minfo.cls.param._spec_to_obj(dep, dynamic, intermediate)[0])
                 else:
@@ -3517,7 +3532,7 @@ class Parameters:
         for _, watcher in param_private.ref_watchers:
             watcher.remove()
         param_private.ref_watchers = []
-        deps = {pname: reference_inputs(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
+        deps = {pname: resolve_ref(ref, self_[pname].nested_refs, flat=False) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
         _bump_ref_epoch()
@@ -3530,7 +3545,7 @@ class Parameters:
         for pname, ref in self_.self._param__private.refs.items():
             # Skip updating value if dependency has not changed
             recursive = self_[pname].nested_refs
-            deps = reference_inputs(ref, recursive)
+            deps = resolve_ref(ref, recursive, flat=False)
             is_async = _is_async_fn(ref)
             if not any(
                 (dep.owner is e.obj and dep.name == e.name) if isinstance(dep, Parameter) else dep is e.obj
@@ -3564,7 +3579,7 @@ class Parameters:
 
     def _resolve_ref(self_, pobj: Parameter, value: t.Any):
         is_async = _is_async_fn(value)
-        deps = reference_inputs(value, pobj.nested_refs)
+        deps = resolve_ref(value, pobj.nested_refs, flat=False)
         if not (deps or is_async):
             return None, None, value, False, False
         ref = value

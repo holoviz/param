@@ -118,7 +118,7 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    Event as _ParameterEvent, reference_inputs, watch_ref, _watch_inputs,
+    Event as _ParameterEvent, watch_ref, _watch_inputs,
     _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher
 )
 from .parameters import Boolean, Event, String
@@ -252,11 +252,11 @@ class Resolver(Parameterized):
 
     def _resolve_value(self, *events):
         nested = self.param.object.nested_refs
-        refs = reference_inputs(self.object, nested)
+        refs = resolve_ref(self.object, nested, flat=False)
         value = resolve_value(self.object, nested)
         if self.recursive:
             seen = set(map(id, refs))
-            while new_refs := [r for r in reference_inputs(value, nested) if id(r) not in seen]:
+            while new_refs := [r for r in resolve_ref(value, nested, flat=False) if id(r) not in seen]:
                 refs += new_refs
                 seen.update(map(id, new_refs))
                 value = resolve_value(value, nested)
@@ -455,7 +455,7 @@ class InputOverrides(MutableMapping):
         self._unwatch(key, siblings)
         overrides[key] = value
         self._relink(value, siblings, '_register_reader')
-        refs = reference_inputs(value, recursive=True)
+        refs = resolve_ref(value, recursive=True, flat=False)
         if refs:
             watchers = operation.setdefault('override_watchers', {})
             watchers[key] = node._watch_override(refs)
@@ -1847,7 +1847,7 @@ class reactive_ops:
         multiplying a=1 and b=2
         2
         """
-        deps = [p for d in dependencies for p in reference_inputs(d)]
+        deps = [p for d in dependencies for p in resolve_ref(d, flat=False)]
         use_initial = initial is not Undefined and all(isinstance(dep, Event) for dep in _expand_inputs(deps))
 
         def evaluate(*_):
@@ -1919,9 +1919,9 @@ class reactive_ops:
         '5 or below'
         """
         _warn_bare_async_inputs(x, y)
-        xrefs = reference_inputs(x)
-        yrefs = reference_inputs(y)
-        params = reference_inputs(self._reactive)
+        xrefs = resolve_ref(x, flat=False)
+        yrefs = resolve_ref(y, flat=False)
+        params = resolve_ref(self._reactive, flat=False)
         trigger = Trigger(parameters=params + xrefs + yrefs)
         if xrefs:
             def trigger_x(*args):

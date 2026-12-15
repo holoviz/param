@@ -1894,7 +1894,7 @@ class TestComputeParams:
 
     @staticmethod
     def _walk(node):
-        ps = list(dict.fromkeys(node._fn_params))
+        ps = list({id(p): p for p in node._fn_params}.values())
         if node._trigger:
             ps.append(node._trigger.param.value)
         prev = node._prev
@@ -1952,6 +1952,45 @@ class TestComputeParams:
         assert len(node._fn_params) == len(set(map(id, node._fn_params)))
         p.x = 2
         assert node.rx.value == 128
+
+    def test_equal_distinct_bind_arguments_kept(self):
+        class EqualInt(param.Integer):
+            def __eq__(self, other):
+                return isinstance(other, EqualInt) and self.default == other.default
+
+            def __hash__(self):
+                return hash(self.default)
+
+        class P(param.Parameterized):
+            x = EqualInt(1)
+            y = EqualInt(1)
+
+        p = P()
+        root = rx(param.bind(lambda x, y: x + y, p.param.x, p.param.y))
+        leaf = rx(param.bind(abs, root))
+        assert leaf.rx.value == 2
+        assert [dep.name for dep in root.rx.dependencies] == ['x', 'y']
+        root.rx.dispose()
+        p.y = 3
+        with pytest.raises(RuntimeError):
+            leaf.rx.value
+
+    def test_unhashable_bind_arguments_kept(self):
+        class UnhashableInt(param.Integer):
+            __hash__ = None
+
+            def __eq__(self, other):
+                return self is other
+
+        class P(param.Parameterized):
+            x = UnhashableInt(1)
+            y = UnhashableInt(2)
+
+        p = P()
+        node = rx(param.bind(lambda x, y, z: x + y + z, p.param.x, p.param.y, p.param.x))
+        assert [dep.name for dep in node.rx.dependencies] == ['x', 'y']
+        p.y = 3
+        assert node.rx.value == 5
 
 
 class TestStale:

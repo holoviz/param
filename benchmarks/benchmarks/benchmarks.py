@@ -930,7 +930,7 @@ class RxComposeSuite:
 
 
 class RxDiamondSuite:
-    """Build and read ``depth`` stacked diamonds of function-rooted ``rx`` nodes."""
+    """Build ``depth`` stacked diamonds of function-rooted ``rx`` nodes and read their value and dependencies."""
 
     params = [10, 16]
     param_names = ['depth']
@@ -948,12 +948,13 @@ class RxDiamondSuite:
             right = param.rx(param.bind(lambda a: a, node))
             node = param.rx(param.bind(lambda a, b: a + b, left, right))
         node.rx.value
+        node.rx.dependencies
         return node
 
-    def time_build_and_read(self, depth):
+    def time_build_and_read_dependencies(self, depth):
         self._build(depth)
 
-    def track_build_memory(self, depth):
+    def track_build_dependencies_memory(self, depth):
         import gc
         import tracemalloc
 
@@ -966,4 +967,4 @@ class RxDiamondSuite:
             tracemalloc.stop()
             del node
 
-    track_build_memory.unit = 'bytes'
+    track_build_dependencies_memory.unit = 'bytes'

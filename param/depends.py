@@ -3,11 +3,10 @@ from __future__ import annotations
 import inspect
 import typing as t
 
-from collections import defaultdict
 from functools import wraps
 
 from .parameterized import (
-    Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, resolve_ref,
+    Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, watch_ref,
     resolve_value, transform_reference, _LiveDependencyInfo,
 )
 from ._utils import iscoroutinefunction
@@ -184,12 +183,7 @@ def _depends_impl(
          return typed_depends
     param_args = [dep for dep in dependencies if _is_watchable(dep)]
     param_kwargs = {n: dep for n, dep in kw.items() if _is_watchable(dep)}
-    # A reference (an rx expression or a bound function) is watched through
-    # the parameters it depends on.
-    param_deps = [
-        p for dep in (*param_args, *param_kwargs.values())
-        for p in resolve_ref(dep)
-    ]
+    param_deps = (*param_args, *param_kwargs.values())
 
     if bound:
         # bind reads its arguments itself. Evaluating them here would call
@@ -240,14 +234,6 @@ def _depends_impl(
             return func(*args, **dep_kwargs)
         cb = cb_sync
 
-    grouped = defaultdict(list)
-    for dep in param_deps:
-        grouped[id(dep.owner)].append(dep)
-    for group in grouped.values():
-        if group[0].owner is None:
-            continue
-        typed_depends._watchers.append(
-            group[0].owner.param.watch(cb, [dep.name for dep in group])
-        )
+    typed_depends._watchers.extend(watch_ref(param_deps, cb, recursive=True, queued=watch == 'queued'))
 
     return typed_depends

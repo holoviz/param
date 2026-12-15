@@ -38,7 +38,7 @@ from types import FunctionType, MethodType
 if t.TYPE_CHECKING:
     import logging
 
-    from .reactive import reactive_ops
+    from .reactive import reactive_ops, rx
 
     from collections.abc import (
         Callable, Iterable, Iterator, Generator, Mapping
@@ -256,13 +256,12 @@ class _WeakInvalidator:
     subscribers across all such calls for one write.
     """
 
-    __slots__ = ('_ref', '_watcher', '_unbatched', '_keepalive', '__weakref__')
+    __slots__ = ('_ref', '_watchers', '_unbatched', '_keepalive', '__weakref__')
 
-    _watcher: Watcher | None
+    _watchers: list[Watcher]
 
     def __init__(self, method, unbatched: bool = False):
         self._ref = weakref.WeakMethod(method)
-        self._watcher = None
         self._keepalive: t.Any = None
         # Marking a node dirty is bookkeeping, not a notification; deferring it
         # would let a read inside a batch, or a reference resolved while
@@ -423,12 +422,85 @@ def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
         )
     warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
 
-def _subscription_inputs(reference: t.Any, recursive: bool):
-    # reactive imports Parameterized. Unlike resolve_ref, stop at rx nodes
-    # so subscribing to a reference doesn't materialize its source list.
+def reference_inputs(reference: t.Any, recursive: bool = False) -> list[Parameter | rx]:
+    """Return the Parameters and rx nodes read directly by a reference.
+
+    Unlike :func:`resolve_ref`, stop at each expression instead of expanding
+    its source parameters. Set recursive=True to inspect nested containers.
+    """
+    # reactive imports Parameterized.
     from .reactive import _dependency_inputs, _iter_leaves
     values = _iter_leaves(reference) if recursive else (reference,)
     return [dep for value in values for dep in _dependency_inputs(value)]
+
+
+def watch_ref(
+    reference: t.Any, fn: Callable, *, recursive: bool = False, queued: bool = False, precedence: int = 0,
+) -> list[Watcher]:
+    """Watch a reference without evaluating it or expanding its rx inputs.
+
+    The callback receives the source events as in Parameters.watch. Multiple
+    paths from one write notify it once. Set recursive=True for references
+    inside containers. Call remove() on each returned watcher to unsubscribe.
+
+    Examples
+    --------
+    >>> import param
+    >>> x = param.rx(1)
+    >>> seen = []
+    >>> watchers = param.parameterized.watch_ref(x + 1, lambda *events: seen.append(x.rx.value))
+    >>> x.rx.value = 2
+    >>> seen
+    [2]
+    >>> for watcher in watchers:
+    ...     watcher.remove()
+    """
+    if precedence < 0:
+        raise ValueError('Negative precedences are reserved for internal Watchers.')
+    owner = get_method_owner(reference)
+    if isinstance(owner, Parameterized) and hasattr(reference, '_dinfo'):
+        deps = owner.param._method_dependencies(reference.__name__)
+        return _watch_method_inputs(deps, fn, queued, precedence)
+    return _watch_inputs(reference_inputs(reference, recursive), fn, queued, precedence)
+
+
+def _watch_method_inputs(deps, fn, queued, precedence):
+    inputs = []
+    metadata = defaultdict(list)
+    for dep in deps:
+        if dep.what in ('value', 'rx'):
+            inputs.append(dep.pobj)
+        else:
+            metadata[id(dep.inst), id(dep.cls), dep.what].append(dep)
+    watchers = _watch_inputs(inputs, fn, queued, precedence)
+    for group in metadata.values():
+        dep = group[0]
+        owner = dep.cls if dep.inst is None else dep.inst
+        watchers.append(owner.param._watch(fn, [d.name for d in group], dep.what, queued=queued, precedence=precedence))
+    return watchers
+
+
+def _watch_inputs(inputs, fn, queued, precedence):
+    groups = defaultdict(list)
+    nodes = {}
+    for dep in inputs:
+        if isinstance(dep, Parameter):
+            if dep.owner is not None:
+                groups[id(dep.owner)].append(dep)
+        else:
+            dep._check_disposed()
+            nodes[id(dep)] = dep
+    watchers = [
+        group[0].owner.param._watch(fn, [p.name for p in group], queued=queued, precedence=precedence)
+        for group in groups.values()
+    ]
+    if nodes:
+        watchers.extend(node._subscribe(fn, precedence, queued, 'value') for node in nodes.values())
+        # One registration can be reached through several nodes and a direct
+        # Parameter. Keep separate registrations of the same callback distinct.
+        for watcher in watchers:
+            watcher._ref_group = watchers[0]._order
+    return watchers
 
 
 def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
@@ -1359,7 +1431,7 @@ def _parse_dependency_spec(spec):
     return obj or None, attr, what or 'value'
 
 
-def _params_depended_on(minfo, dynamic=True, intermediate=True):
+def _params_depended_on(minfo, dynamic=True, intermediate=True, *, direct=False):
     """
     Resolve dependencies declared on a Parameterized method.
 
@@ -1377,20 +1449,29 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True):
     deps, dynamic_deps = [], []
     dinfo = getattr(minfo.method, "_dinfo", {})
     specs = dinfo.args if isinstance(dinfo, _LiveDependencyInfo) else dinfo.get('dependencies', list(minfo.cls.param))
+    if isinstance(dinfo, _LiveDependencyInfo):
+        specs = chain(specs, dinfo.refs.raw.values())
     for d in specs:
+        if direct and not isinstance(d, (str, Parameter)):
+            for dep in reference_inputs(d):
+                if isinstance(dep, Parameter):
+                    deps.extend(minfo.cls.param._spec_to_obj(dep, dynamic, intermediate)[0])
+                else:
+                    deps.append(PInfo(dep, type(dep), None, dep, 'rx'))
+            continue
         ddeps, ddynamic_deps = (minfo.cls if minfo.inst is None else minfo.inst).param._spec_to_obj(d, dynamic, intermediate)
         dynamic_deps += ddynamic_deps
         for dep in ddeps:
             if isinstance(dep, PInfo):
                 deps.append(dep)
             else:
-                method_deps, method_dynamic_deps = _params_depended_on(dep, dynamic, intermediate)
+                method_deps, method_dynamic_deps = _params_depended_on(dep, dynamic, intermediate, direct=direct)
                 deps += method_deps
                 dynamic_deps += method_dynamic_deps
     return deps, dynamic_deps
 
 
-def _resolve_mcs_deps(obj, resolved, dynamic, intermediate=True):
+def _resolve_mcs_deps(obj, resolved, dynamic, intermediate=True, *, direct=False):
     """
     Resolve constant and dynamic parameter dependencies previously
     obtained using the _params_depended_on function. Existing resolved
@@ -1411,7 +1492,7 @@ def _resolve_mcs_deps(obj, resolved, dynamic, intermediate=True):
             if isinstance(subdep, PInfo):
                 dependencies.append(subdep)
             else:
-                dependencies += _params_depended_on(subdep, intermediate=intermediate)[0]
+                dependencies += _params_depended_on(subdep, intermediate=intermediate, direct=direct)[0]
     return dependencies
 
 
@@ -1651,6 +1732,8 @@ class Watcher(_Watcher):
         watcher._order = next(_watcher_order)
         return watcher
 
+    _ref_group: int | None = None
+
     def __str__(self):
         cls = type(self)
         attrs = ', '.join([f'{f}={getattr(self, f)!r}' for f in cls._fields])
@@ -1699,6 +1782,26 @@ class _Invalidation:
         self.dirty: set[int] = set()
         self.notified: set[int] = set()
         self.subscribers: list[_RxWatcher] = []
+
+
+def _queue_reference(state, groups, watcher, event):
+    # Only the writing owner knows which source names reached this subscription.
+    # Accumulate them on a batch-local copy, not the live registration.
+    if groups is None:
+        groups = {w._ref_group: i for i, w in enumerate(state['watchers']) if w._ref_group is not None}
+    group = watcher._ref_group
+    index = groups.get(group)
+    names = state['watchers'][index].parameter_names if index is not None else ()
+    if event.name not in names:
+        entry = watcher._replace(parameter_names=(*names, event.name))
+        entry._ref_group = group
+        if index is None:
+            groups[group] = len(state['watchers'])
+            state['watchers'].append(entry)
+        else:
+            state['watchers'][index] = entry
+    state['events'].append(event)
+    return groups
 
 
 def _combine_relays(calls):
@@ -3414,7 +3517,7 @@ class Parameters:
         for _, watcher in param_private.ref_watchers:
             watcher.remove()
         param_private.ref_watchers = []
-        deps = {pname: _subscription_inputs(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
+        deps = {pname: reference_inputs(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
         _bump_ref_epoch()
@@ -3427,7 +3530,7 @@ class Parameters:
         for pname, ref in self_.self._param__private.refs.items():
             # Skip updating value if dependency has not changed
             recursive = self_[pname].nested_refs
-            deps = _subscription_inputs(ref, recursive)
+            deps = reference_inputs(ref, recursive)
             is_async = _is_async_fn(ref)
             if not any(
                 (dep.owner is e.obj and dep.name == e.name) if isinstance(dep, Parameter) else dep is e.obj
@@ -3461,7 +3564,7 @@ class Parameters:
 
     def _resolve_ref(self_, pobj: Parameter, value: t.Any):
         is_async = _is_async_fn(value)
-        deps = _subscription_inputs(value, pobj.nested_refs)
+        deps = reference_inputs(value, pobj.nested_refs)
         if not (deps or is_async):
             return None, None, value, False, False
         ref = value
@@ -3628,7 +3731,11 @@ class Parameters:
             dynamic = [d for d in dynamic if attribute is None or d.spec.split(".")[0] == attribute]
             if init:
                 constant_grouped = defaultdict(list)
-                for dep in _resolve_mcs_deps(obj, constant, []):
+                resolved = _resolve_mcs_deps(obj, constant, [])
+                if any(dep.what == 'rx' for dep in resolved):
+                    _watch_method_inputs(resolved, _m_caller(obj, method), queued, -1)
+                    resolved = []
+                for dep in resolved:
                     constant_grouped[(id(dep.inst), id(dep.cls), dep.what)].append((None, dep))
                 for group in constant_grouped.values():
                     self_._watch_group(obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group))
@@ -3644,7 +3751,11 @@ class Parameters:
             # Resolve dynamic dependencies one-by-one to be able to trace their watchers
             grouped = defaultdict(list)
             for ddep in dynamic:
-                for dep in _resolve_mcs_deps(obj, [], [ddep]):
+                for dep in _resolve_mcs_deps(obj, [], [ddep], direct=True):
+                    if dep.what == 'rx':
+                        watcher, = _watch_inputs([dep.pobj], _m_caller(obj, method), queued, -1)
+                        obj._param__private.dynamic_watchers[method].append(watcher)
+                        continue
                     grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
 
             for group in grouped.values():
@@ -4176,22 +4287,31 @@ class Parameters:
         # Finish both arms of a diamond before even a reference relay can read it.
         subscribers = invalidation.subscribers if invalidation is not None else ()
         if pending or subscribers:
-            self_._dispatch_subscribers(subscribers, pending, event)
+            self_._dispatch_subscribers(subscribers, pending, event=event)
 
-    def _dispatch_subscribers(self_, subscribers, pending=(), event=None):
+    def _dispatch_subscribers(self_, subscribers, pending=(), *, event):
         if subscribers:
             pending = sorted(chain(pending, subscribers), key=attrgetter('precedence', '_order'))
         self_or_cls = self_.self_or_cls
         state = self_or_cls._param__private.parameters_state
         queued = set(map(id, state['watchers'])) if _is_batched(self_or_cls) else None
+        groups = None
+        seen = set()
         calls = []
         for watcher in pending:
+            group = watcher._ref_group
+            if group is not None:
+                if group in seen:
+                    continue
+                seen.add(group)
+                if queued is not None:
+                    groups = _queue_reference(state, groups, watcher, event)
+                    continue
             # Queue the invalidation on the writing owner. Its key identifies
             # the node across sources, and its payload must not pull the value.
-            if isinstance(watcher, _RxWatcher):
+            if watcher.what == 'rx' and isinstance(watcher, _RxWatcher):
                 item = Event('rx', watcher.parameter_names[0], watcher.inst, watcher.cls, False, True, None)
             else:
-                assert event is not None
                 item = event
             if queued is not None:
                 state['events'].append(item)
@@ -4768,14 +4888,17 @@ class Parameters:
         >>> instance.param.method_dependencies('test')
         [PInfo(inst=MyClass(a=None, b=None, name='MyClass...]
         """
+        return self_._method_dependencies(name, intermediate, direct=False)
+
+    def _method_dependencies(self_, name, intermediate=False, *, direct=True):
         method = getattr(self_.self_or_cls, name)
         minfo = MInfo(inst=self_.self, cls=self_.cls, name=name, method=method)
         deps, dynamic = _params_depended_on(
-            minfo, dynamic=False, intermediate=intermediate)
+            minfo, dynamic=False, intermediate=intermediate, direct=direct)
         if self_.self is None:
             return deps
         return _resolve_mcs_deps(
-            self_.self, deps, dynamic, intermediate=intermediate)
+            self_.self, deps, dynamic, intermediate=intermediate, direct=direct)
 
     def outputs(self_) -> dict[str,tuple]:
         """
@@ -5169,7 +5292,10 @@ class Parameters:
 
         >>> instance.param.unwatch(watcher)
         """
-        self_._register_watcher('remove', watcher, what=watcher.what)
+        if isinstance(watcher, _RxWatcher):
+            watcher.remove()
+        else:
+            self_._register_watcher('remove', watcher, what=watcher.what)
 
     def watch_values(
         self_,
@@ -5665,8 +5791,14 @@ class ParameterizedMetaclass(type):
             watch = dinfo.get('watch', False)
             on_init = dinfo.get('on_init', False)
             minfo = MInfo(inst=None, cls=mcs, name=dname, method=method)
-            deps, dynamic_deps = _params_depended_on(minfo, dynamic=False)
+            deps, dynamic_deps = _params_depended_on(minfo, dynamic=False, direct=True)
             if watch:
+                if any(dep.what == 'rx' for dep in deps):
+                    # At decoration time depends cannot tell a method from a
+                    # free function. Only the instance should call the method.
+                    for watcher in method._watchers:
+                        watcher.remove()
+                    method._watchers = []
                 _watch.append((dname, watch == 'queued', on_init, deps, dynamic_deps))
 
         # Resolve dependencies in class hierarchy

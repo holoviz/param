@@ -118,10 +118,11 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
+    Event as _ParameterEvent, reference_inputs, watch_ref, _watch_inputs,
     _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher
 )
 from .parameters import Boolean, Event, String
-from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
+from ._utils import _thread_state, _to_async_gen, iscoroutinefunction
 
 if t.TYPE_CHECKING:
     import builtins
@@ -251,14 +252,14 @@ class Resolver(Parameterized):
 
     def _resolve_value(self, *events):
         nested = self.param.object.nested_refs
-        refs = resolve_ref(self.object, nested)
+        refs = reference_inputs(self.object, nested)
         value = resolve_value(self.object, nested)
         if self.recursive:
-            new_refs = [r for r in resolve_ref(value, nested) if r not in refs]
-            while new_refs:
+            seen = set(map(id, refs))
+            while new_refs := [r for r in reference_inputs(value, nested) if id(r) not in seen]:
                 refs += new_refs
+                seen.update(map(id, new_refs))
                 value = resolve_value(value, nested)
-                new_refs = [r for r in resolve_ref(value, nested) if r not in refs]
             if events:
                 self._update_refs(refs)
         self.value = value
@@ -274,13 +275,10 @@ class Resolver(Parameterized):
         for finalizer in self._finalizers:
             finalizer()
         self._finalizers = []
-        for _, params in full_groupby(refs, lambda x: id(x.owner)):
-            owner = params[0].owner
+        if refs:
             invalidator = _WeakInvalidator(self._resolve_value)
-            invalidator._watcher = owner.param.watch(invalidator, [p.name for p in params])
-            self._finalizers.append(weakref.finalize(
-                self, _remove_watcher, weakref.ref(owner), weakref.ref(invalidator)
-            ))
+            invalidator._watchers = _watch_inputs(refs, invalidator, False, 0)
+            self._finalizers.append(weakref.finalize(self, _remove_watchers, weakref.ref(invalidator)))
 
 
 class NestedResolver(Resolver):
@@ -457,7 +455,7 @@ class InputOverrides(MutableMapping):
         self._unwatch(key, siblings)
         overrides[key] = value
         self._relink(value, siblings, '_register_reader')
-        refs = resolve_ref(value, recursive=True)
+        refs = reference_inputs(value, recursive=True)
         if refs:
             watchers = operation.setdefault('override_watchers', {})
             watchers[key] = node._watch_override(refs)
@@ -1849,8 +1847,8 @@ class reactive_ops:
         multiplying a=1 and b=2
         2
         """
-        deps = [p for d in dependencies for p in resolve_ref(d)]
-        use_initial = all(isinstance(dep, Event) for dep in deps) and initial is not Undefined
+        deps = [p for d in dependencies for p in reference_inputs(d)]
+        use_initial = initial is not Undefined and all(isinstance(dep, Event) for dep in _expand_inputs(deps))
 
         def evaluate(*_):
             nonlocal use_initial
@@ -1859,7 +1857,7 @@ class reactive_ops:
                 return initial
             return self.value
 
-        gated = t.cast('t.Any', bind(evaluate, *deps)).rx()
+        gated = rx(_bind_trigger(evaluate, deps))
         if use_initial:
             # Cache the placeholder now so the first event invalidates it even
             # when nobody has read the gated expression yet.
@@ -1921,23 +1919,20 @@ class reactive_ops:
         '5 or below'
         """
         _warn_bare_async_inputs(x, y)
-        xrefs = resolve_ref(x)
-        yrefs = resolve_ref(y)
-        if isinstance(self._reactive, rx):
-            params = self._reactive._params
-        else:
-            params = resolve_ref(self._reactive)
+        xrefs = reference_inputs(x)
+        yrefs = reference_inputs(y)
+        params = reference_inputs(self._reactive)
         trigger = Trigger(parameters=params + xrefs + yrefs)
         if xrefs:
             def trigger_x(*args):
                 if t.cast("bool", self.value):
                     trigger.param.trigger('value')
-            bind(trigger_x, *xrefs, watch=True)
+            watch_ref(x, trigger_x)
         if yrefs:
             def trigger_y(*args):
                 if not t.cast("bool", self.value):
                     trigger.param.trigger('value')
-            bind(trigger_y, *yrefs, watch=True)
+            watch_ref(y, trigger_y)
 
         def ternary(condition, _):
             return _resolve_operand(x) if condition else _resolve_operand(y)
@@ -2221,8 +2216,7 @@ class reactive_ops:
             if process_failures or not isinstance(value, ReactiveError):
                 cb(value)
 
-        # As with bind(watch=True), queue and order the callback as a
-        # regular source watch, after the reference relays.
+        # Like bind(watch=True), register at ordinary source-watch priority.
         return [reactive._subscribe(notify)]
 
     def unwatch(self, watcher) -> None:
@@ -2534,25 +2528,18 @@ def bind(
         setattr(wrapped, name, t.cast('Callable', accessor)(wrapped))
     return wrapped
 
-def _remove_watcher(
-    owner_ref: weakref.ref[Parameterized | type[Parameterized]],
-    invalidator_ref: weakref.ref[_WeakInvalidator],
-) -> None:
-    """
-    Unwatch a dead node's invalidation watcher, ignoring if it is already gone.
+def _bind_trigger(fn, inputs):
+    # These inputs only wake the callback. Reading their values here would
+    # eagerly evaluate a gate or let a skipped input suppress the callback.
+    return _depends_impl(bind(fn), **{f'__arg{i}': dep for i, dep in enumerate(inputs)})
 
-    Both refs must be weak: ``weakref.finalize`` holds its arguments until the
-    referent dies, so a strong owner (or ``Watcher``, whose ``inst`` is the
-    owner) would make the node uncollectable. ``Watcher`` subclasses ``tuple``
-    and cannot be weakly referenced, so it is reached via the invalidator.
-    """
-    owner, invalidator = owner_ref(), invalidator_ref()
-    if owner is None or invalidator is None or invalidator._watcher is None:
-        return
-    try:
-        owner.param.unwatch(invalidator._watcher)
-    except Exception:
-        pass
+
+def _remove_watchers(invalidator_ref: weakref.ref[_WeakInvalidator]) -> None:
+    # A finalizer must not hold its target alive via a watcher and its owner.
+    invalidator = invalidator_ref()
+    if invalidator is not None:
+        for watcher in invalidator._watchers:
+            watcher.remove()
 
 
 async def _close_stale(obj):
@@ -3444,7 +3431,7 @@ class rx:
             params = node._internal_params
             node._params_cache = [
                 p for p in params if not isinstance(p.owner, Trigger) or p.owner.internal
-                or any(source not in params for source in t.cast('t.Any', p.owner).parameters)
+                or any(source not in params for source in _expand_inputs(t.cast('t.Any', p.owner).parameters))
             ]
         return t.cast('list[Parameter]', self._params_cache)
 
@@ -3501,7 +3488,7 @@ class rx:
         else:
             owner = get_method_owner(self._fn)
             if owner is not None and not isinstance(getattr(self._fn, '_dinfo', None), _LiveDependencyInfo):
-                self._fn_inputs = tuple(d.pobj for d in owner.param.method_dependencies(self._fn.__name__))
+                self._fn_inputs = tuple(d.pobj for d in owner.param._method_dependencies(self._fn.__name__))
             else:
                 self._fn_inputs = tuple(_dependency_inputs(self._fn))
             for dep in self._fn_inputs:
@@ -3525,46 +3512,32 @@ class rx:
         self._watch_sources(params)
 
     def _watch_sources(self, params):
-        for _, group in full_groupby(params, lambda p: id(p.owner)):
-            names = list(dict.fromkeys(p.name for p in group))
-            invalidator, _ = self._watch_invalidation(group[0].owner, self._invalidate_current, names, unbatched=True)
-            if self._source_invalidators is None:
-                self._source_invalidators = []
-            self._source_invalidators.append(invalidator)
-            if self._subscribers:
-                invalidator._keepalive = self
+        if not params:
+            return
+        invalidator, _ = self._watch_invalidation(params, self._invalidate_current, unbatched=True)
+        if self._source_invalidators is None:
+            self._source_invalidators = []
+        self._source_invalidators.append(invalidator)
+        if self._subscribers:
+            invalidator._keepalive = self
 
     def _watch_invalidation(
-        self, owner, method, names, unbatched: bool = False
+        self, inputs, method, unbatched: bool = False
     ) -> tuple[_WeakInvalidator, weakref.finalize]:
-        """
-        Register a *weak* invalidation watcher on a source parameter.
-
-        The callback holds a weak reference unless the node has active
-        subscribers. A temporary expression must outlive its watch call.
-        A finalizer removes the watcher automatically once this node is garbage
-        collected, keeping the source's watcher list from growing without bound.
-        The finalizer is handed weak references only (see ``_remove_watcher``).
-        It is also returned so a caller that can unwatch sooner than
-        disposal (e.g. ``.rx.overrides``) can fire and drop it right away
-        instead of letting it pile up in ``_finalizers`` until then.
-        """
         invalidator = _WeakInvalidator(method, unbatched)
-        invalidator._watcher = owner.param._watch(invalidator, names, precedence=-1)
-        finalizer = weakref.finalize(
-            self, _remove_watcher, weakref.ref(owner), weakref.ref(invalidator)
-        )
+        invalidator._watchers = _watch_inputs(inputs, invalidator, False, -1)
+        finalizer = weakref.finalize(self, _remove_watchers, weakref.ref(invalidator))
         finalizers = self._finalizers
         if finalizers is None:
             finalizers = self._finalizers = []
         finalizers.append(finalizer)
         return invalidator, finalizer
 
-    def _subscribe(self, fn, precedence=0):
+    def _subscribe(self, fn, precedence=0, queued=False, what='rx'):
         self._check_disposed()
         watcher = _RxWatcher(
             inst=self, cls=type(self), fn=fn, mode='args', onlychanged=True,
-            parameter_names=(str(id(self)),), what='rx', queued=False, precedence=precedence,
+            parameter_names=(str(id(self)),), what=what, queued=queued, precedence=precedence,
         )
         self._update_subscribers(watcher, True)
         return watcher
@@ -3614,10 +3587,12 @@ class rx:
                 continue
             invalidation.notified.add(id(node))
             for reader in (node._subscribers or {}).values():
-                if isinstance(reader, _RxWatcher):
-                    invalidation.subscribers.append(reader)
-                else:
+                if not isinstance(reader, _RxWatcher):
                     stack.append(reader)
+                elif isinstance(reader.fn, _WeakInvalidator) and reader.fn._unbatched:
+                    reader.fn(None, invalidation)
+                else:
+                    invalidation.subscribers.append(reader)
 
     def _invalidate_current(self, event, invalidation: _Invalidation):
         self._collect_subscribers(invalidation)
@@ -3692,7 +3667,8 @@ class rx:
         if self._disposed:
             return
         if self._readers or (self._subscribers and any(
-            isinstance(reader, _RxWatcher) and not reader._is_ref_relay for reader in self._subscribers.values()
+            isinstance(reader, _RxWatcher) and reader.what == 'rx' and not reader._is_ref_relay
+            for reader in self._subscribers.values()
         )):
             if _cascaded:
                 return
@@ -3778,7 +3754,9 @@ class rx:
         self._dirty_overrides(None, invalidation)
         self._notify_overrides()
         if invalidation.subscribers:
-            self._ensure_override_channel().param._dispatch_subscribers(invalidation.subscribers)
+            channel = self._ensure_override_channel()
+            event = _ParameterEvent('value', 'value', channel, type(channel), False, True, None)
+            channel.param._dispatch_subscribers(invalidation.subscribers, event=event)
 
     def _watch_override(self, refs) -> list[weakref.finalize]:
         """
@@ -3794,16 +3772,10 @@ class rx:
         fire and drop them right away, instead of leaving them to accumulate in
         ``_finalizers`` until this node is disposed of.
         """
-        finalizers = []
-        for _, params in full_groupby(refs, lambda x: id(x.owner)):
-            owner = params[0].owner
-            if owner is None:
-                continue
-            names = [p.name for p in params]
-            for method, unbatched in ((self._dirty_overrides, True), (self._notify_overrides, False)):
-                _, finalizer = self._watch_invalidation(owner, method, names, unbatched=unbatched)
-                finalizers.append(finalizer)
-        return finalizers
+        return [
+            self._watch_invalidation(refs, method, unbatched=unbatched)[1]
+            for method, unbatched in ((self._dirty_overrides, True), (self._notify_overrides, False))
+        ]
 
     def _watch_settle_change(self, callback: Callable[[t.Any], None]) -> None:
         """
@@ -4133,7 +4105,6 @@ class rx:
 
     @property
     def _callback(self) -> Callable[..., t.Any]:
-        params = [*self._params, self._ensure_override_channel().param.value]
         gate = _EqualityGate()
         def evaluate(*args, **kwargs):
             if self._lazy:
@@ -4148,7 +4119,7 @@ class rx:
             if not gate.changed(out):
                 raise Skip
             return out
-        return bind(evaluate, *params, process_failures=True)
+        return _bind_trigger(evaluate, [self])
 
     def _clone(self, operation=None, copy=False, **kwargs) -> Self:
         # Aliases `self._operation` by identity rather than copying it,
@@ -4797,6 +4768,8 @@ def _dependency_inputs(value: t.Any) -> Iterator[Parameter | rx]:
         yield ref
     elif info is None:
         return
+    elif (owner := get_method_owner(ref)) is not None and isinstance(owner, Parameterized):
+        yield from (dep.pobj for dep in owner.param._method_dependencies(ref.__name__))
     elif not isinstance(info, _LiveDependencyInfo):
         yield from resolve_ref(ref)
     elif isinstance(info.refs, _RxRefs):

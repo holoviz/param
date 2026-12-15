@@ -90,6 +90,22 @@ def fake_ipython_display(monkeypatch):
     return updates
 
 
+def test_ipython_display_subscribes_to_the_expression(fake_ipython_display):
+    from param.ipython import IPythonDisplay
+
+    class Source(param.Parameterized):
+        x = param.Integer(1)
+
+    source = Source()
+    cell = param.rx(source.param.x) * 2
+    before = len(source.param.watchers['x']['value'])
+    IPythonDisplay(cell)()
+    IPythonDisplay(param.bind(str, cell))()
+    assert len(source.param.watchers['x']['value']) == before
+    source.x = 2
+    assert fake_ipython_display == [2, '2', 4, '4']
+
+
 def test_ipython_display_sees_an_override(fake_ipython_display):
     from param.ipython import IPythonDisplay
 

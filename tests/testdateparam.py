@@ -15,6 +15,19 @@ except ModuleNotFoundError:
 from .utils import check_defaults
 
 
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+@pytest.mark.parametrize("unit", ["D", "ns"])
+def test_crop_exclusive_numpy_datetime_bounds(unit):
+    lower = np.datetime64("2025-01-01", unit)
+    upper = np.datetime64("2025-01-03", unit)
+    date = param.Date(bounds=(lower, upper), inclusive_bounds=(False, False))
+    for bound, delta in [(lower, -1), (upper, 1)]:
+        for value in (bound, bound + np.timedelta64(delta, unit)):
+            result = date.crop_to_bounds(value)
+            assert isinstance(result, np.datetime64)
+            assert result == bound
+
+
 class TestDateParameters(unittest.TestCase):
 
     def _check_defaults(self, p):

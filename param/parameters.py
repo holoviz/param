@@ -941,10 +941,11 @@ class Number(Dynamic[_T]):
         for this parameter.
 
         Crop out-of-range values to the nearest bound. For an exclusive
-        bound, move one representable float into the interval. Integer
-        parameters and integer bounds beyond exact float precision use
-        a step of one. Non-numeric values fall back to the default,
-        except that None is preserved when allowed.
+        bound, move one representable float into the interval. Use an
+        integer step for Integer parameters and when float spacing
+        would skip a legal integer. Fall back to the default if the
+        step leaves the interval or the input is non-numeric, except
+        that None is preserved when allowed.
         """
         # Values outside the bounds are silently cropped to
         # be inside the bounds.
@@ -975,6 +976,15 @@ class Number(Dynamic[_T]):
         return val
 
     def _inside_bound(self, bound: t.Any, direction: int) -> t.Any:
+        candidate = self._step_from_bound(bound, direction)
+        try:
+            self._validate_bounds(candidate, self.bounds, self.inclusive_bounds)
+        except ValueError:
+            # The step can land on or beyond the opposite exclusive bound.
+            return self.default
+        return candidate
+
+    def _step_from_bound(self, bound: t.Any, direction: int) -> t.Any:
         # Large integer endpoints can lose precision or overflow when cast to float.
         if isinstance(self, Integer) or (
             isinstance(bound, numbers.Integral) and abs(int(bound)) >= 2**53
@@ -984,7 +994,11 @@ class Number(Dynamic[_T]):
         if 'numpy' in sys.modules:
             import numpy as np
             if isinstance(bound, np.floating):
-                return np.nextafter(bound, type(bound)(direction * math.inf))
+                with np.errstate(under='ignore'):
+                    return np.nextafter(bound, type(bound)(direction * math.inf))
+        # Adjacent Python floats can have exact integers between them.
+        if isinstance(bound, float) and bound.is_integer() and abs(bound) >= 2**53:
+            return int(bound) + direction
         return math.nextafter(bound, direction * math.inf)
 
     def _validate_bounds(
@@ -1251,6 +1265,10 @@ class Date(Number[_T]):
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **kwargs
         )
+
+    def _inside_bound(self, bound: t.Any, direction: int) -> t.Any:
+        # Preserve date cropping at the endpoint regardless of datetime precision.
+        return bound
 
     def _validate_value(self, value: t.Any, allow_None: bool) -> None:
         """

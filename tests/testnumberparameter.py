@@ -36,11 +36,42 @@ def test_crop_large_exclusive_integer_bound():
     assert number.crop_to_bounds(lower) == lower + 1
 
 
+@pytest.mark.parametrize("lower", [2**53, 2**55, -(2**55)])
+def test_crop_adjacent_exclusive_float_bounds(lower):
+    bounds = (float(lower), math.nextafter(float(lower), math.inf))
+
+    class P(param.Parameterized):
+        value = param.Number(default=lower + 1, bounds=bounds, inclusive_bounds=(False, False))
+
+    p = P()
+    for endpoint, expected in [(bounds[0], lower + 1), (bounds[1], int(bounds[1]) - 1)]:
+        assert p.param.value.crop_to_bounds(endpoint) == expected
+        p.param.value.set_in_bounds(p, endpoint)
+        assert p.value == expected
+
+
+def test_crop_empty_exclusive_float_interval():
+    lower = 1.0
+    upper = math.nextafter(lower, math.inf)
+    number = param.Number(default=None, bounds=(lower, upper), inclusive_bounds=(False, False))
+    assert number.crop_to_bounds(lower) is None
+    assert number.crop_to_bounds(upper) is None
+
+
 @pytest.mark.skipif(np is None, reason='NumPy is not available')
 def test_crop_exclusive_numpy_bound():
     upper = np.float32(1)
     number = param.Number(bounds=(None, upper), inclusive_bounds=(True, False))
-    assert number.crop_to_bounds(upper) < upper
+    assert number.crop_to_bounds(upper) == np.nextafter(upper, np.float32(0))
+
+
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+def test_crop_exclusive_numpy_zero_underflow():
+    lower = np.float32(0)
+    number = param.Number(default=1, bounds=(lower, None), inclusive_bounds=(False, True))
+    with np.errstate(under='raise'):
+        assert number.crop_to_bounds(lower) == np.finfo(np.float32).smallest_subnormal
+        assert np.geterr()['under'] == 'raise'
 
 
 class TestNumberParameters(unittest.TestCase):

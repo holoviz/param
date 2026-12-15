@@ -31,7 +31,7 @@ from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
 from functools import cached_property, partial, wraps, reduce
-from itertools import chain
+from itertools import chain, count
 from operator import itemgetter, attrgetter
 from types import FunctionType, MethodType
 
@@ -238,30 +238,32 @@ def _notify_weak_listeners(store: set | None, *args: t.Any) -> None:
 
 class _WeakInvalidator:
     """
-    A weakly-bound invalidation callback for an ``rx`` pipeline node.
+    An invalidation callback for an ``rx`` pipeline node.
 
     ``rx`` nodes register invalidation callbacks on their *source* parameters.
     If those callbacks were strong bound-method references the source (which is
     typically long-lived) would keep every derived node — and anything it
     captured, such as large arrays — alive indefinitely. Wrapping the bound
     method in a :class:`weakref.WeakMethod` lets the derived node be garbage
-    collected as soon as nothing else references it; once collected the call
-    becomes a no-op and the now-dead watcher is removed by a finalizer (see
+    collected when nothing else references it. Only paths to live subscriptions
+    set ``_keepalive``. Once collected the call becomes a no-op and the
+    now-dead watcher is removed by a finalizer (see
     ``rx._watch_invalidation``). Defined here rather than in ``reactive`` so
     ``_dispatch_event`` can recognize an unbatched invalidator without an import.
 
     ``_dispatch_event`` calls unbatched invalidators immediately as
-    ``fn(event, invalidated)``, sharing the set of visited node IDs
-    across all such calls for one write.
+    ``fn(event, invalidation)``, sharing the visited nodes and pending
+    subscribers across all such calls for one write.
     """
 
-    __slots__ = ('_ref', '_watcher', '_unbatched', '__weakref__')
+    __slots__ = ('_ref', '_watcher', '_unbatched', '_keepalive', '__weakref__')
 
     _watcher: Watcher | None
 
     def __init__(self, method, unbatched: bool = False):
         self._ref = weakref.WeakMethod(method)
         self._watcher = None
+        self._keepalive: t.Any = None
         # Marking a node dirty is bookkeeping, not a notification; deferring it
         # would let a read inside a batch, or a reference resolved while
         # flushing one, see the value from before the write.
@@ -420,6 +422,14 @@ def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
             f"it. Wrap it with {bound} to keep resolving it."
         )
     warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
+
+def _subscription_inputs(reference: t.Any, recursive: bool):
+    # reactive imports Parameterized. Unlike resolve_ref, stop at rx nodes
+    # so subscribing to a reference doesn't materialize its source list.
+    from .reactive import _dependency_inputs, _iter_leaves
+    values = _iter_leaves(reference) if recursive else (reference,)
+    return [dep for value in values for dep in _dependency_inputs(value)]
+
 
 def resolve_ref(reference: t.Any, recursive: bool = False) -> list[Parameter]:
     """Resolve all parameters a dynamic reference depends on."""
@@ -660,8 +670,7 @@ def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
     at write time, before the user's watchers; inside a pass it also runs
     before internal watchers with a precedence below its own.
     """
-    relay = getattr(watcher.fn, '__func__', None) is Parameters._sync_refs
-    return (not relay, watcher.precedence)
+    return (not watcher._is_ref_relay, watcher.precedence)
 
 
 class _BatchPass:
@@ -1574,6 +1583,7 @@ _add_doc(Event,
 _Watcher = namedtuple("_Watcher", "inst cls fn mode onlychanged parameter_names what queued precedence")
 
 _watcher_precedence = attrgetter('precedence')
+_watcher_order = count()
 
 class Watcher(_Watcher):
     """
@@ -1612,6 +1622,8 @@ class Watcher(_Watcher):
     triggered.
     """
 
+    _order: int
+
     def __new__(cls_, *args, **kwargs):
         """Create a new instance of the class, setting a default precedence value.
 
@@ -1634,7 +1646,10 @@ class Watcher(_Watcher):
         values.update(kwargs)
         if 'precedence' not in values:
             values['precedence'] = 0
-        return super().__new__(cls_, **values)
+        watcher = super().__new__(cls_, **values)
+        # Equal-precedence callbacks may arrive via different reader paths.
+        watcher._order = next(_watcher_order)
+        return watcher
 
     def __str__(self):
         cls = type(self)
@@ -1664,6 +1679,40 @@ class Watcher(_Watcher):
     @cached_property
     def _is_coroutine(self) -> bool:
         return iscoroutinefunction(self.fn)
+
+    @property
+    def _is_ref_relay(self) -> bool:
+        return getattr(self.fn, '__func__', None) is Parameters._sync_refs
+
+
+class _RxWatcher(Watcher):
+    """A node subscription, queued on the writing owner like a source watcher."""
+
+    def remove(self) -> None:
+        self.inst._update_subscribers(self, False)
+
+
+class _Invalidation:
+    """Per-write state, shared across paths but never across reentrant writes."""
+
+    def __init__(self) -> None:
+        self.dirty: set[int] = set()
+        self.notified: set[int] = set()
+        self.subscribers: list[_RxWatcher] = []
+
+
+def _combine_relays(calls):
+    """Update all affected parameters of one follower in a single param.update."""
+    relays = {}
+    combined = []
+    for watcher, events in calls:
+        if watcher._is_ref_relay:
+            if watcher.fn in relays:
+                relays[watcher.fn].extend(events)
+                continue
+            relays[watcher.fn] = events
+        combined.append((watcher, events))
+    return combined
 
 
 class ParameterMetaclass(type):
@@ -3325,14 +3374,17 @@ class Parameters:
         if self_.self is None:
             return
         groups: defaultdict[t.Any, list[tuple[str, str | None]]] = defaultdict(list)
+        nodes: defaultdict[t.Any, list[str]] = defaultdict(list)
         for pname, subrefs in refs.items():
             for p in subrefs:
-
                 if isinstance(p, Parameter):
                     groups[p.owner].append((pname, p.name))
                 else:
-                    for sp in extract_dependencies(p):
-                        groups[sp.owner].append((pname, sp.name))
+                    nodes[p].append(pname)
+        for node, names in nodes.items():
+            self_.self._param__private.ref_watchers.append((
+                tuple(names), node._subscribe(self_._sync_refs, precedence=-1)
+            ))
         for owner, grouped_pnames in groups.items():
             refnames, pnames = zip(*grouped_pnames)
             watched_pnames = [p for p in pnames if p is not None]
@@ -3362,7 +3414,7 @@ class Parameters:
         for _, watcher in param_private.ref_watchers:
             watcher.remove()
         param_private.ref_watchers = []
-        deps = {pname: resolve_ref(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
+        deps = {pname: _subscription_inputs(ref, self_[pname].nested_refs) for pname, ref in refs.items()}
         self_._setup_refs(deps)
         param_private.refs = refs
         _bump_ref_epoch()
@@ -3375,9 +3427,12 @@ class Parameters:
         for pname, ref in self_.self._param__private.refs.items():
             # Skip updating value if dependency has not changed
             recursive = self_[pname].nested_refs
-            deps = resolve_ref(ref, recursive)
+            deps = _subscription_inputs(ref, recursive)
             is_async = _is_async_fn(ref)
-            if not any((dep.owner is e.obj and dep.name == e.name) for dep in deps for e in events):
+            if not any(
+                (dep.owner is e.obj and dep.name == e.name) if isinstance(dep, Parameter) else dep is e.obj
+                for dep in deps for e in events
+            ):
                 continue
 
             try:
@@ -3406,7 +3461,7 @@ class Parameters:
 
     def _resolve_ref(self_, pobj: Parameter, value: t.Any):
         is_async = _is_async_fn(value)
-        deps = resolve_ref(value, recursive=pobj.nested_refs)
+        deps = _subscription_inputs(value, pobj.nested_refs)
         if not (deps or is_async):
             return None, None, value, False, False
         ref = value
@@ -4100,7 +4155,8 @@ class Parameters:
         watchers unless the event is being triggered.
         """
         changed = None
-        invalidated: set[int] | None = None
+        invalidation = None
+        pending = []
         for watcher in watchers:
             if watcher.onlychanged and not self_._TRIGGER:
                 if changed is None:
@@ -4111,29 +4167,52 @@ class Parameters:
             if isinstance(fn, _WeakInvalidator) and fn._unbatched:
                 # Several direct inputs can reach the same reader. Walk it once
                 # per write, even inside a batch, and start afresh on reentry.
-                if invalidated is None:
-                    invalidated = set()
-                fn(event, invalidated)
+                if invalidation is None:
+                    invalidation = _Invalidation()
+                fn(event, invalidation)
             else:
-                self_._call_watcher(watcher, event)
+                pending.append(watcher)
 
-    def _call_watcher(self_, watcher: Watcher, event: Event):
-        """Invoke the given watcher appropriately given an Event object."""
+        # Finish both arms of a diamond before even a reference relay can read it.
+        subscribers = invalidation.subscribers if invalidation is not None else ()
+        if pending or subscribers:
+            self_._dispatch_subscribers(subscribers, pending, event)
+
+    def _dispatch_subscribers(self_, subscribers, pending=(), event=None):
+        if subscribers:
+            pending = sorted(chain(pending, subscribers), key=attrgetter('precedence', '_order'))
         self_or_cls = self_.self_or_cls
         state = self_or_cls._param__private.parameters_state
-        if _is_batched(self_or_cls):
-            state['events'].append(event)
-            state_watchers = state['watchers']
-            if not any(watcher is w for w in state_watchers):
-                state_watchers.append(watcher)
-        else:
-            event = self_._update_event_type(watcher, event, state['TRIGGER'])
-            # Inlined _batch_call_watchers(..., run=False), which only
-            # saves and restores the flag.
+        queued = set(map(id, state['watchers'])) if _is_batched(self_or_cls) else None
+        calls = []
+        for watcher in pending:
+            # Queue the invalidation on the writing owner. Its key identifies
+            # the node across sources, and its payload must not pull the value.
+            if isinstance(watcher, _RxWatcher):
+                item = Event('rx', watcher.parameter_names[0], watcher.inst, watcher.cls, False, True, None)
+            else:
+                assert event is not None
+                item = event
+            if queued is not None:
+                state['events'].append(item)
+                if id(watcher) not in queued:
+                    state['watchers'].append(watcher)
+                    queued.add(id(watcher))
+            else:
+                calls.append((watcher, [self_._update_event_type(watcher, item, state['TRIGGER'])]))
+        if calls:
+            self_._run_watchers(calls)
+
+    def _run_watchers(self_, calls):
+        self_or_cls = self_.self_or_cls
+        if any(isinstance(w, _RxWatcher) for w, _ in calls):
+            calls = _combine_relays(calls)
+        for watcher, events in calls:
+            state = self_or_cls._param__private.parameters_state
             batch_watch = state['BATCH_WATCH']
             state['BATCH_WATCH'] = watcher.queued or batch_watch
             try:
-                self_._execute_watcher(watcher, (event,))
+                self_._execute_watcher(watcher, events)
             finally:
                 self_or_cls._param__private.parameters_state['BATCH_WATCH'] = batch_watch
 
@@ -4149,19 +4228,13 @@ class Parameters:
             self_._events = []
             self_._state_watchers = []
 
-            self_or_cls = self_.self_or_cls
+            calls = []
             for watcher in sorted(watchers, key=_watcher_precedence):
-                state = self_or_cls._param__private.parameters_state
-                events = [self_._update_event_type(watcher, event_dict[(name, watcher.what)],
-                                                   state['TRIGGER'])
+                events = [self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
                           for name in watcher.parameter_names
                           if (name, watcher.what) in event_dict]
-                batch_watch = state['BATCH_WATCH']
-                state['BATCH_WATCH'] = watcher.queued or batch_watch
-                try:
-                    self_._execute_watcher(watcher, events)
-                finally:
-                    self_or_cls._param__private.parameters_state['BATCH_WATCH'] = batch_watch
+                calls.append((watcher, events))
+            self_._run_watchers(calls)
 
     def set_dynamic_time_fn(self_, time_fn: Callable, sublistattr: str | None = None) -> None:
         """

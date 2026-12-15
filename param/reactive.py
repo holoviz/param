@@ -118,7 +118,7 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    _watch_ref_change, _WeakInvalidator, _FlatRefs
+    _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_groupby
@@ -126,8 +126,6 @@ from ._utils import _thread_state, _to_async_gen, iscoroutinefunction, full_grou
 if t.TYPE_CHECKING:
     import builtins
     from typing_extensions import Self
-
-    from .parameterized import Watcher
 
     _P = t.ParamSpec('_P')
     _R = t.TypeVar('_R')
@@ -2213,15 +2211,19 @@ class reactive_ops:
                 async_executor(partial(fn, value))
             else:
                 fn(value)
-        bound = t.cast('t.Any', bind(cb, self._reactive, watch=True, process_failures=process_failures))
-        watchers = list(bound._watchers)
         reactive = self._reactive
-        if isinstance(reactive, rx):
-            live = reactive._watchers
-            if live is None:
-                live = reactive._watchers = []
-            live.extend(watchers)
-        return watchers
+        if not isinstance(reactive, rx):
+            bound = t.cast('t.Any', bind(cb, reactive, watch=True, process_failures=process_failures))
+            return list(bound._watchers)
+
+        def notify(*events):
+            value = resolve_value(reactive)
+            if process_failures or not isinstance(value, ReactiveError):
+                cb(value)
+
+        # As with bind(watch=True), queue and order the callback as a
+        # regular source watch, after the reference relays.
+        return [reactive._subscribe(notify)]
 
     def unwatch(self, watcher) -> None:
         """
@@ -2243,11 +2245,6 @@ class reactive_ops:
         watchers = watcher if isinstance(watcher, list) else [watcher]
         for w in watchers:
             w.remove()
-        reactive = self._reactive
-        if isinstance(reactive, rx) and reactive._watchers:
-            for w in watchers:
-                if w in reactive._watchers:
-                    reactive._watchers.remove(w)
 
     def dispose(self, cascade: builtins.bool = True) -> None:
         """
@@ -2915,8 +2912,9 @@ class rx:
     # This node's own invalidation watchers, run early by `_dispose()`.
     _finalizers: list[weakref.finalize] | None = None
 
-    # Watchers registered through `.rx.watch()`; a reader like `_readers`.
-    _watchers: list[Watcher] | None = None
+    # Only paths to active subscriptions need to retain their readers.
+    _subscribers: dict[int, Self | _RxWatcher] | None = None
+    _source_invalidators: list[_WeakInvalidator] | None = None
 
     _disposed: bool = False
 
@@ -3426,9 +3424,8 @@ class rx:
 
     @property
     def _params(self) -> list[Parameter]:
-        # External subscriptions still follow the flattened source parameters.
-        # Fill the cache bottom up so a first subscription on a long chain
-        # does not recurse through every input.
+        # Fill the cache bottom up so introspecting a long chain doesn't
+        # recurse through every input.
         if self._params_cache is not None:
             return self._params_cache
         stack: list[tuple[rx, bool]] = [(self, False)]
@@ -3530,7 +3527,12 @@ class rx:
     def _watch_sources(self, params):
         for _, group in full_groupby(params, lambda p: id(p.owner)):
             names = list(dict.fromkeys(p.name for p in group))
-            self._watch_invalidation(group[0].owner, self._invalidate_current, names, unbatched=True)
+            invalidator, _ = self._watch_invalidation(group[0].owner, self._invalidate_current, names, unbatched=True)
+            if self._source_invalidators is None:
+                self._source_invalidators = []
+            self._source_invalidators.append(invalidator)
+            if self._subscribers:
+                invalidator._keepalive = self
 
     def _watch_invalidation(
         self, owner, method, names, unbatched: bool = False
@@ -3538,8 +3540,8 @@ class rx:
         """
         Register a *weak* invalidation watcher on a source parameter.
 
-        The callback only holds a weak reference to this node, so a long-lived
-        source does not pin the (potentially short-lived) derived node alive.
+        The callback holds a weak reference unless the node has active
+        subscribers. A temporary expression must outlive its watch call.
         A finalizer removes the watcher automatically once this node is garbage
         collected, keeping the source's watcher list from growing without bound.
         The finalizer is handed weak references only (see ``_remove_watcher``).
@@ -3558,9 +3560,71 @@ class rx:
         finalizers.append(finalizer)
         return invalidator, finalizer
 
-    def _invalidate_current(self, event, invalidated):
+    def _subscribe(self, fn, precedence=0):
+        self._check_disposed()
+        watcher = _RxWatcher(
+            inst=self, cls=type(self), fn=fn, mode='args', onlychanged=True,
+            parameter_names=(str(id(self)),), what='rx', queued=False, precedence=precedence,
+        )
+        self._update_subscribers(watcher, True)
+        return watcher
+
+    def _subscription_parents(self):
+        # Notifications follow the original inputs even while masked: a watch
+        # with onlychanged=False still receives the unchanged value on a tick.
+        if self._shared is not None and self._trigger is None:
+            yield self._shared
+        elif self._prev is not None:
+            yield self._prev
+        else:
+            yield from (dep for dep in self._fn_inputs if isinstance(dep, rx))
+        yield from (dep for _, dep in self._operation_inputs if isinstance(dep, rx))
+
+    def _update_subscribers(self, subscriber, add):
+        """Retain one edge per direct input on the first subscription, release it on the last."""
+        stack: list[tuple[rx, t.Any]] = [(self, subscriber)]
+        while stack:
+            node, reader = stack.pop()
+            if add:
+                if node._subscribers is None:
+                    node._subscribers = {}
+                first = not node._subscribers
+                node._subscribers[id(reader)] = reader
+                if not first:
+                    continue
+            else:
+                if not node._subscribers:
+                    continue
+                node._subscribers.pop(id(reader), None)
+                if node._subscribers:
+                    continue
+                if node._disposed:
+                    node._release_watchers()
+            for invalidator in node._source_invalidators or ():
+                invalidator._keepalive = node if add else None
+            stack.extend((parent, node) for parent in node._subscription_parents())
+
+    def _collect_subscribers(self, invalidation: _Invalidation) -> None:
+        if not self._subscribers:
+            return
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            if id(node) in invalidation.notified:
+                continue
+            invalidation.notified.add(id(node))
+            for reader in (node._subscribers or {}).values():
+                if isinstance(reader, _RxWatcher):
+                    invalidation.subscribers.append(reader)
+                else:
+                    stack.append(reader)
+
+    def _invalidate_current(self, event, invalidation: _Invalidation):
+        self._collect_subscribers(invalidation)
+        if self._disposed:
+            return
         if event.obj is self._trigger:
-            self._mark_dirty(invalidated, settled=True)
+            self._mark_dirty(invalidation.dirty, settled=True)
             return
         if self._operation and (overrides := self._operation.get('overrides')):
             # Reader edges already account for masks. Only direct parameters
@@ -3571,7 +3635,7 @@ class rx:
             )
             if not any(p.owner is event.obj and p.name == event.name for p in _expand_inputs(inputs)):
                 return
-        self._mark_dirty(invalidated)
+        self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False):
         for node in self._downstream(*seeds, invalidated=invalidated, settled=settled):
@@ -3627,7 +3691,9 @@ class rx:
         """
         if self._disposed:
             return
-        if self._readers or self._watchers:
+        if self._readers or (self._subscribers and any(
+            isinstance(reader, _RxWatcher) and not reader._is_ref_relay for reader in self._subscribers.values()
+        )):
             if _cascaded:
                 return
             raise RuntimeError(
@@ -3650,14 +3716,21 @@ class rx:
         task = self._current_task
         if task is not None and not task.done():
             task.cancel()
-        finalizers, self._finalizers = self._finalizers, None
-        for finalizer in finalizers or ():
-            finalizer()
+        # A reference does not block disposal, but must still raise on
+        # the next write until its owner disconnects it.
+        if not self._subscribers:
+            self._release_watchers()
         if cascade:
             for node in self._direct_inputs():
                 if not node._drop_reader(self):
                     node._dispose(cascade=cascade, _cascaded=True)
         self._notify_settle_change()
+
+    def _release_watchers(self):
+        finalizers, self._finalizers = self._finalizers, None
+        for finalizer in finalizers or ():
+            finalizer()
+        self._source_invalidators = None
 
     def _ensure_override_channel(self) -> Trigger:
         """
@@ -3681,13 +3754,13 @@ class rx:
         seeds = [self] if self._shared is None else [self, self._shared]
         return seeds, list(self._downstream(*seeds))
 
-    def _dirty_overrides(self, event=None, invalidated=None):
-        if invalidated is None:
-            invalidated = set()
+    def _dirty_overrides(self, event, invalidation: _Invalidation):
+        self._collect_subscribers(invalidation)
         if self._shared is None:
-            self._mark_dirty(invalidated)
+            self._mark_dirty(invalidation.dirty)
         else:
-            self._mark_dirty(invalidated, self, self._shared)
+            self._shared._collect_subscribers(invalidation)
+            self._mark_dirty(invalidation.dirty, self, self._shared)
 
     def _notify_overrides(self, *events):
         """Notify the consumers watching the override channels of this node and its readers."""
@@ -3701,8 +3774,11 @@ class rx:
 
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""
-        self._dirty_overrides()
+        invalidation = _Invalidation()
+        self._dirty_overrides(None, invalidation)
         self._notify_overrides()
+        if invalidation.subscribers:
+            self._ensure_override_channel().param._dispatch_subscribers(invalidation.subscribers)
 
     def _watch_override(self, refs) -> list[weakref.finalize]:
         """

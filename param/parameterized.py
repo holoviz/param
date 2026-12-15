@@ -79,7 +79,7 @@ from ._refs import (  # noqa: F401
 )
 from ._watchers import (
     Event, Watcher, _WatcherList, _WatcherStore, _WatchersView, _build_store,
-    _change_watcher, _owner_lock, _remove_watchers,
+    _change_watcher, _LOCK, _remove_watchers,
     _Watcher,  # noqa: F401 (defined here before the move)
 )
 from ._utils import (
@@ -1148,10 +1148,13 @@ def _instantiated_parameter(parameterized: Parameterized, param: Parameter):
         if key is None:
             raise ValueError("Parameter name is not set")
 
-        if key not in parameterized._param__private.params:
-            parameterized._param__private.params[key] = _instantiate_param_obj(param, parameterized)
-
-        param = parameterized._param__private.params[key]
+        params = parameterized._param__private.params
+        inst_param = params.get(key)
+        if inst_param is None:
+            # Two threads may copy it at once: setdefault keeps the first
+            # copy published, so both use the same per-instance Parameter.
+            inst_param = params.setdefault(key, _instantiate_param_obj(param, parameterized))
+        param = inst_param
 
     return param
 
@@ -3038,9 +3041,9 @@ class Parameters:
     def watchers(self_, value):
         if self_.self is None:
             raise TypeError('Setting `.param.watchers` is only supported on a Parameterized instance, not class.')
-        store = _build_store(self_.self, value)
+        store = _build_store(value)
         private = self_.self._param__private
-        with _owner_lock(self_.self):
+        with _LOCK:
             # Dropped after unlocking, so finalizers it triggers run unlocked.
             old = private.watchers
             private.watchers = store
@@ -6658,7 +6661,6 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         # When making a copy the internal watchers have to be
         # recreated and point to the new instance
         store = _WatcherStore()
-        lock = _owner_lock(self)
         for p, attrs in _param__private.watchers.items():
             store[p] = by_what = {}
             for attr, watchers in attrs.items():
@@ -6675,7 +6677,7 @@ class Parameterized(metaclass=ParameterizedMetaclass):
                     elif get_method_owner(fn) is watcher.inst:
                         watcher_args[2] = getattr(self, fn.__name__)
                     new_watchers.append(Watcher(*watcher_args))
-                by_what[attr] = _WatcherList(new_watchers, lock=lock)
+                by_what[attr] = _WatcherList(new_watchers)
         _param__private.watchers = store
 
         state.pop('param', None)

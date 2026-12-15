@@ -1,5 +1,6 @@
 """Tests for the identity-indexed watcher lists behind ``param.watchers``."""
 import copy
+import gc
 import pickle
 import random
 import sys
@@ -10,8 +11,8 @@ import param
 import pytest
 
 from param._watchers import (
-    _WatcherList, _WatcherSequence, _WatcherStore, _WatchersView, _list_lock,
-    _owner_lock, _remove_watchers, _watcher_registered,
+    _LOCK, _WatcherList, _WatcherSequence, _WatcherStore, _WatchersView,
+    _remove_watchers, _watcher_registered,
 )
 from param.parameterized import Watcher
 
@@ -228,7 +229,6 @@ def test_reverse_changes_dispatch_order():
     lambda lst, ws, extra: lst.insert(0, extra),
     lambda lst, ws, extra: lst.append(extra),
     lambda lst, ws, extra: lst.extend([extra]),
-    lambda lst, ws, extra: lst.__iadd__([extra]),
     lambda lst, ws, extra: lst.remove(ws[2]),
     lambda lst, ws, extra: lst.pop(0),
     lambda lst, ws, extra: lst.pop(),
@@ -1087,7 +1087,7 @@ def test_watch_with_bad_name_registers_nothing():
     log = []
     with pytest.raises(ValueError, match='bogus'):
         p.param.watch(Recorder(log, 'x'), ['a', 'bogus'])
-    assert contents(value_list(p)) == []
+    assert dict(p._param__private.watchers) == {}
     assert dispatch(p, log) == []
 
 
@@ -1118,27 +1118,22 @@ def test_dispatch_keeps_index_across_interleaved_removal():
         assert lst._slots is slots
 
 
-def test_lists_use_their_owners_lock():
+def test_parameter_watcher_lists_stay_plain_lists():
     class S(param.Parameterized):
         a = param.Number(0)
         c = param.Number(0, per_instance=False)
 
     s1, s2 = S(), S()
-    s1.param.watch(lambda e: None, 'a')
     s1.param.watch(lambda e: None, 'a', what='constant')
     s1.param.watch(lambda e: None, 'c', what='constant')
     s2.param.watch(lambda e: None, 'c', what='constant')
     S.param.watch(lambda e: None, 'a')
-    assert value_list(s1)._lock is _owner_lock(s1)
-    assert _list_lock(value_list(s1)) is _owner_lock(s1)
-    # Parameter.watchers lists are plain lists guarded by their own
-    # identity, whichever owner registers on them: a per_instance=False
-    # Parameter is shared by the class and every instance.
+    # A per_instance=False Parameter is shared by the class and every
+    # instance, and its list is the same plain list for all of them.
     shared = S.param['c'].watchers['constant']
     assert s1.param['c'] is S.param['c'] and len(shared) == 2
-    assert type(shared) is list
     for lst in (shared, s1.param['a'].watchers['constant'], S.param['a'].watchers['value']):
-        assert _list_lock(lst) is _list_lock(lst)
+        assert type(lst) is list
 
 
 def test_concurrent_watch_on_separate_and_shared_owners():
@@ -1179,31 +1174,22 @@ def test_concurrent_watch_on_separate_and_shared_owners():
         sys.setswitchinterval(interval)
 
 
-def _owners_on_two_stripes(cls):
-    a = cls()
-    while True:
-        b = cls()
-        if _owner_lock(b) is not _owner_lock(a):
-            return a, b
-
-
 class Shared(param.Parameterized):
     c = param.Number(0, per_instance=False)
 
 
 def test_plain_list_shared_by_two_owners_removes_the_right_watcher():
-    # The list of a per_instance=False Parameter is shared by every owner
-    # and guarded by its own lock, not by either owner's: a removal on one
-    # owner cannot run between another owner's removal finding its position
-    # and deleting it.
+    # The list of a per_instance=False Parameter is shared by every owner:
+    # a removal on one owner cannot run between another owner's removal
+    # finding its position and deleting it.
     shared = Shared.param['c'].watchers['constant'] = []
-    p, q = _owners_on_two_stripes(Shared)
+    p, q = Shared(), Shared()
     a = p.param.watch(lambda e: None, 'c', what='constant')
     b = q.param.watch(lambda e: None, 'c', what='constant')
     c = p.param.watch(lambda e: None, 'c', what='constant')
     assert shared == [a, b, c]
 
-    # Both removal paths reach it holding the list's lock.
+    # Both removal paths reach it holding the lock.
     code = param._watchers._remove_watcher_at.__code__
     other = threading.Thread(target=a.remove, daemon=True)
     paused = []
@@ -1212,7 +1198,7 @@ def test_plain_list_shared_by_two_owners_removes_the_right_watcher():
         if frame.f_code is code and frame.f_locals.get('watcher') is b and not paused:
             paused.append(True)
             other.start()
-            # Blocked on the list's lock until this removal finishes.
+            # Blocked on the lock until this removal finishes.
             other.join(0.2)
             paused.append(other.is_alive())
         return None
@@ -1273,42 +1259,44 @@ def test_append_through_view_waits_for_a_tail_removal():
     assert value_list(p)[-1] is added
 
 
-def _cross_register(run):
+def _lock_held():
+    """Whether some thread, here the calling one, holds the registry lock."""
+    acquired = []
+
+    def probe():
+        if _LOCK.acquire(blocking=False):
+            _LOCK.release()
+            acquired.append(True)
+
+    th = threading.Thread(target=probe)
+    th.start()
+    th.join()
+    return not acquired
+
+
+def _probe(run, cls=None):
     """
-    Run ``run(owner, hook)`` for two owners on different lock stripes in two
-    threads, where ``hook`` (user code ``run`` triggers) meets the other
-    thread at a barrier and then registers a watcher on the other owner.
-    Returns whether both threads finished.
+    Run ``run(owner, hook)`` for two owners, where ``hook`` is user code
+    ``run`` triggers. The hook records whether the registry lock is held and
+    registers a watcher on the other owner, which deadlocks two threads if
+    it runs under the lock. Asserts each hook ran, after collecting so a
+    runtime without refcounting runs pending finalizers, and never under
+    the lock. Returns the owners.
     """
-    p, q = _owners_on_two_stripes(P)
-    barrier = threading.Barrier(2, timeout=0.25)
-    errors = []
+    cls = P if cls is None else cls
+    p, q = cls(), cls()
+    held = []
 
     def hook_for(target):
         def hook():
-            try:
-                barrier.wait()
-            except threading.BrokenBarrierError:
-                pass
+            held.append(_lock_held())
             target.param.watch(print, 'b')
         return hook
 
-    def target(owner, other):
-        try:
-            run(owner, hook_for(other))
-        except Exception as e:
-            errors.append(e)
-
-    threads = [
-        threading.Thread(target=target, args=(p, q), daemon=True),
-        threading.Thread(target=target, args=(q, p), daemon=True),
-    ]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(10)
-    assert not any(th.is_alive() for th in threads), 'deadlocked'
-    assert not errors
+    run(p, hook_for(q))
+    run(q, hook_for(p))
+    gc.collect()
+    assert held == [False, False]
     return p, q
 
 
@@ -1327,7 +1315,7 @@ def test_sort_key_runs_outside_the_lock():
         view_list(owner).sort(key=key)
         assert [w.precedence for w in view_list(owner)] == [0, 1]
 
-    p, q = _cross_register(run)
+    p, q = _probe(run)
     assert len(p.param.watchers['b']['value']) == len(q.param.watchers['b']['value']) == 1
 
 
@@ -1356,7 +1344,7 @@ def test_slice_assignment_iterates_outside_the_lock():
         view_list(owner)[:] = items()
         assert list(view_list(owner)) == [w]
 
-    _cross_register(run)
+    _probe(run)
 
 
 class _Finalized:
@@ -1364,7 +1352,7 @@ class _Finalized:
         pass
 
 
-@pytest.mark.parametrize('drop', ['setter', 'clear', 'delitem'])
+@pytest.mark.parametrize('drop', ['setter', 'clear', 'delitem', 'setitem', 'pop'])
 def test_dropped_watchers_finalize_outside_the_lock(drop):
     def run(owner, hook):
         fn = _Finalized()
@@ -1375,62 +1363,133 @@ def test_dropped_watchers_finalize_outside_the_lock(drop):
             owner.param.watchers = {}
         elif drop == 'clear':
             view_list(owner).clear()
-        else:
+        elif drop == 'delitem':
             del view_list(owner)[0]
+        elif drop == 'setitem':
+            view_list(owner)[0] = owner.param.watch(print, 'b')
+        else:
+            view_list(owner).pop()
 
-    p, q = _cross_register(run)
-    assert len(p.param.watchers['b']['value']) == len(q.param.watchers['b']['value']) == 1
+    _probe(run)
 
 
-class _RegistersOnEq:
-    """Callable whose ``__eq__`` registers a watcher on another owner."""
+class _HookOnEq:
+    """Callable whose ``__eq__`` runs a hook, then answers ``result``."""
 
-    def __init__(self, target, barrier):
-        self.target = target
-        self.barrier = barrier
+    def __init__(self, hook, result=False):
+        self.hook = hook
+        self.result = result
 
     def __call__(self, *events):
         pass
 
     def __eq__(self, other):
-        try:
-            self.barrier.wait()
-        except threading.BrokenBarrierError:
-            pass
-        self.target.param.watch(lambda e: None, 'a')
-        return False
+        self.hook()
+        return self.result
 
     __hash__ = object.__hash__
 
 
 def test_fallback_equality_runs_outside_the_lock():
-    # Removing a stale handle compares fields, which runs user code. With
-    # each owner's comparison registering on the other owner, comparing
-    # under the owner's lock would deadlock two threads.
-    p, q = _owners_on_two_stripes(P)
-    barrier = threading.Barrier(2, timeout=2)
-    stale = []
-    for owner, target in ((p, q), (q, p)):
-        w = owner.param.watch(lambda e: None, 'a')
-        w.remove()
-        stale.append(w)
-        owner.param.watch(_RegistersOnEq(target, barrier), 'a')
-    errors = []
+    # Removing a stale handle compares fields, which runs user code.
+    def run(owner, hook):
+        stale = owner.param.watch(lambda e: None, 'a')
+        stale.remove()
+        owner.param.watch(_HookOnEq(hook), 'a')
+        stale.remove()
+        assert len(contents(value_list(owner))) == 1
 
-    def remove(w):
-        try:
-            w.remove()
-        except Exception as e:
-            errors.append(e)
+    _probe(run)
 
-    threads = [threading.Thread(target=remove, args=(w,), daemon=True) for w in stale]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join(10)
-    assert not any(th.is_alive() for th in threads)
-    assert not errors
-    assert len(contents(value_list(p))) == len(contents(value_list(q))) == 2
+
+class _ClearsOnEq:
+    """Callable whose ``__eq__`` clears its owner's watchers on 'a'."""
+
+    def __init__(self, owner):
+        self.owner = owner
+
+    def __call__(self, *events):
+        pass
+
+    def __eq__(self, other):
+        self.owner.param.watchers['a']['value'].clear()
+        return True
+
+    __hash__ = object.__hash__
+
+
+@pytest.mark.parametrize('entry', ['unwatch', 'remove'])
+def test_removal_retry_releases_snapshot_outside_the_lock(entry):
+    # The match found by comparing goes before it is removed, so the removal
+    # retries; the first attempt's snapshot holds the last reference to the
+    # second watcher's callback, and its finalizer must run unlocked.
+    def run(owner, hook):
+        first = owner.param.watch(_ClearsOnEq(owner), 'a')
+        fn = _Finalized()
+        weakref.finalize(fn, hook)
+        owner.param.watch(fn, 'a')
+        del fn
+        stale = first._replace(fn=print)
+        del first
+        if entry == 'unwatch':
+            owner.param.unwatch(stale)
+        else:
+            with pytest.raises(ValueError):
+                view_list(owner).remove(stale)
+        assert list(view_list(owner)) == []
+
+    _probe(run)
+
+
+class _Meta(param.Parameterized):
+    a = param.Number(0)
+    b = param.Number(0)
+
+
+@pytest.mark.parametrize('entry', ['watch', 'unwatch', 'bulk'])
+def test_first_metadata_registration_resolves_outside_the_lock(entry):
+    # The first registration on a slot copies the class Parameter for the
+    # instance, and setting the copy's owner fires the class's 'owner'
+    # watchers: they run unlocked, and the copy that gets published is the
+    # one registered on.
+    hooks = {}
+
+    def on_owner(event):
+        hook = hooks.pop(id(event.new), None)
+        if hook is not None:
+            hook()
+
+    class_watcher = _Meta.param.watch(on_owner, 'a', what='owner')
+    try:
+        def run(owner, hook):
+            hooks[id(owner)] = hook
+            w = Watcher(owner, _Meta, print, 'args', True, ('a',), 'constant', False)
+            if entry == 'watch':
+                w = owner.param.watch(print, 'a', what='constant')
+                assert owner.param['a'].watchers['constant'] == [w]
+            elif entry == 'unwatch':
+                owner.param.unwatch(w)
+            else:
+                _remove_watchers([w])
+            assert not hooks
+
+        _probe(run, _Meta)
+    finally:
+        _Meta.param.unwatch(class_watcher)
+
+
+def test_subscript_augmented_assignment_changes_nothing():
+    p = P()
+    w = p.param.watch(print, 'a')
+    with pytest.raises(TypeError, match='extend'):
+        p.param.watchers['a']['value'] += [w]
+    assert list(view_list(p)) == [w]
+    seq = view_list(p)
+    with pytest.raises(TypeError, match='extend'):
+        seq += [w]
+    assert list(view_list(p)) == [w]
+    view_list(p).extend([w])
+    assert list(view_list(p)) == [w, w]
 
 
 def test_exposed_list_remove_matches_list_semantics():

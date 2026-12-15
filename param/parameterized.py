@@ -2267,7 +2267,11 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                                      "it has been bound to a Parameterized.")
 
         is_slot = attribute in getattr(self.__class__, "_all_slots_", ())
-        has_watcher = attribute != "default" and attribute in getattr(self, 'watchers', [])
+        if attribute == "default":
+            has_watcher = False
+        else:
+            with _LOCK:
+                has_watcher = attribute in getattr(self, 'watchers', [])
         if not (is_slot or has_watcher):
             # Return early if attribute is not a slot
             return super().__setattr__(attribute, value)
@@ -2472,6 +2476,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                     values[name] = val
             self._post_setter(obj, val)
 
+            instance_private = None
             if obj is None:
                 self._invalidate_init_cache()
                 obj_param = None
@@ -2490,7 +2495,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             # here drops a reference or runs user code, so the bare lock
             # will do.
             with _LOCK:
-                if obj_param is None:
+                if instance_private is None:
                     watchers = self.watchers.get("value")
                 else:
                     by_what = instance_private.watchers.get(name)
@@ -2500,12 +2505,11 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                         watchers = by_what.get('value')
                         if watchers is None:
                             watchers = self.watchers.get("value")
-                kind = type(watchers)
-                if kind is _WatcherList:
+                if type(watchers) is _WatcherList:
                     ordered = watchers[:]
                     if watchers._dead:
                         ordered = list(filter(None, ordered))
-                elif kind is list:
+                elif type(watchers) is list:
                     ordered = watchers[:]
                 else:
                     ordered = None

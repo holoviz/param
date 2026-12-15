@@ -847,19 +847,22 @@ class _WatchersByWhat(Mapping):
         return self._owner._param__private.watchers.get(self._name, _EMPTY_DICT)
 
     def __getitem__(self, what: str) -> _WatcherSequence:
-        if not isinstance(what, str) or what not in self._by_what():
-            raise KeyError(what)
+        with _LOCK:
+            if not isinstance(what, str) or what not in self._by_what():
+                raise KeyError(what)
         return _WatcherSequence(self._owner, self._name, _key(what))
 
     def __contains__(self, what) -> bool:
-        return isinstance(what, str) and what in self._by_what()
+        with _LOCK:
+            return isinstance(what, str) and what in self._by_what()
 
     def __iter__(self):
         with _LOCK:
             return iter(list(self._by_what()))
 
     def __len__(self) -> int:
-        return len(self._by_what())
+        with _LOCK:
+            return len(self._by_what())
 
     def __repr__(self) -> str:
         with _LOCK:
@@ -889,19 +892,22 @@ class _WatchersView(Mapping):
         return self._owner._param__private.watchers
 
     def __getitem__(self, name: str) -> _WatchersByWhat:
-        if not isinstance(name, str) or name not in self._store():
-            raise KeyError(name)
+        with _LOCK:
+            if not isinstance(name, str) or name not in self._store():
+                raise KeyError(name)
         return _WatchersByWhat(self._owner, _key(name))
 
     def __contains__(self, name) -> bool:
-        return isinstance(name, str) and name in self._store()
+        with _LOCK:
+            return isinstance(name, str) and name in self._store()
 
     def __iter__(self):
         with _LOCK:
             return iter(list(self._store()))
 
     def __len__(self) -> int:
-        return len(self._store())
+        with _LOCK:
+            return len(self._store())
 
     def __repr__(self) -> str:
         with _LOCK:

@@ -1707,6 +1707,7 @@ def test_finalizer_of_a_dropped_watcher_does_not_block_other_threads():
     target.param.watch(on_trigger, 'a')
     seq = view_list(source)
     source.param.unwatch(seq[0]._replace(fn=source.cb))
+    gc.collect()
     assert done == [True, True]
 
 
@@ -1751,3 +1752,23 @@ def test_metadata_watcher_removing_itself_does_not_skip_the_next():
     p.param.watch(lambda event: calls.append('second'), 'a', what='label')
     p.param['a'].label = 'new'
     assert calls == ['first', 'second']
+
+
+@pytest.mark.parametrize('read', [
+    lambda p: 'a' in p.param.watchers,
+    lambda p: len(p.param.watchers),
+    lambda p: p.param.watchers['a'],
+    lambda p: 'value' in p.param.watchers['a'],
+    lambda p: len(p.param.watchers['a']),
+    lambda p: p.param.watchers['a']['value'],
+], ids=['contains', 'len', 'getitem', 'inner-contains', 'inner-len', 'inner-getitem'])
+def test_mapping_view_reads_wait_for_the_registry_lock(read):
+    p = P()
+    p.param.watch(print, 'a')
+    done = threading.Event()
+    with _LOCK:
+        th = threading.Thread(target=lambda: (read(p), done.set()))
+        th.start()
+        assert not done.wait(0.2)
+    th.join(5)
+    assert done.is_set()

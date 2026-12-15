@@ -26,6 +26,9 @@ assert_type(param.parameterized.resolve_ref(ptypes.param.parameter), list[param.
 assert_type(param.parameterized.resolve_ref(ptypes.param.parameter, flat=True), list[param.Parameter])
 assert_type(param.parameterized.resolve_ref(ptypes.param.parameter, flat=False), list[param.Parameter | param.rx])
 
+def _resolve_ref_flat(flat: bool) -> None:
+    assert_type(param.parameterized.resolve_ref(ptypes.param.parameter, flat=flat), list[param.Parameter] | list[param.Parameter | param.rx])
+
 ################
 # String Types #
 ################

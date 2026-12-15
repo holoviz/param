@@ -1462,10 +1462,16 @@ class reactive_ops:
         previous one, only :meth:`on_redefine` listeners are notified.
 
         ``new`` may be an expression, any other reference (a ``Parameter``, a
-        bound function, a widget) or a plain value. It may also be a function,
-        called with a copy of the current definition detached from the node,
-        that returns the new definition; this wraps the existing computation
-        without creating a cycle:
+        bound function, a widget) or a plain value. It may also be a plain
+        Python function, lambda or method, called with a copy of the current
+        definition detached from the node, that returns the new definition;
+        this wraps the existing computation without creating a cycle.
+        Functions returned by :func:`bind` or decorated with :func:`depends`
+        are references, not transforms. Any other callable, such as a class,
+        a builtin like ``operator.neg``, a ``functools.partial``, a
+        ``ParameterizedFunction`` or an object defining ``__call__``, becomes
+        the new value like any other object; to apply one as a transform,
+        wrap it as ``lambda old: old.rx.pipe(f)``:
 
         >>> import param
         >>> a, b = param.rx(1), param.rx(10)
@@ -1480,16 +1486,16 @@ class reactive_ops:
         >>> out.rx.value
         1400
 
-        A redefined root no longer wraps a value, so set the value on the
-        expression it was redefined as instead. Consumers outside param that
+        A redefined root no longer wraps a value and cannot be set; update
+        the sources of the new definition or call ``redefine`` again. Consumers outside param that
         watch the flattened :attr:`dependencies` should re-resolve them from
         :meth:`on_redefine`.
 
         Parameters
         ----------
         new : rx, reference, value or callable
-            The new definition, or a function returning it from the detached
-            current definition.
+            The new definition, or a plain Python function, lambda or
+            method returning it from the detached current definition.
         dispose : bool, optional
             Whether to dispose of old inputs nothing else reads anymore, as
             :meth:`dispose` would, instead of leaving them to be collected.
@@ -2238,6 +2244,12 @@ class reactive_ops:
                 "the output of a function."
             )
         elif self._reactive._root is not self._reactive:
+            if self._reactive._was_redefined:
+                raise AttributeError(
+                    "This expression was redefined with `.rx.redefine`, so its "
+                    "value cannot be set. Update the new definition's sources or "
+                    "call `.rx.redefine(...)` again."
+                )
             raise AttributeError(
                 "The value of a derived expression cannot be set. Ensure you "
                 "set the value on the root node wrapping a concrete value, e.g.:"
@@ -2700,6 +2712,11 @@ def _collect_marker(*args, **kwargs):
     raise NotImplementedError
 
 
+def _channel_event(channel):
+    """Event delivered to the consumers of an rx node through its override channel."""
+    return _ParameterEvent('value', 'value', channel, type(channel), False, True, None)
+
+
 def _safe_is_equal(a, b):
     """
     Like `Comparator.is_equal`, but never lets a value's own `==` (e.g. a
@@ -3053,6 +3070,7 @@ class rx:
     _graph_watchers: set[weakref.ref] | None = None
     _redefine_handles: dict[object, Callable[[], t.Any]] | None = None
     _redefined: bool = False
+    _was_redefined: bool = False
 
     # This node's own invalidation watchers, run early by `_dispose()`.
     _finalizers: list[weakref.finalize] | None = None
@@ -3906,6 +3924,7 @@ class rx:
         self._operation_inputs = []
         self._prev = new
         self._shared = shared
+        self._was_redefined = True
         if shared is None:
             self._method = None
         for node in self._direct_inputs():
@@ -3975,13 +3994,12 @@ class rx:
             subscribers.extend(active)
         if subscribers:
             channel = self._ensure_override_channel()
-            event = _ParameterEvent('value', str(id(self)), self, type(self), False, True, None)
-            channel.param._dispatch_subscribers(subscribers, event=event, redefining=True)
+            channel.param._dispatch_subscribers(subscribers, event=_channel_event(channel), redefining=True)
 
     def _redefine(self, new: t.Any, dispose: bool = False) -> None:
         """See ``reactive_ops.redefine``."""
         self._check_disposed()
-        if callable(new) and not isinstance(new, rx) and not hasattr(new, '_dinfo'):
+        if isinstance(new, (FunctionType, MethodType)) and not hasattr(new, '_dinfo'):
             new = new(self._detached_copy())
         if not isinstance(new, rx):
             new = rx(new)
@@ -4161,8 +4179,7 @@ class rx:
         self._notify_overrides()
         if invalidation.subscribers:
             channel = self._ensure_override_channel()
-            event = _ParameterEvent('value', 'value', channel, type(channel), False, True, None)
-            channel.param._dispatch_subscribers(invalidation.subscribers, event=event)
+            channel.param._dispatch_subscribers(invalidation.subscribers, event=_channel_event(channel))
 
     def _watch_override(self, refs) -> list[weakref.finalize]:
         """

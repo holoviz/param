@@ -105,6 +105,12 @@ def test_ipython_display_subscribes_to_the_expression(fake_ipython_display):
     source.x = 2
     assert fake_ipython_display == [2, '2', 4, '4']
 
+    replacement = param.rx(10)
+    cell.rx.redefine(replacement)
+    source.x = 3
+    replacement.rx.value = 11
+    assert fake_ipython_display == [2, '2', 4, '4', 10, '10', 11, '11']
+
 
 def test_ipython_display_sees_an_override(fake_ipython_display):
     from param.ipython import IPythonDisplay

@@ -110,7 +110,7 @@ from itertools import chain, count
 from functools import cached_property, partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
-from ._refs import _LiveDependencyInfo, _resolve_dep
+from ._refs import _LiveDependencyInfo, _bump_ref_epoch, _resolve_dep
 from .depends import depends, _depends_impl
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
@@ -119,7 +119,7 @@ from .parameterized import (
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
     Event as _ParameterEvent, watch_ref, _watch_inputs,
-    _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher
+    _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher, _param_batch
 )
 from .parameters import Boolean, Event, String
 from ._utils import _thread_state, _to_async_gen, iscoroutinefunction
@@ -168,6 +168,28 @@ class ReactiveError:
 
     def __getattr__(self, name):
         return getattr(self.exception, name)
+
+
+class RedefineHandle:
+    """
+    Registration returned by ``rx.on_redefine``; call `unregister()` to
+    stop receiving notifications. Idempotent.
+
+    .. versionadded:: 2.6.0
+    """
+
+    __slots__ = ('_node', '_token', '__weakref__')
+
+    def __init__(self, node: 'rx', token: t.Any):
+        self._node: weakref.ref | None = weakref.ref(node)
+        self._token = token
+
+    def unregister(self) -> None:
+        """Stop calling the callback on structure changes."""
+        node = self._node() if self._node is not None else None
+        self._node = None
+        if node is not None and node._redefine_handles:
+            node._redefine_handles.pop(self._token, None)
 
 
 class Wrapper(Parameterized):
@@ -452,6 +474,12 @@ class InputOverrides(MutableMapping):
         if overrides is None:
             overrides = operation['overrides'] = {}
         siblings = tuple(node._operation_siblings())
+        if key not in overrides:
+            # The masked value stops invalidating readers, but still contributes
+            # to dependencies and must follow a redefinition before unmasking.
+            for target in _iter_rx(self._resolve_raw(key)):
+                for reader in (node, *siblings):
+                    target._register_bind_reader(reader, key)
         self._unwatch(key, siblings)
         overrides[key] = value
         self._relink(value, siblings, '_register_reader')
@@ -477,6 +505,10 @@ class InputOverrides(MutableMapping):
         self._unwatch(key, siblings)
         del t.cast('dict', self._overrides)[key]
         self._relink(raw, siblings, '_register_reader')
+        for target in _iter_rx(raw):
+            if target._bind_readers:
+                for reader in (self._node, *siblings):
+                    target._bind_readers.pop((id(reader), key), None)
 
     def __setitem__(self, key: t.Any, value: t.Any):
         self._set(self._resolve_key(key), value)
@@ -690,9 +722,10 @@ class reactive_ops:
     @property
     def dependencies(self) -> tuple[Parameter, ...]:
         """
-        The parameters the expression is notified by, as captured when it
-        was constructed: ``resolve_ref(expr)`` minus only the expression's
-        own override channel, in the same order. Returns a tuple.
+        The parameters the expression is notified by: ``resolve_ref(expr)``
+        minus only the expression's own override channel, in the same
+        order, recomputed when ``rx.redefine`` rewires the expression or
+        anything upstream of it. Returns a tuple.
 
         Triggers of upstream nodes are not removed, so e.g. the right
         operand's override channel in ``a.rx() + b.rx()`` or the internal
@@ -703,7 +736,8 @@ class reactive_ops:
 
         On a Parameter, bound function or other reference this reports
         ``resolve_ref`` of it without constructing an expression, so no
-        user code runs and no watchers are installed.
+        user code runs and no watchers are installed; a bound function is
+        resolved through the expressions it was bound with as they are now.
 
         .. versionadded:: 2.6.0
         """
@@ -711,6 +745,34 @@ class reactive_ops:
         if isinstance(reactive, rx):
             return tuple(reactive._params)
         return tuple(resolve_ref(reactive))
+
+    def on_redefine(self, callback: Callable[['rx'], t.Any]) -> RedefineHandle:
+        """
+        Register ``callback(node)`` to run when the structure of this
+        expression, or of anything upstream of it, changes (e.g. through a
+        redefinition), not when a value changes. Inside a `param.batch()`
+        it runs once, at the end of the batch.
+
+        Bound methods are held weakly and dropped once their owner is
+        collected; other callables are held strongly.
+
+        Returns
+        -------
+        RedefineHandle
+            Call ``handle.unregister()`` to remove the callback.
+
+        .. versionadded:: 2.6.0
+        """
+        node = self._as_rx()
+        if node._redefine_handles is None:
+            node._redefine_handles = {}
+        store = node._redefine_handles
+        token = object()
+        if inspect.ismethod(callback):
+            store[token] = weakref.WeakMethod(callback, lambda _: store.pop(token, None))
+        else:
+            store[token] = lambda: callback
+        return RedefineHandle(node, token)
 
     @property
     def label(self) -> str | None:
@@ -1383,6 +1445,72 @@ class reactive_ops:
         # Only names of user-supplied functions are public override keys.
         t.cast('dict', new._operation)['named_inputs'] = True
         return new
+
+    def redefine(self, new, *, dispose: builtins.bool = False) -> 'rx':
+        """
+        Redefine what this node computes as ``new``, rewiring the graph in place.
+
+        The node keeps its identity, so everything reading it follows the new
+        definition: expressions built from it, :meth:`watch` callbacks,
+        ``Parameter(allow_refs=True)`` references and :func:`bind` consumers,
+        none of which is rebuilt. Unlike :attr:`overrides`, the node is cut
+        from its old inputs: their parameters are no longer watched and its
+        operation and overrides are dropped. If the new value equals the
+        previous one, only :meth:`on_redefine` listeners are notified.
+
+        ``new`` may be an expression, any other reference (a ``Parameter``, a
+        bound function, a widget) or a plain value. It may also be a function,
+        called with a copy of the current definition detached from the node,
+        that returns the new definition; this wraps the existing computation
+        without creating a cycle:
+
+        >>> import param
+        >>> a, b = param.rx(1), param.rx(10)
+        >>> mid = a + 1
+        >>> out = mid * 2
+        >>> out.rx.value
+        4
+        >>> _ = mid.rx.redefine(b - 3)
+        >>> out.rx.value
+        14
+        >>> _ = mid.rx.redefine(lambda old: old.rx.pipe(lambda v: v * 100))
+        >>> out.rx.value
+        1400
+
+        A redefined root no longer wraps a value, so set the value on the
+        expression it was redefined as instead. Consumers outside param that
+        watch the flattened :attr:`dependencies` should re-resolve them from
+        :meth:`on_redefine`.
+
+        Parameters
+        ----------
+        new : rx, reference, value or callable
+            The new definition, or a function returning it from the detached
+            current definition.
+        dispose : bool, optional
+            Whether to dispose of old inputs nothing else reads anymore, as
+            :meth:`dispose` would, instead of leaving them to be collected.
+
+        Returns
+        -------
+        rx
+            This node, now computing ``new``.
+
+        Raises
+        ------
+        ValueError
+            If ``new`` reads from this node, which would create a cycle.
+
+        .. versionadded:: 2.6.0
+        """
+        rxi = self._reactive
+        if not isinstance(rxi, rx):
+            raise AttributeError(
+                "'.rx.redefine' is only available on `rx` nodes, not on "
+                f"the `.rx` namespace of a {type(rxi).__name__!r} object."
+            )
+        rxi._redefine(new, dispose=dispose)
+        return rxi
 
     def resolve(self, nested=True, recursive=False) -> 'rx':
         """
@@ -2895,6 +3023,8 @@ class rx:
     _settle_watchers: set[weakref.ref] | None = None
 
     _graph_watchers: set[weakref.ref] | None = None
+    _redefine_handles: dict[object, Callable[[], t.Any]] | None = None
+    _redefined: bool = False
 
     # This node's own invalidation watchers, run early by `_dispose()`.
     _finalizers: list[weakref.finalize] | None = None
@@ -3311,19 +3441,22 @@ class rx:
                 continue
             seen.add(id_node)
             yield node
-            for ref in tuple(node._readers or ()):
-                reader = ref()
-                if reader is None or (invalidated is not None and reader._disposed):
-                    continue
+            for reader in node._reader_nodes(invalidated is not None):
                 # Async copies publish their own trigger after adopting the result.
                 if settled and node is self and reader._shared is self:
                     continue
                 stack.append(reader)
-            if invalidated is not None and node._bind_readers:
-                for (_, key), reader in tuple(node._bind_readers.items()):
-                    if key is not None and key in reader._operation.get('overrides', {}):
-                        continue
-                    stack.append(reader)
+
+    def _reader_nodes(self, include_binds, structure=False):
+        for ref in tuple(self._readers or ()):
+            reader = ref()
+            if reader is not None and not (include_binds and reader._disposed):
+                yield reader
+        if include_binds and self._bind_readers:
+            for (_, key), reader in tuple(self._bind_readers.items()):
+                if not structure and key is not None and key in reader._operation.get('overrides', {}):
+                    continue
+                yield reader
 
     def _operation_siblings(self) -> Iterator[t.Any]:
         """Yield ``rx`` nodes sharing this node's ``_operation`` by identity."""
@@ -3332,7 +3465,7 @@ class rx:
             return
         for ref in tuple(operation.get('_shared_nodes', ())):
             node = ref()
-            if node is not None and node is not self and not node._disposed:
+            if node is not None and node is not self and node._operation is operation and not node._disposed:
                 yield node
 
     def _check_disposed(self) -> None:
@@ -3456,35 +3589,27 @@ class rx:
         self._ancestor_params_cache = union
         return union
 
+    def _register_bind_reader(self, reader, key):
+        if self._bind_readers is None:
+            self._bind_readers = weakref.WeakValueDictionary()
+        self._bind_readers[id(reader), key] = reader
+
     def _setup_invalidations(self):
         """Snapshot direct inputs without flattening their rx dependencies."""
         params = []
-        refs: dict[tuple[int, str], tuple[Parameterized, str]] = {}
-
-        def inherit(node):
-            for owner, name in node._settle_ref_params:
-                refs[id(owner), name] = (owner, name)
 
         def connect(dep, key=None):
             if isinstance(dep, rx):
-                if dep._bind_readers is None:
-                    dep._bind_readers = weakref.WeakValueDictionary()
-                dep._bind_readers[id(self), key] = self
-                inherit(dep)
+                dep._register_bind_reader(self, key)
             else:
                 params.append(dep)
-                if dep.allow_refs and dep.name is not None and isinstance(dep.owner, Parameterized):
-                    refs[id(dep.owner), dep.name] = (dep.owner, dep.name)
 
         # Copies and pipeline steps inherit the function's dependencies for
         # introspection, but receive invalidations through the existing edge.
-        if self._prev is not None:
-            inherit(self._prev)
         if self._prev is not None and self._prev._fn is self._fn:
             self._fn_inputs = self._prev._fn_inputs
         elif self._shared is not None:
             self._fn_inputs = self._shared._fn_inputs
-            inherit(self._shared)
         else:
             owner = get_method_owner(self._fn)
             if owner is not None and not isinstance(getattr(self._fn, '_dinfo', None), _LiveDependencyInfo):
@@ -3501,15 +3626,25 @@ class rx:
                 if isinstance(arg, rx):
                     # Bare rx operands already registered through _direct_inputs.
                     self._operation_inputs.append((key, arg))
-                    inherit(arg)
                     continue
                 for dep in _dependency_inputs(arg):
                     self._operation_inputs.append((key, dep))
                     connect(dep, key)
-        self._settle_ref_params = tuple(refs.values())
+        self._refresh_settle_refs()
         if self._trigger is not None:
             params.append(self._trigger.param.value)
         self._watch_sources(params)
+
+    def _refresh_settle_refs(self):
+        refs: dict[tuple[int, str], tuple[Parameterized, str]] = {}
+        inputs = (self._prev,) if self._prev is not None else self._fn_inputs
+        for dep in chain(inputs, (dep for _, dep in self._operation_inputs)):
+            if isinstance(dep, rx):
+                for owner, name in dep._settle_ref_params:
+                    refs[id(owner), name] = (owner, name)
+            elif dep.allow_refs and dep.name is not None and isinstance(dep.owner, Parameterized):
+                refs[id(dep.owner), dep.name] = (dep.owner, dep.name)
+        self._settle_ref_params = tuple(refs.values())
 
     def _watch_sources(self, params):
         if not params:
@@ -3612,11 +3747,13 @@ class rx:
                 return
         self._mark_dirty(invalidation.dirty)
 
-    def _mark_dirty(self, invalidated, *seeds, settled=False):
+    def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
         for node in self._downstream(*seeds, invalidated=invalidated, settled=settled):
             # An async completion invalidates readers, not the result just published.
             if settled and node is self:
                 continue
+            if redefined and not node._dirty and node._error_state is None:
+                node._redefined = True
             if node._prev is None and node._operation is None:
                 node._dirty_obj = True
             node._dirty = True
@@ -3657,14 +3794,237 @@ class rx:
         readers[:] = kept
         return bool(kept)
 
-    def _dispose(self, cascade: bool = True, _cascaded: bool = False) -> None:
+    def _reachable(self) -> set[int]:
+        """Follow direct inputs, including masked inputs, binds and chains of references."""
+        seen: set[int] = set()
+        params: set[tuple[int, str]] = set()
+        stack: list[t.Any] = [self]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, Parameter):
+                owner, name = node.owner, node.name
+                if not node.allow_refs or not isinstance(owner, Parameterized) or name is None or (id(owner), name) in params:
+                    continue
+                params.add((id(owner), name))
+                ref = owner._param__private.refs.get(name)
+                if ref is not None:
+                    stack.extend(resolve_ref(ref, recursive=True, flat=False))
+                continue
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if node._prev is not None:
+                stack.append(node._prev)
+            if node._shared is not None:
+                stack.append(node._shared)
+            if node._prev is None:
+                stack.extend(node._fn_inputs)
+            stack.extend(dep for _, dep in node._operation_inputs)
+            for value in (node._operation or {}).get('overrides', {}).values():
+                stack.extend(resolve_ref(value, recursive=True, flat=False))
+        return seen
+
+    def _detached_copy(self) -> Self:
+        """Return a new node computing what this node computes now, overrides included."""
+        shared = self._shared
+        operation = self._operation
+        if shared is not None and operation is shared._operation:
+            old = shared._clone(copy=True)
+            old._method = self._method
+            return old
+        if operation is not None:
+            operation = {
+                k: v for k, v in operation.items()
+                if k not in ('overrides', 'override_watchers', '_shared_nodes')
+            }
+        old = type(self)(
+            None, operation=operation, fn=self._fn, depth=self._depth, method=self._method,
+            prev=self._prev, lazy=self._lazy, _shared_obj=self._shared_obj,
+            _wrapper=self._wrapper, _shared=shared, error_mode=self._error_mode,
+            label=self._label, process_failures=self._process_failures,
+            **dict(self._display_opts, **self._kwargs)
+        )
+        for key, value in ((self._operation or {}).get('overrides') or {}).items():
+            InputOverrides(old)._set(key, value)
+        return old
+
+    def _replace_inputs(self, new, shared=None):
+        """Keep the node's subscribers, moving only its own upstream edges."""
+        if self._subscribers:
+            for parent in self._subscription_parents():
+                parent._update_subscribers(self, False)
+        for node in self._direct_inputs():
+            node._drop_reader(self)
+        self._drop_bind_edges()
+        self._release_watchers()
+        if self._current_task is not None:
+            self._current_task.cancel()
+            self._current_task = None
+        self._resolve_generation += 1
+        self._finished_generation = self._resolve_generation
+        self._trigger = self._operation = self._input_generations = None
+        self._operation_inputs = []
+        self._prev = new
+        self._shared = shared
+        if shared is None:
+            self._method = None
+        for node in self._direct_inputs():
+            node._register_reader(self)
+        if self._subscribers:
+            for parent in self._subscription_parents():
+                parent._update_subscribers(self, True)
+
+    def _structure_order(self):
+        # Reverse postorder visits both inputs of a diamond before its join.
+        seen = set()
+        order = []
+        stack = [(self, False)]
+        while stack:
+            node, ready = stack.pop()
+            if ready:
+                order.append(node)
+            elif id(node) not in seen:
+                seen.add(id(node))
+                stack.append((node, True))
+                stack.extend((reader, False) for reader in node._reader_nodes(True, structure=True))
+        return reversed(order)
+
+    def _refresh_definition(self):
+        prev = self._prev
+        if prev is not None:
+            self._root = prev._root
+            self._fn = prev._fn
+            self._fn_inputs = prev._fn_inputs
+            self._shared_obj = prev._shared_obj
+            self._wrapper = prev._wrapper
+        self._params_cache = self._ancestor_params_cache = None
+        for key in ('_fn_params', '_internal_params', '_ref_capable_params'):
+            self.__dict__.pop(key, None)
+        self._refresh_settle_refs()
+
+    def _fire_redefine(self):
+        error = None
+        for ref in tuple((self._redefine_handles or {}).values()):
+            callback = ref()
+            if callback is not None:
+                try:
+                    callback(self)
+                except Exception as exc:
+                    if error is None:
+                        error = exc
+        if error is not None:
+            raise error
+
+    def _publish_redefine(self, snapshots):
+        subscribers = []
+        for node, (before, generation, watchers) in snapshots.items():
+            live = node._subscribers or {}
+            active = [w for w in watchers if id(w) in live]
+            if not active:
+                continue
+            try:
+                value = node._resolve()
+            except Exception:
+                # Deliver errors through the same callbacks as a source write.
+                pass
+            else:
+                if generation == node._settle_count or _safe_is_equal(before, value):
+                    continue
+                # A read inside the batch can have consumed the new generation.
+                node._skipped = False
+            subscribers.extend(active)
+        if subscribers:
+            channel = self._ensure_override_channel()
+            event = _ParameterEvent('value', str(id(self)), self, type(self), False, True, None)
+            channel.param._dispatch_subscribers(subscribers, event=event, redefining=True)
+
+    def _redefine(self, new: t.Any, dispose: bool = False) -> None:
+        """See ``reactive_ops.redefine``."""
+        self._check_disposed()
+        if callable(new) and not isinstance(new, rx) and not hasattr(new, '_dinfo'):
+            new = new(self._detached_copy())
+        if not isinstance(new, rx):
+            new = rx(new)
+        new = t.cast('Self', new)
+        new._check_disposed()
+        upstream = new._reachable()
+        if id(self) in upstream:
+            raise ValueError(
+                f"Cannot redefine {self!r} as an expression that reads from it. "
+                "To build on the current definition, pass a function, e.g. "
+                "node.rx.redefine(lambda old: old.rx.pipe(f)), which receives a "
+                "copy of it detached from the node."
+            )
+        old_inputs = list(self._direct_inputs())
+        before = self._peek()
+
+        # Branch copies alias the operation and its inputs. Once detached they
+        # mirror the new value, retaining any attribute access on the copy.
+        nodes = list(self._structure_order())
+        mirrors = {self}
+        for node in nodes:
+            if node is self:
+                node._replace_inputs(new)
+            elif node._shared in mirrors:
+                mirrors.add(node)
+                node._replace_inputs(new, node._shared)
+            node._refresh_definition()
+        _bump_ref_epoch()
+        invalidation = _Invalidation()
+        self._collect_subscribers(invalidation)
+        current = _param_batch.get()
+        if current is not None and not current.active:
+            current = None
+        snapshots: dict[rx, tuple[t.Any, int, list[_RxWatcher]]] = {}
+        publish = partial(self._publish_redefine, snapshots)
+        for watcher in invalidation.subscribers:
+            if current is not None:
+                if id(watcher) in current.redefinitions:
+                    continue
+                current.redefinitions[id(watcher)] = publish
+            node = watcher.inst
+            if node not in snapshots:
+                snapshots[node] = (before if node is self else node._peek(), node._settle_count, [])
+            snapshots[node][2].append(watcher)
+        self._mark_dirty(invalidation.dirty, redefined=True)
+        if dispose:
+            for node in old_inputs:
+                node._dispose(_cascaded=True, _protected=upstream)
+
+        if current is not None:
+            for node in nodes:
+                if node._redefine_handles:
+                    current.structure[node] = node._fire_redefine
+            self._notify_graph_change()
+            return
+        error = None
+        listeners = (node._fire_redefine for node in nodes if node._redefine_handles)
+        for notify in (self._notify_graph_change, publish, *listeners):
+            try:
+                notify()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
+
+    def _drop_bind_edges(self):
+        if self._operation and _source_masked(self._operation) and self._prev._bind_readers:
+            self._prev._bind_readers.pop((id(self), _source_key(self._operation)), None)
+        for key, dep in chain(((None, dep) for dep in self._fn_inputs), self._operation_inputs):
+            if isinstance(dep, rx) and dep._bind_readers:
+                dep._bind_readers.pop((id(self), key), None)
+
+    def _dispose(self, cascade: bool = True, _cascaded: bool = False, _protected=frozenset()) -> None:
         """
         See ``reactive_ops.dispose``; a plain method, not ``dispose``, so it
         does not shadow a same-named method on the wrapped value. Raises if
         called directly with a reader still present; reached via a cascade
         instead, it is left alone rather than raising.
         """
-        if self._disposed:
+        if self._disposed or id(self) in _protected:
+            return
+        if _protected and (self._subscribers or self._bind_readers):
             return
         if self._readers or (self._subscribers and any(
             isinstance(reader, _RxWatcher) and reader.what == 'rx' and not reader._is_ref_relay
@@ -3685,9 +4045,7 @@ class rx:
             for reader in tuple(self._bind_readers.values()):
                 reader._watch_sources(self._params)
             self._bind_readers.clear()
-        for key, dep in chain(((None, dep) for dep in self._fn_inputs), self._operation_inputs):
-            if isinstance(dep, rx) and dep._bind_readers:
-                dep._bind_readers.pop((id(self), key), None)
+        self._drop_bind_edges()
         self._finished_generation = self._resolve_generation
         task = self._current_task
         if task is not None and not task.done():
@@ -3699,7 +4057,7 @@ class rx:
         if cascade:
             for node in self._direct_inputs():
                 if not node._drop_reader(self):
-                    node._dispose(cascade=cascade, _cascaded=True)
+                    node._dispose(cascade=cascade, _cascaded=True, _protected=_protected)
         self._notify_settle_change()
 
     def _release_watchers(self):
@@ -3961,6 +4319,7 @@ class rx:
         if self._error_state:
             raise self._error_state
         elif self._dirty or self._obj_dirty:
+            redefined, self._redefined = self._redefined, False
             try:
                 operation = self._operation
                 masked = _source_masked(operation)
@@ -3987,7 +4346,8 @@ class rx:
                     self._dirty = False
                     return obj
                 if obj is Skip or obj is Undefined:
-                    self._current_ = Undefined
+                    if not redefined:
+                        self._current_ = Undefined
                     raise Skip
                 elif (
                     not masked and self._prev is not None
@@ -4055,6 +4415,10 @@ class rx:
                 else:
                     self._input_generations = generations
             except Skip:
+                # An async replacement can publish later, after the redefine
+                # dispatch. Keep comparing with the last settled value until then.
+                if redefined and (_upstream_awaiting(self) or self._awaiting_ref):
+                    self._redefined = True
                 self._dirty = False
                 self._skipped = True
                 return self._current_
@@ -4067,9 +4431,10 @@ class rx:
                     return self._current_
                 self._error_state = e
                 raise e
+            if not redefined or not _safe_is_equal(self._current_, obj):
+                self._settle_count += 1
+                self._skipped = False
             self._current_ = current = obj
-            self._skipped = False
-            self._settle_count += 1
         else:
             current = self._current_
             # A node awaiting an asynchronous result still holds the value it

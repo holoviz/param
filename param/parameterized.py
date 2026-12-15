@@ -674,13 +674,17 @@ class _Batch:
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'owner', 'recent')
+    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure')
 
     def __init__(self):
         self.touched: dict[t.Any, None] = {}
         self.closed = False
         self.owner = threading.get_ident()
         self.recent: list[t.Any] | None = None
+        # Compare redefined nodes with their pre-batch values before grouping
+        # their subscribers with ordinary writes. Structure listeners run last.
+        self.redefinitions: dict[int, Callable[[], None]] = {}
+        self.structure: OrderedDict[t.Any, Callable[[], None]] = OrderedDict()
 
     @property
     def active(self) -> bool:
@@ -982,14 +986,23 @@ def batch() -> Generator[None, None, None]:
             # watcher's own side effects are also captured by
             # `_is_batched` rather than firing live; keep draining until
             # a pass adds nothing new.
-            while current.touched:
-                touched = list(current.touched)
-                current.touched.clear()
-                try:
-                    _flush_batch(touched)
-                except Exception as exc:
-                    if flush_error is None:
-                        flush_error = exc
+            while current.touched or current.redefinitions or current.structure:
+                if current.redefinitions:
+                    # One publication can cover many subscriptions, including
+                    # both arms of a fan-in. Publish it only once.
+                    callbacks = list(dict.fromkeys(current.redefinitions.values()))
+                    current.redefinitions.clear()
+                elif current.touched:
+                    callbacks = [partial(_flush_batch, list(current.touched))]
+                    current.touched.clear()
+                else:
+                    callbacks = [current.structure.popitem(last=False)[1]]
+                for callback in callbacks:
+                    try:
+                        callback()
+                    except Exception as exc:
+                        if flush_error is None:
+                            flush_error = exc
             current.closed = True
         _param_batch.reset(token)
         try:
@@ -4304,16 +4317,21 @@ class Parameters:
         if pending or subscribers:
             self_._dispatch_subscribers(subscribers, pending, event=event)
 
-    def _dispatch_subscribers(self_, subscribers, pending=(), *, event):
+    def _dispatch_subscribers(self_, subscribers, pending=(), *, event, redefining=False):
         if subscribers:
             pending = sorted(chain(pending, subscribers), key=attrgetter('precedence', '_order'))
         self_or_cls = self_.self_or_cls
         state = self_or_cls._param__private.parameters_state
         queued = set(map(id, state['watchers'])) if _is_batched(self_or_cls) else None
+        current = _param_batch.get() if queued is not None else None
         groups = None
         seen = set()
         calls = []
         for watcher in pending:
+            # The pending redefine compares the final value with the one before
+            # the batch. A subsequent write must not bypass that comparison.
+            if current is not None and current.active and id(watcher) in current.redefinitions:
+                continue
             group = watcher._ref_group
             if group is not None:
                 if group in seen:
@@ -4336,20 +4354,31 @@ class Parameters:
             else:
                 calls.append((watcher, [self_._update_event_type(watcher, item, state['TRIGGER'])]))
         if calls:
-            self_._run_watchers(calls)
+            self_._run_watchers(calls, redefining=redefining)
 
-    def _run_watchers(self_, calls):
+    def _run_watchers(self_, calls, redefining=False):
+        error = None
         self_or_cls = self_.self_or_cls
         if any(isinstance(w, _RxWatcher) for w, _ in calls):
             calls = _combine_relays(calls)
         for watcher, events in calls:
+            if redefining and id(watcher) not in watcher.inst._subscribers:
+                # An earlier relay may have replaced this reference.
+                continue
             state = self_or_cls._param__private.parameters_state
             batch_watch = state['BATCH_WATCH']
             state['BATCH_WATCH'] = watcher.queued or batch_watch
             try:
                 self_._execute_watcher(watcher, events)
+            except Exception as exc:
+                if not redefining:
+                    raise
+                if error is None:
+                    error = exc
             finally:
                 self_or_cls._param__private.parameters_state['BATCH_WATCH'] = batch_watch
+        if error is not None:
+            raise error
 
     def _batch_call_watchers(self_):
         """

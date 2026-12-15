@@ -846,3 +846,63 @@ class RxAllowRefsFanOutSuite:
     def time_root_write(self, n):
         self.i += 1
         self.source.a = self.i
+
+
+class RxRedefineSuite:
+    """
+    Redefine the second node of a chain of ``n`` ``rx`` nodes with a watcher
+    on the tail, alternating between sources with distinct values so every
+    redefine delivers a new value.
+    """
+
+    params = [100, 400, 800]
+    param_names = ['n']
+
+    def setup(self, n):
+        self.sources = [param.rx(0), param.rx(10)]
+        self.head = self.sources[0] + 1
+        node = self.head
+        for _ in range(n):
+            node = node + 1
+        self.calls = []
+        node.rx.watch(self.calls.append)
+        self.tail = node
+        self.i = 0
+
+    def time_redefine(self, n):
+        self.i += 1
+        self.head.rx.redefine(self.sources[self.i % 2])
+
+    def teardown(self, n):
+        assert len(self.calls) == self.i
+
+
+class RxRedefineWatchWideSuite:
+    """Alternate between disjoint sums of 100 roots with n subscribers."""
+
+    params = [100, 1000]
+    param_names = ['n']
+
+    def setup(self, n):
+        def build(offset):
+            total = param.rx(offset)
+            for i in range(1, 100):
+                total = total + param.rx(i + offset)
+            return total
+
+        self.sources = [build(0), build(1)]
+        self.node = self.sources[0] + 0
+        self.calls = 0
+        for _ in range(n):
+            self.node.rx.watch(self.record)
+        self.i = 0
+
+    def record(self, value):
+        self.calls += 1
+
+    def time_redefine(self, n):
+        self.i += 1
+        self.node.rx.redefine(self.sources[self.i % 2])
+
+    def teardown(self, n):
+        assert self.calls == n * self.i

@@ -906,3 +906,65 @@ class RxRedefineWatchWideSuite:
 
     def teardown(self, n):
         assert self.calls == n * self.i
+
+
+class RxComposeSuite:
+    """Compose ``n`` operator nodes on a chain, reading each one as it is added."""
+
+    params = [100, 200]
+    param_names = ['n']
+
+    def setup(self, n):
+        class Source(param.Parameterized):
+            a = param.Integer(1)
+
+        self.source = Source()
+
+    def time_compose_and_read(self, n):
+        node = param.rx(param.bind(lambda a: a, self.source.param.a))
+        nodes = [node]
+        for i in range(n):
+            node = node + nodes[i // 2]
+            nodes.append(node)
+            node.rx.value
+
+
+class RxDiamondSuite:
+    """Build ``depth`` stacked diamonds of function-rooted ``rx`` nodes and read their value and dependencies."""
+
+    params = [10, 16]
+    param_names = ['depth']
+
+    def setup(self, depth):
+        class Source(param.Parameterized):
+            a = param.Integer(1)
+
+        self.source = Source()
+
+    def _build(self, depth):
+        node = param.rx(param.bind(lambda a: a, self.source.param.a))
+        for _ in range(depth):
+            left = param.rx(param.bind(lambda a: a, node))
+            right = param.rx(param.bind(lambda a: a, node))
+            node = param.rx(param.bind(lambda a, b: a + b, left, right))
+        node.rx.value
+        node.rx.dependencies
+        return node
+
+    def time_build_and_read_dependencies(self, depth):
+        self._build(depth)
+
+    def track_build_dependencies_memory(self, depth):
+        import gc
+        import tracemalloc
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            node = self._build(depth)
+            return tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+            del node
+
+    track_build_dependencies_memory.unit = 'bytes'

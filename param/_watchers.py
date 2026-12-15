@@ -206,8 +206,12 @@ def _builtin(lst: t.Any) -> bool:
 
 
 def _plain_dict(d: t.Any) -> bool:
-    """Whether ``d`` is a dict whose lookups by exact str run no user code."""
-    return type(d) is dict and all(type(k) is str for k in d)
+    """
+    Whether ``d`` is a dict whose lookups by exact str run no user code.
+    The keys are scanned on a copy taken in one step, since another thread
+    may add one meanwhile and the caller may hold no lock.
+    """
+    return type(d) is dict and all(type(k) is str for k in list(d))
 
 
 def _lock_for(lst: t.Any) -> t.ContextManager:
@@ -570,10 +574,10 @@ class _Slot:
         """Read the registered list again. Call it holding no lock."""
         if self.pobj is not None:
             self.by_what = self.pobj.watchers
-        if not self.plain:
-            return self.by_what.get(self.what)
         with self.lock:
-            return self.lookup()
+            if self.plain:
+                return self.lookup()
+        return self.by_what.get(self.what)
 
     def holds(self, watchers: list[Watcher]) -> bool:
         """

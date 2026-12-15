@@ -1771,3 +1771,49 @@ def test_parameter_attribute_hooks_run_unlocked(on):
         _PARAMETER_HOOK_CALLS = None
     assert calls and all(c == (False, True) for c in calls)
     assert owner.param['a'].watchers[what] == []
+
+
+def test_rebuilt_class_watcher_removal_races_registration_on_another_slot():
+    # Removing a class watcher reads Parameter.watchers while another thread
+    # registers the first watcher of another ``what`` on the same Parameter.
+    class C(param.Parameterized):
+        a = param.Number(0)
+
+    w = C.param.watch(print, 'a')
+    by_what = C.param['a'].watchers
+    scan = param._watchers._plain_dict.__code__
+    current = param._watchers._Slot.current.__code__
+    other = threading.Thread(
+        target=lambda: C.param.watch(print, 'a', what='constant'), daemon=True,
+    )
+
+    def tracer(frame, event, arg):
+        # Pause where the key scan of Parameter.watchers has started, below
+        # _Slot.current, and let the other thread register meanwhile.
+        caller = frame.f_back
+        if (
+            event == 'call' and caller is not None and caller.f_code is scan
+            and current in _callers(caller) and other.ident is None
+        ):
+            other.start()
+            other.join(0.2)
+        return None
+
+    old = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        type(w)(*w).remove()
+    finally:
+        sys.settrace(old)
+    other.join(10)
+    assert not other.is_alive()
+    assert by_what['value'] == []
+    assert len(by_what['constant']) == 1
+
+
+def _callers(frame):
+    codes = []
+    while frame is not None:
+        codes.append(frame.f_code)
+        frame = frame.f_back
+    return codes

@@ -1620,10 +1620,12 @@ class _ReplacesOnEq:
     __hash__ = object.__hash__
 
 
+@pytest.mark.parametrize('how', ['slice', 'setter'])
 @pytest.mark.parametrize('entry', ['unwatch', 'remove'])
-def test_removal_retries_when_the_list_changes_but_keeps_the_match(entry):
-    # Comparing makes the exact handle appear before the match it found:
-    # the removal must start over and take the handle, not the old match.
+def test_removal_retries_when_the_list_changes_but_keeps_the_match(entry, how):
+    # Comparing makes the exact handle appear before the match it found,
+    # in the same list or in one the setter puts in its place: the removal
+    # must start over and take the handle, not the old match.
     p = P()
     fn = _ReplacesOnEq()
     candidate = p.param.watch(fn, 'a')
@@ -1631,7 +1633,10 @@ def test_removal_retries_when_the_list_changes_but_keeps_the_match(entry):
     seq = p.param.watchers['a']['value']
 
     def replace():
-        seq[:] = [stale, candidate]
+        if how == 'slice':
+            seq[:] = [stale, candidate]
+        else:
+            p.param.watchers = {'a': {'value': [stale, candidate]}}
 
     fn.replace = replace
     if entry == 'unwatch':
@@ -1678,3 +1683,91 @@ def test_instance_registries_lock_per_owner():
     assert value_list(p)._lock is _owner_lock(p)
     c = copy.deepcopy(p)
     assert value_list(c)._lock is _owner_lock(c)
+
+
+class _PlainCustom(list):
+    pass
+
+
+@pytest.mark.parametrize('bulk', [False, True])
+def test_custom_list_removal_retries_after_reentrant_clear(bulk):
+    # Comparing empties a list subclass someone put in Parameter.watchers:
+    # the match found before must not be deleted at its old position.
+    class Q(param.Parameterized):
+        a = param.Number(0)
+
+    lst = Q.param['a'].watchers['value'] = _PlainCustom()
+    fn = _ReplacesOnEq()
+    candidate = Q.param.watch(fn, 'a')
+    fn.replace = lst.clear
+    stale = candidate._replace(fn=print)
+    if bulk:
+        _remove_watchers([stale])
+    else:
+        Q.param.unwatch(stale)
+    assert list(lst) == []
+
+
+class _HookOwner(P):
+    """An owner whose attribute lookups are user code."""
+
+    calls = None
+
+    def __getattribute__(self, name):
+        if name == '_param__private':
+            calls = _HookOwner.calls
+            if calls is not None:
+                calls.append(_lock_held())
+        return super().__getattribute__(name)
+
+
+def test_owner_attribute_hooks_run_unlocked():
+    p = _HookOwner()
+    calls = _HookOwner.calls = []
+    try:
+        w = p.param.watch(print, 'a')
+        seq = p.param.watchers['a']['value']
+        seq.append(Watcher(*w))
+        seq.extend([Watcher(*w)])
+        seq.insert(0, Watcher(*w))
+        seq.remove(w)
+        assert _watcher_registered(w)
+        p.param.unwatch(w)
+        _remove_watchers([p.param.watch(print, 'a'), p.param.watch(print, 'b')])
+    finally:
+        _HookOwner.calls = None
+    assert calls and not any(calls)
+    assert len(seq) == 2
+
+
+_PARAMETER_HOOK_CALLS: list | None = None
+
+
+class _HookNumber(param.Number):
+    """A Parameter whose ``watchers`` lookup is user code."""
+
+    def __getattribute__(self, name):
+        if name == 'watchers' and _PARAMETER_HOOK_CALLS is not None:
+            _PARAMETER_HOOK_CALLS.append(_registers_elsewhere())
+        return super().__getattribute__(name)
+
+
+@pytest.mark.parametrize('on', ['class', 'instance'])
+def test_parameter_attribute_hooks_run_unlocked(on):
+    global _PARAMETER_HOOK_CALLS
+
+    class Q(param.Parameterized):
+        a = _HookNumber(0)
+
+    owner, what = (Q, 'value') if on == 'class' else (Q(), 'constant')
+    calls = _PARAMETER_HOOK_CALLS = []
+    try:
+        w = owner.param.watch(print, 'a', what=what)
+        assert _watcher_registered(w)
+        owner.param.unwatch(w)
+        owner.param.unwatch(w._replace(fn=print))
+        _remove_watchers([owner.param.watch(print, 'a', what=what)])
+    finally:
+        _PARAMETER_HOOK_CALLS = None
+    assert calls and all(c == (False, True) for c in calls)
+    assert owner.param['a'].watchers[what] == []

@@ -788,7 +788,7 @@ class TestWatch(unittest.TestCase):
         obj.param.watch(accumulator, ['a', 'b'])
 
         pw = obj.param.watchers
-        del pw['a']
+        obj.param.watchers = {name: by_what for name, by_what in pw.items() if name != 'a'}
 
         obj.param.update(a=1, b=1)
 

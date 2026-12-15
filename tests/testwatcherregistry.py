@@ -4,6 +4,7 @@ import pickle
 import random
 import sys
 import threading
+import weakref
 
 import param
 import pytest
@@ -547,30 +548,28 @@ def test_param_watchers_is_a_live_view():
     assert view == {} and len(seq) == 0 and list(seq) == []
 
 
-def test_view_mappings_change_the_registry():
+def test_view_mappings_are_read_only():
     p = P()
     log, (w, x) = watch_labels(p, ['w', 'x'])
+    for _ in range(10):
+        p.param.watch(print, 'a')
     view = p.param.watchers
+    for mapping, key in ((view, 'a'), (view['a'], 'value')):
+        with pytest.raises(TypeError):
+            mapping[key] = {}
+        with pytest.raises(TypeError):
+            del mapping[key]
+        for method in ('pop', 'popitem', 'setdefault', 'update', 'clear'):
+            assert not hasattr(mapping, method)
+    assert len(view['a']['value']) == 12
+    assert dispatch(p, log) == ['w', 'x']
+    # The registrations are replaced through the whole-property setter.
     given = [x, w]
-    view['a'] = {'value': given}
+    p.param.watchers = {'a': {'value': given}}
     assert type(value_list(p)) is _WatcherList and value_list(p) is not given
     assert dispatch(p, log) == ['x', 'w']
-    view['a']['value'] = [w]
-    assert type(value_list(p)) is _WatcherList
-    assert dispatch(p, log) == ['w']
     p.param.unwatch(w)
-    assert dispatch(p, log) == [] and given == [x, w]
-    y = p.param.watch(Recorder(log, 'y'), 'a')
-    del view['a']['value']
-    assert dispatch(p, log) == [] and not _watcher_registered(y)
-    p.param.watch(Recorder(log, 'z'), 'a')
-    del view['a']
-    assert 'a' not in view and dispatch(p, log) == []
-    view.setdefault('a', {}).setdefault('value', []).append(y)
-    assert type(value_list(p)) is _WatcherList and _watcher_registered(y)
-    assert dispatch(p, log) == ['y']
-    view.clear()
-    assert view == {} and dispatch(p, log) == []
+    assert dispatch(p, log) == ['x'] and given == [x, w]
 
 
 def test_view_sequence_reads_like_a_list():
@@ -1199,31 +1198,24 @@ def test_plain_list_shared_by_two_owners_removes_the_right_watcher():
     # and deleting it.
     shared = Shared.param['c'].watchers['constant'] = []
     p, q = _owners_on_two_stripes(Shared)
-    while _list_lock(shared) in (_owner_lock(p), _owner_lock(q)):
-        shared = Shared.param['c'].watchers['constant'] = []
     a = p.param.watch(lambda e: None, 'c', what='constant')
     b = q.param.watch(lambda e: None, 'c', what='constant')
     c = p.param.watch(lambda e: None, 'c', what='constant')
     assert shared == [a, b, c]
 
-    code = param._watchers._discard_watcher.__code__
-    import inspect
-    lines, start = inspect.getsourcelines(param._watchers._discard_watcher)
-    line = start + next(i for i, ln in enumerate(lines) if 'if i >= 0:' in ln)
+    # Both removal paths reach it holding the list's lock.
+    code = param._watchers._remove_watcher_at.__code__
     other = threading.Thread(target=a.remove, daemon=True)
     paused = []
 
-    def local(frame, event, arg):
-        if event == 'line' and frame.f_lineno == line and not paused:
+    def tracer(frame, event, arg):
+        if frame.f_code is code and frame.f_locals.get('watcher') is b and not paused:
             paused.append(True)
             other.start()
             # Blocked on the list's lock until this removal finishes.
             other.join(0.2)
             paused.append(other.is_alive())
-        return local
-
-    def tracer(frame, event, arg):
-        return local if frame.f_code is code else None
+        return None
 
     old = sys.gettrace()
     sys.settrace(tracer)
@@ -1235,6 +1227,159 @@ def test_plain_list_shared_by_two_owners_removes_the_right_watcher():
     assert not other.is_alive()
     assert paused == [True, True]
     assert shared == [c]
+
+
+def test_append_through_view_waits_for_a_tail_removal():
+    # Appending through the view while a removal of the indexed tail is
+    # under way must neither drop the new watcher nor keep the removed one.
+    p = P()
+    removed_fn, added_fn = Recorder([], 'removed'), Recorder([], 'added')
+    for _ in range(9):
+        p.param.watch(print, 'a')
+    tail = p.param.watch(removed_fn, 'a')
+    assert value_list(p)._locate(tail) == 9 and value_list(p)._slots is not None
+    added = Watcher(*tail._replace(fn=added_fn))
+    code = _WatcherList._remove_at.__code__
+    started = threading.Event()
+    seq = view_list(p)
+
+    def append():
+        started.set()
+        seq.append(added)
+
+    other = threading.Thread(target=append, daemon=True)
+    paused = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code is code and not paused:
+            paused.append(True)
+            other.start()
+            started.wait(5)
+            other.join(0.2)
+            paused.append(other.is_alive())
+        return None
+
+    old = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        tail.remove()
+    finally:
+        sys.settrace(old)
+    other.join(10)
+    assert not other.is_alive()
+    assert paused == [True, True]
+    fns = [w.fn for w in view_list(p)]
+    assert added_fn in fns and removed_fn not in fns and len(fns) == 10
+    assert value_list(p)[-1] is added
+
+
+def _cross_register(run):
+    """
+    Run ``run(owner, hook)`` for two owners on different lock stripes in two
+    threads, where ``hook`` (user code ``run`` triggers) meets the other
+    thread at a barrier and then registers a watcher on the other owner.
+    Returns whether both threads finished.
+    """
+    p, q = _owners_on_two_stripes(P)
+    barrier = threading.Barrier(2, timeout=0.25)
+    errors = []
+
+    def hook_for(target):
+        def hook():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            target.param.watch(print, 'b')
+        return hook
+
+    def target(owner, other):
+        try:
+            run(owner, hook_for(other))
+        except Exception as e:
+            errors.append(e)
+
+    threads = [
+        threading.Thread(target=target, args=(p, q), daemon=True),
+        threading.Thread(target=target, args=(q, p), daemon=True),
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    assert not any(th.is_alive() for th in threads), 'deadlocked'
+    assert not errors
+    return p, q
+
+
+def test_sort_key_runs_outside_the_lock():
+    def run(owner, hook):
+        owner.param.watch(print, 'a', precedence=1)
+        owner.param.watch(print, 'a')
+        calls = []
+
+        def key(w):
+            if not calls:
+                calls.append(True)
+                hook()
+            return w.precedence
+
+        view_list(owner).sort(key=key)
+        assert [w.precedence for w in view_list(owner)] == [0, 1]
+
+    p, q = _cross_register(run)
+    assert len(p.param.watchers['b']['value']) == len(q.param.watchers['b']['value']) == 1
+
+
+def test_sort_raises_if_the_list_changes_meanwhile():
+    p = P()
+    p.param.watch(print, 'a')
+    p.param.watch(print, 'a')
+
+    def key(w):
+        p.param.watch(print, 'a')
+        return 0
+
+    with pytest.raises(ValueError, match='modified during sort'):
+        view_list(p).sort(key=key)
+    assert len(view_list(p)) == 4
+
+
+def test_slice_assignment_iterates_outside_the_lock():
+    def run(owner, hook):
+        w = owner.param.watch(print, 'a')
+
+        def items():
+            hook()
+            yield w
+
+        view_list(owner)[:] = items()
+        assert list(view_list(owner)) == [w]
+
+    _cross_register(run)
+
+
+class _Finalized:
+    def __call__(self, *events):
+        pass
+
+
+@pytest.mark.parametrize('drop', ['setter', 'clear', 'delitem'])
+def test_dropped_watchers_finalize_outside_the_lock(drop):
+    def run(owner, hook):
+        fn = _Finalized()
+        weakref.finalize(fn, hook)
+        owner.param.watch(fn, 'a')
+        del fn
+        if drop == 'setter':
+            owner.param.watchers = {}
+        elif drop == 'clear':
+            view_list(owner).clear()
+        else:
+            del view_list(owner)[0]
+
+    p, q = _cross_register(run)
+    assert len(p.param.watchers['b']['value']) == len(q.param.watchers['b']['value']) == 1
 
 
 class _RegistersOnEq:

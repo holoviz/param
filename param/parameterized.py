@@ -3021,14 +3021,14 @@ class Parameters:
     @property
     def watchers(self_):
         """
-        Live mapping of the instance's watchers,
+        Read-only live mapping of the instance's watchers,
         ``{parameter_name: {what: watchers}}``.
 
         Each ``watchers`` sequence reads like a list of the registered
         watchers; its list methods (e.g. ``reverse()``) change the
-        registry. Assigning to ``.param.watchers`` or to one of its
-        entries replaces those registrations with copies of the given
-        sequences.
+        registry. The mappings cannot be changed: assign a whole mapping
+        to ``.param.watchers`` to replace the registrations with copies of
+        its sequences.
         """
         if self_.self is None:
             raise TypeError('Accessing `.param.watchers` is only supported on a Parameterized instance, not class.')
@@ -3039,8 +3039,12 @@ class Parameters:
         if self_.self is None:
             raise TypeError('Setting `.param.watchers` is only supported on a Parameterized instance, not class.')
         store = _build_store(self_.self, value)
+        private = self_.self._param__private
         with _owner_lock(self_.self):
-            self_.self._param__private.watchers = store
+            # Dropped after unlocking, so finalizers it triggers run unlocked.
+            old = private.watchers
+            private.watchers = store
+        del old
 
     @property
     def self_or_cls(self_) -> Parameterized | type[Parameterized]:

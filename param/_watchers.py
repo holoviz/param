@@ -1,11 +1,12 @@
 """Indexed storage for the watchers registered on Parameterized objects."""
 from __future__ import annotations
 
+import operator
 import threading
 import typing as t
 
 from collections import deque, namedtuple
-from collections.abc import Mapping, MutableMapping, MutableSequence
+from collections.abc import Mapping, MutableSequence
 from functools import cached_property
 
 from ._utils import _add_doc, iscoroutinefunction
@@ -145,7 +146,9 @@ Watcher.__module__ = 'param.parameterized'
 # the Parameter can reach and which several owners may share, are guarded
 # by the lock picked by the list's own identity. Every operation holds at
 # most one of these locks at a time and never runs user code (callbacks,
-# __eq__) while holding one, so they cannot deadlock each other.
+# __eq__, sort keys, __index__, iterators) while holding one. Watchers and
+# stores it drops stay referenced until the lock is released, so finalizers
+# they trigger run outside it too, and the locks cannot deadlock each other.
 _LOCKS = tuple(threading.RLock() for _ in range(64))
 _LOCK_MASK = len(_LOCKS) - 1
 
@@ -298,6 +301,7 @@ class _WatcherList(list):
                 self._compact()
 
     def insert(self, index, watcher):
+        index = operator.index(index)
         with self._lock:
             self._compact()
             super().insert(index, watcher)
@@ -322,40 +326,73 @@ class _WatcherList(list):
                         return
 
     def pop(self, index: t.SupportsIndex = -1):
+        index = operator.index(index)
         with self._lock:
             self._compact()
             return super().pop(index)
 
     def clear(self):
         with self._lock:
+            dropped = list.copy(self)
             super().clear()
             self._dead = 0
             self._slots = None
+        del dropped
 
     def reverse(self):
         with self._lock:
             self._compact()
             super().reverse()
 
-    def sort(self, *args, **kwargs):
+    def sort(self, *, key=None, reverse=False):
+        # Keys and comparisons run user code: sort a copy outside the lock
+        # and commit it only if the list did not change meanwhile.
         with self._lock:
             self._compact()
-            super().sort(*args, **kwargs)
+            snapshot = list.copy(self)
+        ordered = sorted(snapshot, key=key, reverse=reverse)
+        with self._lock:
+            if len(self) != len(snapshot) or any(a is not b for a, b in zip(self, snapshot)):
+                raise ValueError('list modified during sort')
+            list.__setitem__(self, slice(None), ordered)
+            self._slots = None
 
     def __setitem__(self, index, value):
+        index = _plain_index(index)
+        if isinstance(index, slice):
+            value = list(value)
         with self._lock:
             self._compact()
+            dropped = list.__getitem__(self, index)
             super().__setitem__(index, value)
+        del dropped
 
     def __delitem__(self, index):
+        index = _plain_index(index)
         with self._lock:
             self._compact()
+            dropped = list.__getitem__(self, index)
             super().__delitem__(index)
+        del dropped
 
     def __imul__(self, n: t.SupportsIndex) -> _WatcherList:
+        n = operator.index(n)
         with self._lock:
             self._compact()
-            return super().__imul__(n)
+            dropped = list.copy(self)
+            super().__imul__(n)
+        del dropped
+        return self
+
+
+def _plain_index(index):
+    """``index`` with its ``__index__`` methods already called."""
+    if isinstance(index, slice):
+        return slice(*(
+            None if v is None else operator.index(v)
+            for v in (index.start, index.stop, index.step)
+        ))
+    return operator.index(index)
 
 
 def _list_lock(watchers: list[Watcher]) -> threading.RLock:
@@ -671,9 +708,7 @@ class _WatcherSequence(MutableSequence):
         return store.get(self._name, _EMPTY_DICT).get(self._what)
 
     def _created(self) -> list[Watcher]:
-        lst = self._list()
-        if lst is not None:
-            return lst
+        """Return the list, creating it if missing."""
         with _owner_lock(self._owner):
             store = self._owner._param__private.watchers
             by_what = store.get(self._name)
@@ -730,17 +765,22 @@ class _WatcherSequence(MutableSequence):
         return repr(_live(self._list()))
 
     def append(self, watcher: Watcher) -> None:
-        self._created().append(watcher)
+        with _owner_lock(self._owner):
+            list.append(self._created(), watcher)
 
     def extend(self, watchers: Iterable[Watcher]) -> None:
-        self._created().extend(list(watchers))
+        items = list(watchers)
+        with _owner_lock(self._owner):
+            list.extend(self._created(), items)
 
     def __iadd__(self, watchers: Iterable[Watcher]) -> _WatcherSequence:
         self.extend(watchers)
         return self
 
     def insert(self, index: t.SupportsIndex, watcher: Watcher) -> None:
-        self._created().insert(index, watcher)
+        index = operator.index(index)
+        with _owner_lock(self._owner):
+            self._created().insert(index, watcher)
 
     def remove(self, watcher: Watcher) -> None:
         lst = self._list()
@@ -770,7 +810,12 @@ class _WatcherSequence(MutableSequence):
             lst.sort(key=key, reverse=reverse)
 
     def __setitem__(self, index, value) -> None:
-        self._created()[index] = value
+        index = _plain_index(index)
+        if isinstance(index, slice):
+            value = list(value)
+        with _owner_lock(self._owner):
+            lst = self._created()
+        lst[index] = value
 
     def __delitem__(self, index) -> None:
         lst = self._list()
@@ -779,12 +824,8 @@ class _WatcherSequence(MutableSequence):
         del lst[index]
 
 
-class _WatchersByWhat(MutableMapping):
-    """
-    Live view of ``obj.param.watchers[name]``: ``{what: watchers}``.
-    Assigning a sequence registers a copy of it in place of the current
-    watchers; deleting drops them.
-    """
+class _WatchersByWhat(Mapping):
+    """Read-only live view of ``obj.param.watchers[name]``: ``{what: watchers}``."""
 
     __slots__ = ('_owner', '_name')
 
@@ -803,28 +844,6 @@ class _WatchersByWhat(MutableMapping):
             raise KeyError(what)
         return _WatcherSequence(self._owner, self._name, what)
 
-    def __setitem__(self, what: str, watchers: Iterable[Watcher]) -> None:
-        lst = _WatcherList(
-            [w for w in watchers if w is not None], lock=_owner_lock(self._owner)
-        )
-        with _owner_lock(self._owner):
-            store = self._owner._param__private.watchers
-            by_what = store.get(self._name)
-            if by_what is None:
-                by_what = store[self._name] = {}
-            by_what[what] = lst
-
-    def __delitem__(self, what: str) -> None:
-        with _owner_lock(self._owner):
-            del self._by_what()[what]
-
-    def setdefault(self, what, default=()):
-        # Return the live entry, not ``default``, so changes to the result
-        # reach the registry.
-        if what not in self:
-            self[what] = default
-        return self[what]
-
     def __contains__(self, what) -> bool:
         return what in self._by_what()
 
@@ -838,15 +857,14 @@ class _WatchersByWhat(MutableMapping):
         return repr({what: _live(lst) for what, lst in list(self._by_what().items())})
 
 
-class _WatchersView(MutableMapping):
+class _WatchersView(Mapping):
     """
-    Live view of an instance's watchers, returned by ``obj.param.watchers``:
-    ``{parameter: {what: watchers}}``. It always reflects the current
-    registrations; Param keeps the indexed lists behind it to itself, and
-    every change made through the view goes through the registry. Each
-    sequence of watchers reads like a list and forwards list methods such
-    as ``reverse()``; assigning a mapping registers copies of its
-    sequences, deleting a parameter drops its watchers.
+    Read-only live view of an instance's watchers, returned by
+    ``obj.param.watchers``: ``{parameter: {what: watchers}}``. It always
+    reflects the current registrations; Param keeps the indexed lists
+    behind it to itself. Each sequence of watchers reads like a list and
+    forwards list methods such as ``reverse()`` to the registry. To replace
+    the registrations, assign a whole mapping to ``obj.param.watchers``.
     """
 
     __slots__ = ('_owner',)
@@ -864,22 +882,6 @@ class _WatchersView(MutableMapping):
         if name not in self._store():
             raise KeyError(name)
         return _WatchersByWhat(self._owner, name)
-
-    def __setitem__(self, name: str, by_what: Mapping) -> None:
-        indexed = _indexed(self._owner, by_what)
-        with _owner_lock(self._owner):
-            self._store()[name] = indexed
-
-    def __delitem__(self, name: str) -> None:
-        with _owner_lock(self._owner):
-            del self._store()[name]
-
-    def setdefault(self, name, default=None):
-        # Return the live entry, not ``default``, so changes to the result
-        # reach the registry.
-        if name not in self:
-            self[name] = {} if default is None else default
-        return self[name]
 
     def __contains__(self, name) -> bool:
         return name in self._store()

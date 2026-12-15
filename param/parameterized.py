@@ -79,7 +79,7 @@ from ._refs import (  # noqa: F401
 )
 from ._watchers import (
     Event, Watcher, _WatcherList, _WatcherStore, _WatchersView, _build_store,
-    _change_watcher, _LOCK, _remove_watchers,
+    _change_watcher, _key, _owner_lock, _remove_watchers,
     _Watcher,  # noqa: F401 (defined here before the move)
 )
 from ._utils import (
@@ -3041,9 +3041,9 @@ class Parameters:
     def watchers(self_, value):
         if self_.self is None:
             raise TypeError('Setting `.param.watchers` is only supported on a Parameterized instance, not class.')
-        store = _build_store(value)
+        store = _build_store(self_.self, value)
         private = self_.self._param__private
-        with _LOCK:
+        with _owner_lock(self_.self):
             # Dropped after unlocking, so finalizers it triggers run unlocked.
             old = private.watchers
             private.watchers = store
@@ -6662,7 +6662,7 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         # recreated and point to the new instance
         store = _WatcherStore()
         for p, attrs in _param__private.watchers.items():
-            store[p] = by_what = {}
+            store[_key(p)] = by_what = {}
             for attr, watchers in attrs.items():
                 new_watchers = []
                 for watcher in watchers:
@@ -6677,7 +6677,7 @@ class Parameterized(metaclass=ParameterizedMetaclass):
                     elif get_method_owner(fn) is watcher.inst:
                         watcher_args[2] = getattr(self, fn.__name__)
                     new_watchers.append(Watcher(*watcher_args))
-                by_what[attr] = _WatcherList(new_watchers)
+                by_what[_key(attr)] = _WatcherList(new_watchers, owner=self)
         _param__private.watchers = store
 
         state.pop('param', None)

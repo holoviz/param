@@ -7,6 +7,7 @@ import typing as t
 
 from collections import deque, namedtuple
 from collections.abc import Mapping, MutableSequence
+from contextlib import nullcontext
 from functools import cached_property
 
 from ._utils import _add_doc, iscoroutinefunction
@@ -139,18 +140,94 @@ class Watcher(_Watcher):
 Watcher.__module__ = 'param.parameterized'
 
 
-# One lock serializes Param's changes to watcher lists: the instance
-# registries (_WatcherStore and its _WatcherList) and the plain lists in
-# Parameter.watchers, which code holding the Parameter can reach and which
-# several owners may share. It is held only for identity operations on
-# them: creating, appending, locating by identity, tombstoning and copying.
+# Locks serialize Param's changes to watcher lists: each instance's
+# registry (_WatcherStore and its _WatcherList) under the instance's
+# _owner_lock, and the plain lists in Parameter.watchers, which code
+# holding the Parameter can reach and which several owners may share,
+# under _LOCK. They are held only for identity operations on them:
+# creating, appending, locating by identity, tombstoning and copying.
 # Anything that can run user code runs before or after it: resolving a
 # per-instance Parameter (copying one fires its owner watchers), __eq__,
 # sort keys, __index__, iterators, and dropping the last reference to a
 # watcher or store (finalizers). Work that compares watchers does it on a
-# snapshot and retries if the match went meanwhile. Each attempt is its own
-# call, so the references it holds are released after unlocking.
+# snapshot and retries if the list changed meanwhile. Each attempt is its
+# own call, so the references it holds are released after unlocking.
+#
+# So that dict lookups under the lock compare no user objects, registry
+# keys are exact strs (see _key), and containers someone else may have put
+# in Parameter.watchers are used under the lock only if they are exact
+# dicts with exact str keys and exact lists. Anything else (a subclass with
+# its own append, say) is used without the lock, as on a Param without one.
+#
+# No code holds two of these locks at once. Instance registries use a lock
+# per owner (striped, so instances need no lock of their own) because
+# threads watching and unwatching their own objects would otherwise all
+# wait on one lock, which free-threaded builds show.
 _LOCK = threading.RLock()
+_LOCKS = tuple(threading.RLock() for _ in range(64))
+
+
+def _owner_lock(owner: object) -> threading.RLock:
+    """Return the lock guarding ``owner``'s watcher registry, chosen by identity."""
+    return _LOCKS[(id(owner) >> 4) & 63]
+
+
+def _registry_lock(inst: object, what: str) -> threading.RLock:
+    """
+    Return the lock for the lists :func:`_resolve_parameters` resolves for
+    ``inst`` and ``what``: the instance's registry or ``Parameter.watchers``.
+    """
+    return _LOCK if inst is None or what != 'value' else _owner_lock(inst)
+
+# Give up retrying a removal after this many attempts, each of which saw
+# the list change while comparing (an __eq__ that changes it every time).
+_MAX_ATTEMPTS = 100
+
+
+def _key(name: t.Any) -> str:
+    """
+    ``name`` as an exact str, for use as a registry key: looking an exact
+    str up in a dict of exact strs runs no ``__eq__`` or ``__hash__`` of a
+    str subclass. Raises TypeError for anything else.
+    """
+    if type(name) is str:
+        return name
+    if isinstance(name, str):
+        return str.__str__(name)
+    raise TypeError(f'watcher keys must be strings, not {type(name).__name__}')
+
+
+def _builtin(lst: t.Any) -> bool:
+    """Whether Param may change ``lst`` holding a lock: it runs no user code."""
+    return type(lst) is list or type(lst) is _WatcherList
+
+
+def _plain_dict(d: t.Any) -> bool:
+    """Whether ``d`` is a dict whose lookups by exact str run no user code."""
+    return type(d) is dict and all(type(k) is str for k in d)
+
+
+def _lock_for(lst: t.Any) -> t.ContextManager:
+    if type(lst) is _WatcherList:
+        return lst._lock
+    return _LOCK if type(lst) is list else nullcontext()
+
+
+def _same_items(lst: list, snapshot: list) -> bool:
+    """
+    Whether ``lst`` still holds exactly the items of ``snapshot`` (taken
+    with :func:`_items`), compared by identity. Call it within
+    ``_lock_for(lst)``.
+    """
+    items = _items(lst)
+    return len(items) == len(snapshot) and all(a is b for a, b in zip(items, snapshot))
+
+
+def _items(lst: list) -> list:
+    """Return the watchers in ``lst``, without tombstones."""
+    if type(lst) is _WatcherList:
+        return [w for w in lst if w is not None]
+    return list(lst)
 
 
 class _WatcherStore(dict):
@@ -158,7 +235,7 @@ class _WatcherStore(dict):
     The per-instance ``{parameter: {what: _WatcherList}}`` watcher dict.
     Only Param holds it: ``param.watchers`` is a live view of it (see
     :class:`_WatchersView`) and its setter builds a new one. It is changed
-    only while holding ``_LOCK``.
+    only while holding the instance's :func:`_owner_lock`.
     """
 
     __slots__ = ()
@@ -182,23 +259,26 @@ class _WatcherList(list):
     amortized O(1) in any order. Later occurrences of a duplicate wait in
     ``_more``, and appends are indexed lazily.
 
-    Param changes the list only while holding ``_LOCK``. Copies and pickles
+    Param changes the list only while holding ``_lock``, the
+    :func:`_owner_lock` of the instance holding it. Copies and pickles
     are plain lists, which Param upgrades again when it restores a
     Parameterized instance.
     """
 
-    __slots__ = ('_slots', '_more', '_dead', '_len')
+    __slots__ = ('_slots', '_more', '_dead', '_len', '_lock')
 
     _slots: dict[int, int] | None
     _more: dict[int, deque[int]]
     _dead: int
     _len: int
+    _lock: threading.RLock
 
     # Below this length a scan is cheaper than keeping an index.
     _INDEX_MIN = 8
 
-    def __init__(self, iterable: Iterable[Watcher] = ()):
+    def __init__(self, iterable: Iterable[Watcher] = (), *, owner: object = None):
         super().__init__(iterable)
+        self._lock = _LOCK if owner is None else _owner_lock(owner)
         self._slots = None
         self._more = {}
         self._dead = 0
@@ -208,7 +288,7 @@ class _WatcherList(list):
         return (list, ([w for w in self if w is not None],))
 
     def _compact(self) -> None:
-        """Squeeze out the tombstones. Call it holding ``_LOCK``."""
+        """Squeeze out the tombstones. Call it holding ``_lock``."""
         if self._dead:
             list.__setitem__(self, slice(None), [w for w in self if w is not None])
             self._dead = 0
@@ -296,42 +376,46 @@ class _WatcherList(list):
 
     def insert(self, index, watcher):
         index = operator.index(index)
-        with _LOCK:
+        with self._lock:
             self._compact()
             super().insert(index, watcher)
 
     def remove(self, watcher):
-        while not self._remove_equal(watcher):
-            pass
+        for _ in range(_MAX_ATTEMPTS):
+            if self._remove_equal(watcher):
+                return
+        raise RuntimeError('watchers changed during every attempt to remove one')
 
     def _remove_equal(self, watcher) -> bool:
         """
-        One attempt at ``list.remove(watcher)``: compare outside the lock,
-        then remove the match by identity. Returns False if it went
-        meanwhile.
+        One attempt at ``list.remove(watcher)``: compare on a snapshot
+        outside the lock, then remove the match by identity, or report the
+        miss, only if the list did not change meanwhile. Returns False if
+        it did.
         """
-        with _LOCK:
-            snapshot = [w for w in self if w is not None]
+        with self._lock:
+            snapshot = _items(self)
         for match in snapshot:
             if match is watcher or match == watcher:
                 break
         else:
-            raise ValueError('list.remove(x): x not in list')
-        with _LOCK:
-            i = self._locate(match)
-            if i < 0:
+            match = None
+        with self._lock:
+            if not _same_items(self, snapshot):
                 return False
-            self._remove_at(i, match)
+            if match is None:
+                raise ValueError('list.remove(x): x not in list')
+            self._remove_at(self._locate(match), match)
             return True
 
     def pop(self, index: t.SupportsIndex = -1):
         index = operator.index(index)
-        with _LOCK:
+        with self._lock:
             self._compact()
             return super().pop(index)
 
     def clear(self):
-        with _LOCK:
+        with self._lock:
             dropped = list.copy(self)
             super().clear()
             self._dead = 0
@@ -339,18 +423,18 @@ class _WatcherList(list):
         del dropped
 
     def reverse(self):
-        with _LOCK:
+        with self._lock:
             self._compact()
             super().reverse()
 
     def sort(self, *, key=None, reverse=False):
         # Keys and comparisons run user code: sort a copy outside the lock
         # and commit it only if the list did not change meanwhile.
-        with _LOCK:
+        with self._lock:
             self._compact()
             snapshot = list.copy(self)
         ordered = sorted(snapshot, key=key, reverse=reverse)
-        with _LOCK:
+        with self._lock:
             if len(self) != len(snapshot) or any(a is not b for a, b in zip(self, snapshot)):
                 raise ValueError('list modified during sort')
             list.__setitem__(self, slice(None), ordered)
@@ -360,12 +444,12 @@ class _WatcherList(list):
         index = _plain_index(index)
         if isinstance(index, slice):
             items = list(value)
-            with _LOCK:
+            with self._lock:
                 self._compact()
                 dropped = list.__getitem__(self, index)
                 super().__setitem__(index, items)
         else:
-            with _LOCK:
+            with self._lock:
                 self._compact()
                 dropped = list.__getitem__(self, index)
                 super().__setitem__(index, value)
@@ -373,7 +457,7 @@ class _WatcherList(list):
 
     def __delitem__(self, index):
         index = _plain_index(index)
-        with _LOCK:
+        with self._lock:
             self._compact()
             dropped = list.__getitem__(self, index)
             super().__delitem__(index)
@@ -381,7 +465,7 @@ class _WatcherList(list):
 
     def __imul__(self, n: t.SupportsIndex) -> _WatcherList:
         n = operator.index(n)
-        with _LOCK:
+        with self._lock:
             self._compact()
             dropped = list.copy(self)
             super().__imul__(n)
@@ -402,7 +486,7 @@ def _plain_index(index: t.Any) -> int | slice:
 def _locate_watcher(watchers: list[Watcher], watcher: Watcher) -> int:
     """
     Position of the first occurrence of ``watcher`` itself, or -1. Call it
-    holding ``_LOCK``.
+    within ``_lock_for(watchers)``.
     """
     if type(watchers) is _WatcherList:
         return watchers._locate(watcher)
@@ -414,8 +498,8 @@ def _locate_watcher(watchers: list[Watcher], watcher: Watcher) -> int:
 
 def _remove_watcher_at(watchers: list[Watcher], i: int, watcher: Watcher) -> None:
     """
-    Remove ``watcher`` at ``i``. Call it holding ``_LOCK`` and a reference
-    to ``watcher``.
+    Remove ``watcher`` at ``i``. Call it within ``_lock_for(watchers)``,
+    holding a reference to ``watcher``.
     """
     if type(watchers) is _WatcherList:
         watchers._remove_at(i, watcher)
@@ -431,45 +515,75 @@ def _discard_watcher(watchers: list[Watcher], watcher: Watcher) -> None:
     an owner with a custom ``__eq__`` is never asked. Missing is a no-op.
     Call it holding no lock.
     """
-    while not _discard_attempt(watchers, watcher):
-        pass
+    for _ in range(_MAX_ATTEMPTS):
+        if _discard_attempt(watchers, watcher):
+            return
+    raise RuntimeError('watchers changed during every attempt to remove one')
+
+
+def _owned_by(w: t.Any, inst: t.Any, cls: t.Any) -> bool:
+    """Whether ``w`` is a Watcher of ``inst`` and ``cls``, running no user code."""
+    return (
+        issubclass(type(w), Watcher)
+        and tuple.__getitem__(w, 0) is inst
+        and tuple.__getitem__(w, 1) is cls
+    )
 
 
 def _discard_attempt(watchers: list[Watcher], watcher: Watcher) -> bool:
     """
     One attempt of :func:`_discard_watcher`. Comparing fields runs user
-    code, so it happens on a snapshot outside the lock and the match is then
-    removed by identity. Returns False if the match went meanwhile.
+    code, so it happens on a snapshot outside the lock, and the match is
+    then removed by identity, or the miss accepted, only if the list did not
+    change meanwhile. Returns False if it did.
     """
+    if not _builtin(watchers):
+        _discard_unlocked(watchers, watcher)
+        return True
     inst, cls = watcher.inst, watcher.cls
-    with _LOCK:
+    with _lock_for(watchers):
         i = _locate_watcher(watchers, watcher)
         if i >= 0:
             _remove_watcher_at(watchers, i, watcher)
             return True
-        candidates = [
-            w for w in watchers
-            if w is not None and w.inst is inst and w.cls is cls
-        ]
+        snapshot = _items(watchers)
     fields = watcher[2:]
-    for match in candidates:
-        if match[2:] == fields:
+    for match in snapshot:
+        if _owned_by(match, inst, cls) and match[2:] == fields:
             break
     else:
-        return True
-    with _LOCK:
-        i = _locate_watcher(watchers, match)
-        if i < 0:
+        match = None
+    with _lock_for(watchers):
+        if not _same_items(watchers, snapshot):
             return False
-        _remove_watcher_at(watchers, i, match)
+        if match is not None:
+            _remove_watcher_at(watchers, _locate_watcher(watchers, match), match)
         return True
+
+
+def _discard_unlocked(watchers: list[Watcher], watcher: Watcher) -> None:
+    """
+    :func:`_discard_watcher` for a list that is not a built-in one (e.g. a
+    subclass someone put in ``Parameter.watchers``), whose methods may run
+    user code: it uses them without the lock.
+    """
+    for i, w in enumerate(watchers):
+        if w is watcher:
+            del watchers[i]
+            return
+    inst, cls = watcher.inst, watcher.cls
+    fields = watcher[2:]
+    for i, w in enumerate(watchers):
+        if _owned_by(w, inst, cls) and w[2:] == fields:
+            del watchers[i]
+            return
 
 
 def _discard_all(watchers: list[Watcher], removed: list[Watcher]) -> bool:
     """
     Remove every one of ``removed`` from the plain list ``watchers`` by
     identity in one pass if all of them are present, and return whether it
-    did. Call it holding ``_LOCK``.
+    did. Call it holding ``_LOCK``, for a plain list.
     """
     wanted: dict[int, int] = {}
     for w in removed:
@@ -498,9 +612,9 @@ def _discard_watchers(watchers: list[Watcher], removed: list[Watcher]) -> None:
     Remove each of ``removed`` from ``watchers`` like :func:`_discard_watcher`,
     in order. Call it holding no lock.
     """
-    with _LOCK:
+    with _lock_for(watchers):
         if (
-            len(removed) > 1 and type(watchers) is not _WatcherList
+            len(removed) > 1 and type(watchers) is list
             and _discard_all(watchers, removed)
         ):
             return
@@ -531,8 +645,8 @@ def _resolve_parameters(
     Resolve where the watchers on ``what`` for each of ``parameter_names``
     of ``inst`` (or ``cls`` when ``inst`` is None) live: ``(name, None)``
     for the instance's registry, ``(name, parameter)`` for the
-    ``Parameter.watchers`` of that Parameter. Pass the result to
-    :func:`_watcher_lists`.
+    ``Parameter.watchers`` of that Parameter, with ``name`` an exact str.
+    Pass the result to :func:`_watcher_lists`.
 
     With ``create``, the owner and every name are validated, as ``watch``
     and ``unwatch`` do, and per-instance Parameters are created, so callers
@@ -556,16 +670,30 @@ def _resolve_parameters(
                 continue
             raise ValueError(f"{name} parameter was not found in list of "
                              f"parameters of class {cls.__name__}")
+        if isinstance(name, str):
+            name = _key(name)
+        else:
+            name = next(k for k in cls_params if k == name)
         if private is not None and what == 'value':
             pobj = None
-        elif inst is None:
+        elif inst is None or private is None:
             pobj = cls_params[name]
         elif create:
             pobj = inst.param[name]
         else:
-            pobj = inst._param__private.params.get(name) or cls_params[name]
+            pobj = private.params.get(name) or cls_params[name]
         resolved.append((name, pobj))
     return resolved
+
+
+class _Lists(t.NamedTuple):
+    """The lists :func:`_watcher_lists` found, split by how to change them."""
+
+    locked: list[list[Watcher]]
+    """Built-in lists, to change holding the registry lock."""
+
+    custom: list[tuple[str, t.Any]]
+    """Resolved entries in containers to use without the lock."""
 
 
 def _watcher_lists(
@@ -573,32 +701,61 @@ def _watcher_lists(
     resolved: list[tuple[str, t.Any]],
     what: str,
     create: bool,
-) -> list[list[Watcher]]:
+) -> _Lists:
     """
     Return the list holding watchers on ``what`` for each parameter
     :func:`_resolve_parameters` resolved, creating missing lists with
-    ``create`` and leaving them out without it. Call it holding ``_LOCK``.
+    ``create`` and leaving them out without it. Entries whose
+    ``Parameter.watchers`` or list is not a built-in container are returned
+    unresolved in ``custom``, for :func:`_custom_list`. Call it holding
+    ``_registry_lock(inst, what)``, with ``what`` an exact str.
     """
-    lists = []
-    for name, pobj in resolved:
+    lists: list[list[Watcher]] = []
+    custom: list[tuple[str, t.Any]] = []
+    for entry in resolved:
+        name, pobj = entry
         if pobj is None:
-            store = inst._param__private.watchers  # type: ignore[union-attr]
+            assert inst is not None
+            store = inst._param__private.watchers
             if create:
                 by_what = store.get(name)
                 if by_what is None:
                     by_what = store[name] = {}
                 watchers = by_what.get(what)
                 if watchers is None:
-                    watchers = by_what[what] = _WatcherList()
+                    watchers = by_what[what] = _WatcherList(owner=inst)
             else:
                 watchers = store.get(name, _EMPTY_DICT).get(what)
         else:
-            if create and what not in pobj.watchers:
-                pobj.watchers.setdefault(what, [])
-            watchers = pobj.watchers.get(what)
+            by_what = pobj.watchers
+            if not _plain_dict(by_what):
+                custom.append(entry)
+                continue
+            watchers = by_what.get(what)
+            if watchers is None and create:
+                watchers = by_what[what] = []
+            if watchers is not None and not _builtin(watchers):
+                custom.append(entry)
+                continue
         if watchers is not None:
             lists.append(watchers)
-    return lists
+    return _Lists(lists, custom)
+
+
+def _custom_list(pobj: t.Any, what: str) -> list[Watcher] | None:
+    """
+    Return the list in ``pobj.watchers`` for ``what``, looked up without the lock
+    because the container may run user code.
+    """
+    return pobj.watchers.get(what)
+
+
+def _created_custom_list(pobj: t.Any, what: str) -> list[Watcher]:
+    """:func:`_custom_list`, creating the list if missing."""
+    by_what = pobj.watchers
+    if what not in by_what:
+        by_what.setdefault(what, [])
+    return by_what.get(what)
 
 
 def _change_watcher(
@@ -609,10 +766,12 @@ def _change_watcher(
     append: bool,
 ) -> None:
     """Register ``watcher`` on, or remove it from, each list it belongs in."""
+    what = _key(what)
     resolved = _resolve_parameters(inst, cls, watcher.parameter_names, what, True)
     missed = None
-    with _LOCK:
-        for lst in _watcher_lists(inst, resolved, what, True):
+    with _registry_lock(inst, what):
+        lists = _watcher_lists(inst, resolved, what, True)
+        for lst in lists.locked:
             if append:
                 lst.append(watcher)
                 continue
@@ -623,6 +782,12 @@ def _change_watcher(
             if missed is None:
                 missed = []
             missed.append(lst)
+    for _, pobj in lists.custom:
+        lst = _created_custom_list(pobj, what)
+        if append:
+            lst.append(watcher)
+        else:
+            _discard_watcher(lst, watcher)
     if missed is not None:
         # Matching by fields runs user code: outside the lock.
         for lst in missed:
@@ -637,45 +802,59 @@ def _remove_watchers(watchers: Iterable[Watcher]) -> None:
     partially initialized owner) raises and removes nothing.
     """
     watchers = list(watchers)
+    whats = [_key(w.what) for w in watchers]
     resolved = [
-        _resolve_parameters(w.inst, w.cls, w.parameter_names, w.what, True)
-        for w in watchers
+        _resolve_parameters(w.inst, w.cls, w.parameter_names, what, True)
+        for w, what in zip(watchers, whats)
     ]
     groups: dict[int, tuple[list[Watcher], list[Watcher]]] = {}
-    with _LOCK:
-        for watcher, params in zip(watchers, resolved):
-            for lst in _watcher_lists(watcher.inst, params, watcher.what, True):
-                group = groups.get(id(lst))
-                if group is None:
-                    groups[id(lst)] = (lst, [watcher])
-                else:
-                    group[1].append(watcher)
+    custom = []
+    for watcher, what, params in zip(watchers, whats, resolved):
+        with _registry_lock(watcher.inst, what):
+            lists = _watcher_lists(watcher.inst, params, what, True)
+        for lst in lists.locked:
+            group = groups.get(id(lst))
+            if group is None:
+                groups[id(lst)] = (lst, [watcher])
+            else:
+                group[1].append(watcher)
+        custom.extend((watcher, what, pobj) for _, pobj in lists.custom)
     for lst, grouped in groups.values():
         _discard_watchers(lst, grouped)
+    for watcher, what, pobj in custom:
+        _discard_watcher(_created_custom_list(pobj, what), watcher)
 
 
 def _watcher_registered(watcher: Watcher) -> bool:
     """Whether ``watcher`` itself is registered for every parameter it watches."""
-    inst, what = watcher.inst, watcher.what
+    inst, what = watcher.inst, _key(watcher.what)
     resolved = _resolve_parameters(inst, watcher.cls, watcher.parameter_names, what, False)
-    with _LOCK:
+    if len(resolved) != len(watcher.parameter_names):
+        return False
+    with _registry_lock(inst, what):
         lists = _watcher_lists(inst, resolved, what, False)
-        if len(lists) != len(watcher.parameter_names):
+        if not all(_locate_watcher(lst, watcher) >= 0 for lst in lists.locked):
             return False
-        return all(_locate_watcher(lst, watcher) >= 0 for lst in lists)
+    found = len(lists.locked)
+    for _, pobj in lists.custom:
+        lst = _custom_list(pobj, what)
+        if lst is None or not any(w is watcher for w in lst):
+            return False
+        found += 1
+    return found == len(resolved)
 
 
-def _build_store(value: Mapping) -> _WatcherStore:
+def _build_store(owner: Parameterized, value: Mapping) -> _WatcherStore:
     """
     Build a fresh watcher store from the ``{parameter: {what: iterable of
     watchers}}`` mapping given to the ``param.watchers`` setter, copying
-    every sequence into a new indexed list. Call it holding no lock: it
-    iterates user objects.
+    every sequence into a new indexed list, with the keys as exact strs.
+    Call it holding no lock: it iterates user objects.
     """
     store = _WatcherStore()
     for name, by_what in value.items():
-        store[name] = {
-            what: _WatcherList([w for w in watchers if w is not None])
+        store[_key(name)] = {
+            _key(what): _WatcherList([w for w in watchers if w is not None], owner=owner)
             for what, watchers in by_what.items()
         }
     return store
@@ -718,14 +897,14 @@ class _WatcherSequence(MutableSequence):
 
     def _created(self) -> list[Watcher]:
         """Return the list, creating it if missing."""
-        with _LOCK:
+        with _owner_lock(self._owner):
             store = self._owner._param__private.watchers
             by_what = store.get(self._name)
             if by_what is None:
                 by_what = store[self._name] = {}
             lst = by_what.get(self._what)
             if lst is None:
-                lst = by_what[self._what] = _WatcherList()
+                lst = by_what[self._what] = _WatcherList(owner=self._owner)
             return lst
 
     def __len__(self) -> int:
@@ -733,7 +912,7 @@ class _WatcherSequence(MutableSequence):
         if lst is None:
             return 0
         if type(lst) is _WatcherList:
-            with _LOCK:
+            with lst._lock:
                 return len(lst) - lst._dead
         return len(lst)
 
@@ -774,12 +953,12 @@ class _WatcherSequence(MutableSequence):
         return repr(_live(self._list()))
 
     def append(self, watcher: Watcher) -> None:
-        with _LOCK:
+        with _owner_lock(self._owner):
             list.append(self._created(), watcher)
 
     def extend(self, watchers: Iterable[Watcher]) -> None:
         items = list(watchers)
-        with _LOCK:
+        with _owner_lock(self._owner):
             list.extend(self._created(), items)
 
     def __iadd__(self, watchers: Iterable[Watcher]) -> _WatcherSequence:
@@ -792,7 +971,7 @@ class _WatcherSequence(MutableSequence):
 
     def insert(self, index: t.SupportsIndex, watcher: Watcher) -> None:
         index = operator.index(index)
-        with _LOCK:
+        with _owner_lock(self._owner):
             self._created().insert(index, watcher)
 
     def remove(self, watcher: Watcher) -> None:
@@ -853,12 +1032,12 @@ class _WatchersByWhat(Mapping):
         return self._owner._param__private.watchers.get(self._name, _EMPTY_DICT)
 
     def __getitem__(self, what: str) -> _WatcherSequence:
-        if what not in self._by_what():
+        if not isinstance(what, str) or what not in self._by_what():
             raise KeyError(what)
-        return _WatcherSequence(self._owner, self._name, what)
+        return _WatcherSequence(self._owner, self._name, _key(what))
 
     def __contains__(self, what) -> bool:
-        return what in self._by_what()
+        return isinstance(what, str) and what in self._by_what()
 
     def __iter__(self):
         return iter(list(self._by_what()))
@@ -892,12 +1071,12 @@ class _WatchersView(Mapping):
         return self._owner._param__private.watchers
 
     def __getitem__(self, name: str) -> _WatchersByWhat:
-        if name not in self._store():
+        if not isinstance(name, str) or name not in self._store():
             raise KeyError(name)
-        return _WatchersByWhat(self._owner, name)
+        return _WatchersByWhat(self._owner, _key(name))
 
     def __contains__(self, name) -> bool:
-        return name in self._store()
+        return isinstance(name, str) and name in self._store()
 
     def __iter__(self):
         return iter(list(self._store()))

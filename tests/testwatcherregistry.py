@@ -11,7 +11,7 @@ import param
 import pytest
 
 from param._watchers import (
-    _LOCK, _WatcherList, _WatcherSequence, _WatcherStore, _WatchersView,
+    _LOCK, _LOCKS, _WatcherList, _WatcherSequence, _WatcherStore, _WatchersView,
     _remove_watchers, _watcher_registered,
 )
 from param.parameterized import Watcher
@@ -1260,13 +1260,15 @@ def test_append_through_view_waits_for_a_tail_removal():
 
 
 def _lock_held():
-    """Whether some thread, here the calling one, holds the registry lock."""
+    """Whether some thread, here the calling one, holds a registry lock."""
     acquired = []
 
     def probe():
-        if _LOCK.acquire(blocking=False):
-            _LOCK.release()
-            acquired.append(True)
+        for lock in (_LOCK, *_LOCKS):
+            if not lock.acquire(blocking=False):
+                return
+            lock.release()
+        acquired.append(True)
 
     th = threading.Thread(target=probe)
     th.start()
@@ -1506,3 +1508,173 @@ def test_exposed_list_remove_matches_list_semantics():
     assert lst == []
     with pytest.raises(ValueError):
         lst.remove(w)
+
+
+def _registers_elsewhere():
+    """
+    From user code: whether the registry lock is held, and whether another
+    thread can register a watcher meanwhile (it cannot if the lock is held).
+    """
+    other = P()
+    th = threading.Thread(target=lambda: other.param.watch(print, 'a'))
+    th.start()
+    th.join(2)
+    return _lock_held(), not th.is_alive()
+
+
+class _Name(str):
+    """A parameter name whose ``__eq__`` is user code."""
+
+    calls: list = []
+
+    def __eq__(self, other):
+        type(self).calls.append(_registers_elsewhere())
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def test_str_subclass_names_are_stored_as_exact_strs():
+    _Name.calls = []
+    p = P()
+    w1 = p.param.watch(print, _Name('a'))
+    w2 = p.param.watch(print, 'a')
+    assert [type(k) for k in p._param__private.watchers] == [str]
+    assert list(view_list(p)) == [w1, w2]
+    p.param.unwatch(w1)
+    assert list(view_list(p)) == [w2]
+    p.param.watchers = {_Name('b'): {_Name('value'): [w2]}}
+    assert [type(k) for k in p._param__private.watchers] == [str]
+    assert [type(k) for k in p._param__private.watchers['b']] == [str]
+    view = p.param.watchers[_Name('b')][_Name('value')]
+    view.append(w1)
+    assert list(view) == [w2, w1]
+    assert all(c == (False, True) for c in _Name.calls)
+
+
+def test_non_str_watchers_keys_are_rejected():
+    p = P()
+    with pytest.raises(TypeError, match='strings'):
+        p.param.watchers = {1: {'value': []}}
+    assert 1 not in p.param.watchers
+    with pytest.raises(KeyError):
+        p.param.watchers[1]
+
+
+class _HookList(list):
+    """A list someone put in ``Parameter.watchers``, with its own methods."""
+
+    calls: list = []
+
+    def append(self, item):
+        type(self).calls.append(_registers_elsewhere())
+        super().append(item)
+
+    def __iter__(self):
+        type(self).calls.append(_registers_elsewhere())
+        return super().__iter__()
+
+
+@pytest.mark.parametrize('custom_dict', [False, True])
+def test_custom_parameter_watcher_containers_run_unlocked(custom_dict):
+    class Q(param.Parameterized):
+        a = param.Number(0)
+
+    class HookDict(dict):
+        def get(self, key, default=None):
+            _HookList.calls.append(_registers_elsewhere())
+            return super().get(key, default)
+
+    _HookList.calls = []
+    pobj = Q.param['a']
+    if custom_dict:
+        pobj.watchers = HookDict(pobj.watchers)
+    pobj.watchers['value'] = _HookList()
+    w = Q.param.watch(print, 'a')
+    assert list.__len__(pobj.watchers['value']) == 1
+    from param._watchers import _watcher_registered
+    assert _watcher_registered(w)
+    Q.param.unwatch(w)
+    assert list.__len__(pobj.watchers['value']) == 0
+    w = Q.param.watch(print, 'a')
+    _remove_watchers([w])
+    assert list.__len__(pobj.watchers['value']) == 0
+    assert _HookList.calls and all(c == (False, True) for c in _HookList.calls)
+
+
+class _ReplacesOnEq:
+    """Callable whose ``__eq__`` once replaces a list's contents, then answers True."""
+
+    def __init__(self):
+        self.replace = None
+
+    def __call__(self, *events):
+        pass
+
+    def __eq__(self, other):
+        replace, self.replace = self.replace, None
+        if replace is not None:
+            replace()
+        return True
+
+    __hash__ = object.__hash__
+
+
+@pytest.mark.parametrize('entry', ['unwatch', 'remove'])
+def test_removal_retries_when_the_list_changes_but_keeps_the_match(entry):
+    # Comparing makes the exact handle appear before the match it found:
+    # the removal must start over and take the handle, not the old match.
+    p = P()
+    fn = _ReplacesOnEq()
+    candidate = p.param.watch(fn, 'a')
+    stale = candidate._replace(fn=print)
+    seq = p.param.watchers['a']['value']
+
+    def replace():
+        seq[:] = [stale, candidate]
+
+    fn.replace = replace
+    if entry == 'unwatch':
+        p.param.unwatch(stale)
+    else:
+        seq.remove(stale)
+    remaining = list(seq)
+    assert len(remaining) == 1 and remaining[0] is candidate
+
+
+@pytest.mark.parametrize('entry', ['unwatch', 'remove'])
+def test_removal_gives_up_if_the_list_always_changes(entry):
+    p = P()
+    fn = _ReplacesOnEq()
+    candidate = p.param.watch(fn, 'a')
+    stale = candidate._replace(fn=print)
+    seq = p.param.watchers['a']['value']
+
+    def replace():
+        seq.append(Watcher(*candidate))
+        fn.replace = replace
+
+    fn.replace = replace
+    with pytest.raises(RuntimeError, match='changed'):
+        if entry == 'unwatch':
+            p.param.unwatch(stale)
+        else:
+            seq.remove(stale)
+
+
+def test_instance_registries_lock_per_owner():
+    from param._watchers import _owner_lock
+    p = P()
+    q = next(o for o in iter(P, None) if _owner_lock(o) is not _owner_lock(p))
+    wp = p.param.watch(print, 'a')
+    assert value_list(p)._lock is _owner_lock(p)
+    done = []
+    with _owner_lock(p):
+        th = threading.Thread(target=lambda: done.append(q.param.watch(print, 'a').remove()))
+        th.start()
+        th.join(5)
+        assert done == [None]
+    p.param.watchers = {'a': {'value': [wp]}}
+    assert value_list(p)._lock is _owner_lock(p)
+    c = copy.deepcopy(p)
+    assert value_list(c)._lock is _owner_lock(c)

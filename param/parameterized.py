@@ -79,7 +79,7 @@ from ._refs import (  # noqa: F401
 )
 from ._watchers import (
     Event, Watcher, _WatcherList, _WatcherStore, _WatchersView, _build_store,
-    _LOCK, _change_watcher, _key, _remove_watchers,
+    _LOCK, _LOCKED, _change_watcher, _keep, _key, _remove_watchers,
     _Watcher,  # noqa: F401 (defined here before the move)
 )
 from ._utils import (
@@ -2296,7 +2296,11 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 "An event cannot be triggered for an unbound parameter."
             )
         event = Event(what=attribute, name=self.name, obj=None, cls=self.owner, old=old, new=new, type=None)
-        self.owner.param._dispatch_event(self.watchers[attribute], event)
+        with _LOCK:
+            watchers = self.watchers[attribute]
+            if type(watchers) is list:
+                watchers = watchers[:]
+        self.owner.param._dispatch_event(watchers, event)
         if not _is_batched(self.owner):
             self.owner.param._batch_call_watchers()
 
@@ -2470,7 +2474,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
             if obj is None:
                 self._invalidate_init_cache()
-                watchers = self.watchers.get("value")
                 obj_param = None
             else:
                 instance_private = getattr(obj, '_param__private', None)
@@ -2479,16 +2482,43 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 obj_param = obj.param
                 obj_param._update_deps(name)
 
-                instance_watchers = instance_private.watchers
-                if name in instance_watchers:
-                    watchers = instance_watchers[name].get('value')
-                    if watchers is None:
-                        watchers = self.watchers.get("value")
+            # Look up and copy the watchers together under the lock, so a
+            # change on another thread is seen whole or not at all, and
+            # call them after, on the copy, which they may not change.
+            # Parameter.watchers is public and may hold other iterables:
+            # those are read unlocked, as they may run user code. Nothing
+            # here drops a reference or runs user code, so the bare lock
+            # will do.
+            with _LOCK:
+                if obj_param is None:
+                    watchers = self.watchers.get("value")
                 else:
-                    watchers = None
+                    by_what = instance_private.watchers.get(name)
+                    if by_what is None:
+                        watchers = None
+                    else:
+                        watchers = by_what.get('value')
+                        if watchers is None:
+                            watchers = self.watchers.get("value")
+                kind = type(watchers)
+                if kind is _WatcherList:
+                    ordered = watchers[:]
+                    if watchers._dead:
+                        ordered = list(filter(None, ordered))
+                elif kind is list:
+                    ordered = watchers[:]
+                else:
+                    ordered = None
 
-            if not watchers:
+            if ordered is None:
+                if not watchers:
+                    return
+                ordered = sorted(watchers, key=_watcher_precedence)
+            elif not ordered:
                 return
+            else:
+                # Sorting the copy in place is faster than sorted() on it.
+                ordered.sort(key=_watcher_precedence)
             owner = self.owner
             if obj is None:
                 if owner is None:
@@ -2496,33 +2526,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 obj = owner
 
             event = Event('value', name, obj, owner, _old, val, None)
-
-            # Copy watchers here since they may be modified inplace during
-            # iteration. Slicing then sorting in place is faster than
-            # sorted() on a list subclass such as _WatcherList, but
-            # Parameter.watchers is public and may hold other iterables.
             if obj_param is None:
                 obj_param = obj.param
-            if type(watchers) is _WatcherList:
-                # Copy first, atomically, then skip tombstones in the copy:
-                # filtering the shared list would iterate it while another
-                # thread may compact it. A Watcher is a non-empty tuple, so
-                # filter(None, ...) keeps every watcher.
-                ordered = watchers[:]
-                if watchers._dead:
-                    ordered = list(filter(None, ordered))
-                try:
-                    ordered.sort(key=_watcher_precedence)
-                except AttributeError:
-                    # A removal on another thread left a tombstone after
-                    # _dead was read.
-                    ordered = list(filter(None, ordered))
-                    ordered.sort(key=_watcher_precedence)
-            elif type(watchers) is list:
-                ordered = watchers[:]
-                ordered.sort(key=_watcher_precedence)
-            else:
-                ordered = sorted(watchers, key=_watcher_precedence)
             obj_param._dispatch_event(ordered, event)
             if not _is_batched(obj):
                 obj_param._batch_call_watchers()
@@ -3043,11 +3048,9 @@ class Parameters:
             raise TypeError('Setting `.param.watchers` is only supported on a Parameterized instance, not class.')
         store = _build_store(value)
         private = self_.self._param__private
-        with _LOCK:
-            # Dropped after unlocking, so finalizers it triggers run unlocked.
-            old = private.watchers
+        with _LOCKED:
+            _keep(private.watchers)
             private.watchers = store
-        del old
 
     @property
     def self_or_cls(self_) -> Parameterized | type[Parameterized]:

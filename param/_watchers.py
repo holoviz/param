@@ -144,13 +144,55 @@ Watcher.__module__ = 'param.parameterized'
 # lists in Parameter.watchers. Each operation holds it throughout,
 # including the equality comparisons that removal by fields needs, so it
 # sees and changes one consistent state: main's list.remove, made atomic.
-# User code that runs meanwhile on the same thread (an __eq__, a
-# finalizer, a custom container) and calls back into the registry
-# re-enters the lock, and with a single lock there is no lock order to get
-# wrong. Watcher callbacks never run under it: dispatch iterates a copy,
-# and per-instance Parameters, whose creation fires watchers, are resolved
-# before locking.
+# User code that runs meanwhile on the same thread (an __eq__, a custom
+# container) and calls back into the registry re-enters the lock, and with
+# a single lock there is no lock order to get wrong. Watcher callbacks never
+# run under it: dispatch copies the list under it and iterates the copy
+# after, and per-instance Parameters, whose creation fires watchers, are
+# resolved before locking. Watchers and lists an operation removes are kept
+# alive until the outermost hold is released (see _locked), so finalizers
+# that dropping the last reference fires never run under it either.
 _LOCK = threading.RLock()
+
+_held = threading.local()
+
+
+class _Locked:
+    """
+    ``with _LOCKED:`` holds ``_LOCK``, and on releasing the outermost hold
+    on this thread drops the references :func:`_keep` collected meanwhile,
+    after unlocking.
+    """
+
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        _LOCK.acquire()
+        _held.depth = getattr(_held, 'depth', 0) + 1
+
+    def __exit__(self, *exc) -> None:
+        depth = _held.depth = _held.depth - 1
+        if depth:
+            _LOCK.release()
+            return
+        kept = getattr(_held, 'kept', None)
+        _held.kept = None
+        _LOCK.release()
+        del kept
+
+
+_LOCKED = _Locked()
+
+
+def _keep(obj: t.Any) -> None:
+    """
+    Keep ``obj`` alive until the outermost ``with _LOCKED:`` exits. Call it
+    inside one.
+    """
+    kept = getattr(_held, 'kept', None)
+    if kept is None:
+        kept = _held.kept = []
+    kept.append(obj)
 
 
 def _key(name: t.Any) -> str:
@@ -304,66 +346,67 @@ class _WatcherList(list):
 
     def insert(self, index, watcher):
         index = operator.index(index)
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             super().insert(index, watcher)
 
     def remove(self, watcher):
-        with _LOCK:
+        with _LOCKED:
             for w in self:
                 if w is not None and (w is watcher or w == watcher):
                     i = self._locate(w)
                     if i >= 0:
+                        _keep(w)
                         self._remove_at(i, w)
                     return
         raise ValueError('list.remove(x): x not in list')
 
     def pop(self, index: t.SupportsIndex = -1):
         index = operator.index(index)
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             return super().pop(index)
 
     def clear(self):
-        with _LOCK:
+        with _LOCKED:
             dropped = list.copy(self)
             super().clear()
             self._dead = 0
             self._slots = None
-        del dropped
+            _keep(dropped)
 
     def reverse(self):
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             super().reverse()
 
     def sort(self, *, key=None, reverse=False):
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             super().sort(key=key, reverse=reverse)
 
     def __setitem__(self, index, value):
         if isinstance(index, slice):
             value = list(value)
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             dropped = list.__getitem__(self, index)
             super().__setitem__(index, value)
-        del dropped
+            _keep(dropped)
 
     def __delitem__(self, index):
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             dropped = list.__getitem__(self, index)
             super().__delitem__(index)
-        del dropped
+            _keep(dropped)
 
     def __imul__(self, n: t.SupportsIndex) -> _WatcherList:
-        with _LOCK:
+        with _LOCKED:
             self._compact()
             dropped = list.copy(self)
             super().__imul__(n)
-        del dropped
+            _keep(dropped)
         return self
 
 
@@ -385,6 +428,7 @@ def _remove_watcher_at(watchers: list[Watcher], i: int, watcher: Watcher) -> Non
     Remove ``watcher`` at ``i``. Call it holding ``_LOCK`` and a reference
     to ``watcher``.
     """
+    _keep(watcher)
     if type(watchers) is _WatcherList:
         watchers._remove_at(i, watcher)
     else:
@@ -486,6 +530,7 @@ def _discard_all(watchers: list[Watcher], removed: list[Watcher]) -> bool:
             wanted[key] = count - 1
         else:
             kept.append(w)
+    _keep(watchers[:])
     watchers[:] = kept
     return True
 
@@ -566,7 +611,7 @@ def _change_watcher(
     """Register ``watcher`` on, or remove it from, each list it belongs in."""
     what = _key(what)
     slots = _resolve_parameters(inst, cls, watcher.parameter_names, what, True)
-    with _LOCK:
+    with _LOCKED:
         for slot in slots:
             watchers = slot.create()
             if append:
@@ -586,7 +631,7 @@ def _remove_watchers(watchers: Iterable[Watcher]) -> None:
         (w, _resolve_parameters(w.inst, w.cls, w.parameter_names, _key(w.what), True))
         for w in watchers
     ]
-    with _LOCK:
+    with _LOCKED:
         groups: dict[int, tuple[list[Watcher], list[Watcher]]] = {}
         for watcher, slots in resolved:
             for slot in slots:
@@ -607,7 +652,7 @@ def _watcher_registered(watcher: Watcher) -> bool:
     )
     if len(slots) != len(watcher.parameter_names):
         return False
-    with _LOCK:
+    with _LOCKED:
         for slot in slots:
             lst = slot.lookup()
             if lst is None or _locate_watcher(lst, watcher) < 0:
@@ -665,12 +710,17 @@ class _WatcherSequence(MutableSequence):
         store = self._owner._param__private.watchers
         return store.get(self._name, _EMPTY_DICT).get(self._what)
 
+    def _snapshot(self) -> list[Watcher]:
+        """Copy the registered watchers, looking them up under ``_LOCK``."""
+        with _LOCK:
+            return _live(self._list())
+
     def _created(self) -> list[Watcher]:
         """Return the list, creating it if missing. Call it holding ``_LOCK``."""
         return _Slot(self._name, self._what, private=self._owner._param__private).create()
 
     def __len__(self) -> int:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is None:
                 return 0
@@ -682,45 +732,45 @@ class _WatcherSequence(MutableSequence):
         return len(self) > 0
 
     def __iter__(self):
-        return iter(_live(self._list()))
+        return iter(self._snapshot())
 
     def __reversed__(self):
-        return reversed(_live(self._list()))
+        return reversed(self._snapshot())
 
     def __getitem__(self, index):
-        return _live(self._list())[index]
+        return self._snapshot()[index]
 
     def __contains__(self, watcher) -> bool:
-        return any(w is watcher or w == watcher for w in _live(self._list()))
+        return any(w is watcher or w == watcher for w in self._snapshot())
 
     def index(self, watcher, *args) -> int:
-        return _live(self._list()).index(watcher, *args)
+        return self._snapshot().index(watcher, *args)
 
     def count(self, watcher) -> int:
-        return _live(self._list()).count(watcher)
+        return self._snapshot().count(watcher)
 
     def copy(self) -> list[Watcher]:
-        return _live(self._list())
+        return self._snapshot()
 
     def __eq__(self, other):
         if isinstance(other, _WatcherSequence):
             other = list(other)
         elif not isinstance(other, list):
             return NotImplemented
-        return _live(self._list()) == other
+        return self._snapshot() == other
 
     __hash__ = None  # type: ignore[assignment]
 
     def __repr__(self) -> str:
-        return repr(_live(self._list()))
+        return repr(self._snapshot())
 
     def append(self, watcher: Watcher) -> None:
-        with _LOCK:
+        with _LOCKED:
             list.append(self._created(), watcher)
 
     def extend(self, watchers: Iterable[Watcher]) -> None:
         items = list(watchers)
-        with _LOCK:
+        with _LOCKED:
             list.extend(self._created(), items)
 
     def __iadd__(self, watchers: Iterable[Watcher]) -> _WatcherSequence:
@@ -732,37 +782,37 @@ class _WatcherSequence(MutableSequence):
         )
 
     def insert(self, index: t.SupportsIndex, watcher: Watcher) -> None:
-        with _LOCK:
+        with _LOCKED:
             self._created().insert(index, watcher)
 
     def remove(self, watcher: Watcher) -> None:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is None:
                 raise ValueError('list.remove(x): x not in list')
             lst.remove(watcher)
 
     def pop(self, index: t.SupportsIndex = -1) -> Watcher:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is None:
                 raise IndexError('pop from empty list')
             return lst.pop(index)
 
     def clear(self) -> None:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is not None:
                 lst.clear()
 
     def reverse(self) -> None:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is not None:
                 lst.reverse()
 
     def sort(self, *, key=None, reverse: bool = False) -> None:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is not None:
                 lst.sort(key=key, reverse=reverse)
@@ -770,11 +820,11 @@ class _WatcherSequence(MutableSequence):
     def __setitem__(self, index, value) -> None:
         if isinstance(index, slice):
             value = list(value)
-        with _LOCK:
+        with _LOCKED:
             self._created()[index] = value
 
     def __delitem__(self, index) -> None:
-        with _LOCK:
+        with _LOCKED:
             lst = self._list()
             if lst is None:
                 raise IndexError('list assignment index out of range')
@@ -805,13 +855,16 @@ class _WatchersByWhat(Mapping):
         return isinstance(what, str) and what in self._by_what()
 
     def __iter__(self):
-        return iter(list(self._by_what()))
+        with _LOCK:
+            return iter(list(self._by_what()))
 
     def __len__(self) -> int:
         return len(self._by_what())
 
     def __repr__(self) -> str:
-        return repr({what: _live(lst) for what, lst in list(self._by_what().items())})
+        with _LOCK:
+            items = {what: _live(lst) for what, lst in self._by_what().items()}
+        return repr(items)
 
 
 class _WatchersView(Mapping):
@@ -844,13 +897,16 @@ class _WatchersView(Mapping):
         return isinstance(name, str) and name in self._store()
 
     def __iter__(self):
-        return iter(list(self._store()))
+        with _LOCK:
+            return iter(list(self._store()))
 
     def __len__(self) -> int:
         return len(self._store())
 
     def __repr__(self) -> str:
-        return repr({
-            name: {what: _live(lst) for what, lst in list(by_what.items())}
-            for name, by_what in list(self._store().items())
-        })
+        with _LOCK:
+            items = {
+                name: {what: _live(lst) for what, lst in by_what.items()}
+                for name, by_what in self._store().items()
+            }
+        return repr(items)

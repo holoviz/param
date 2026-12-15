@@ -971,11 +971,10 @@ def test_removal_before_dispatch_copy_keeps_other_watchers(tombstone):
 
 
 @pytest.mark.parametrize('tombstones', [0, 30])
-def test_compaction_after_dispatch_copy_keeps_every_copied_watcher(tombstones):
-    # Another thread removes enough watchers to compact the shared list
-    # between Parameter.__set__ copying it and reading _dead. Every watcher
-    # in the copy is still called, and tombstones in it are skipped even
-    # though the compaction reset _dead.
+def test_compaction_waits_for_the_dispatch_copy(tombstones):
+    # Parameter.__set__ copies the shared list and reads _dead under the
+    # lock, so another thread removing enough watchers to compact it waits
+    # until the copy is taken, and every watcher in the copy is called.
     r = R()
     log, ws = watch_labels(r, range(80))
     for w in ws[1:1 + tombstones]:
@@ -983,17 +982,26 @@ def test_compaction_after_dispatch_copy_keeps_every_copied_watcher(tombstones):
     lst = value_list(r)
     assert lst._dead == tombstones
     live = [w.fn.label for w in contents(lst)]
+    blocked = []
 
     def remove():
-        # Stop at the removal that compacts the list.
         for w in ws[1 + tombstones:-1]:
             w.remove()
             if not lst._dead:
                 break
-        assert None not in lst and len(lst) < 80 - tombstones
 
-    _set_pausing_at(r, 'if watchers._dead:', remove)
+    th = threading.Thread(target=remove)
+
+    def start():
+        th.start()
+        th.join(0.2)
+        blocked.append(th.is_alive())
+
+    _set_pausing_at(r, 'if watchers._dead:', start)
+    th.join(10)
+    assert blocked == [True]
     assert log == live
+    assert None not in lst and len(lst) < 80 - tombstones
 
 
 def test_concurrent_set_and_remove_delivers_to_survivors():
@@ -1360,7 +1368,7 @@ def test_dropped_watchers_finalizers_can_reenter_the_registry(drop):
         else:
             view_list(owner).pop()
 
-    _probe(run, unlocked=False)
+    _probe(run)
 
 
 class _HookOnEq:
@@ -1645,3 +1653,101 @@ def test_removal_survives_concurrent_churn_after_the_target(on, handle):
         fns = [x.fn for x in owner.param.watchers['a']['value']]
     assert print not in fns
     assert fns.count(str) == 1000 and fns.count(repr) == 1
+
+
+class WithMethod(P):
+
+    def cb(self, *events):
+        pass
+
+
+@pytest.mark.parametrize('remove', ['unwatch', 'seq.remove', 'clear', 'delitem', 'setitem'])
+def test_dropping_an_equal_bound_method_finalizes_unlocked(remove):
+    # A bound method is rebuilt on every attribute access, so the
+    # registered one can be dropped by removing an equal watcher.
+    def run(owner, hook):
+        fn = owner.cb
+        weakref.finalize(fn, hook)
+        owner.param.watch(fn, 'a')
+        del fn
+        seq = view_list(owner)
+        if remove == 'unwatch':
+            owner.param.unwatch(seq[0]._replace(fn=owner.cb))
+        elif remove == 'seq.remove':
+            seq.remove(seq[0]._replace(fn=owner.cb))
+        elif remove == 'clear':
+            seq.clear()
+        elif remove == 'delitem':
+            del seq[0]
+        else:
+            seq[0] = owner.param.watch(print, 'b')
+        assert owner.cb not in [w.fn for w in view_list(owner)]
+
+    _probe(run, cls=WithMethod)
+
+
+def test_finalizer_of_a_dropped_watcher_does_not_block_other_threads():
+    source, target = WithMethod(), P()
+    fn = source.cb
+    weakref.finalize(fn, target.param.trigger, 'a')
+    source.param.watch(fn, 'a')
+    del fn
+    done = []
+
+    def other():
+        P().param.watch(print, 'a').remove()
+        done.append(True)
+
+    def on_trigger(*events):
+        th = threading.Thread(target=other)
+        th.start()
+        th.join(5)
+        done.append(not th.is_alive())
+
+    target.param.watch(on_trigger, 'a')
+    seq = view_list(source)
+    source.param.unwatch(seq[0]._replace(fn=source.cb))
+    assert done == [True, True]
+
+
+def test_dispatch_and_reads_wait_for_a_sort_in_progress():
+    p = P()
+    log, _ = watch_labels(p, ['x', 'y'])
+    in_sort, release = threading.Event(), threading.Event()
+    seen = {}
+
+    def key(w):
+        in_sort.set()
+        release.wait(5)
+        return 0
+
+    def other():
+        seen['copy'] = view_list(p).copy()
+        p.param.trigger('a')
+        seen['log'] = list(log)
+
+    sorter = threading.Thread(target=view_list(p).sort, kwargs={'key': key})
+    sorter.start()
+    in_sort.wait(5)
+    th = threading.Thread(target=other)
+    th.start()
+    th.join(0.2)
+    release.set()
+    sorter.join(5)
+    th.join(5)
+    assert len(seen['copy']) == 2
+    assert seen['log'] == ['x', 'y']
+
+
+def test_metadata_watcher_removing_itself_does_not_skip_the_next():
+    p = P()
+    calls = []
+
+    def first(event):
+        calls.append('first')
+        w1.remove()
+
+    w1 = p.param.watch(first, 'a', what='label')
+    p.param.watch(lambda event: calls.append('second'), 'a', what='label')
+    p.param['a'].label = 'new'
+    assert calls == ['first', 'second']

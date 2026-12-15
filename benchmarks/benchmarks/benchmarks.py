@@ -906,3 +906,24 @@ class RxRedefineWatchWideSuite:
 
     def teardown(self, n):
         assert self.calls == n * self.i
+
+
+class RxComposeSuite:
+    """Compose ``n`` operator nodes on a chain, reading each one as it is added."""
+
+    params = [100, 200]
+    param_names = ['n']
+
+    def setup(self, n):
+        class Source(param.Parameterized):
+            a = param.Integer(1)
+
+        self.source = Source()
+
+    def time_compose_and_read(self, n):
+        node = param.rx(param.bind(lambda a: a, self.source.param.a))
+        nodes = [node]
+        for i in range(n):
+            node = node + nodes[i // 2]
+            nodes.append(node)
+            node.rx.value

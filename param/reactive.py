@@ -2844,6 +2844,21 @@ def _bump_awaiting_epoch() -> None:
     _awaiting_epoch[0] = next(_awaiting_counter)
 
 
+# Nodes with an asynchronous resolution in flight, by id: rx overloads ``==``,
+# so a WeakSet cannot hold them. While it is empty nothing can be awaiting.
+_awaiting_nodes: dict[int, weakref.ref] = {}
+
+
+def _track_awaiting(node, awaiting: bool) -> None:
+    key = id(node)
+    if awaiting:
+        def forget(_: weakref.ref) -> None:
+            _awaiting_nodes.pop(key, None)
+        _awaiting_nodes[key] = weakref.ref(node, forget)
+    else:
+        _awaiting_nodes.pop(key, None)
+
+
 def _upstream_awaiting(node):
     """
     Whether ``node`` or anything it derives from awaits an async operation.
@@ -2859,6 +2874,8 @@ def _upstream_awaiting(node):
     change. Mutating a list or dict passed as an operation argument in place
     to add an ``rx`` is not tracked.
     """
+    if not _awaiting_nodes:
+        return False
     epoch = (_awaiting_epoch[0], _ref_epoch[0])
     node = _unmirror(node)
     cached = node._upstream_awaiting_cache
@@ -3326,6 +3343,7 @@ class rx:
         was_awaiting = self._resolve_generation_ != self._finished_generation_
         self._resolve_generation_ = value
         if (value != self._finished_generation_) != was_awaiting:
+            _track_awaiting(self, not was_awaiting)
             _bump_awaiting_epoch()
 
     @property
@@ -3337,6 +3355,7 @@ class rx:
         was_awaiting = self._resolve_generation_ != self._finished_generation_
         self._finished_generation_ = value
         if (self._resolve_generation_ != value) != was_awaiting:
+            _track_awaiting(self, not was_awaiting)
             _bump_awaiting_epoch()
 
     @property

@@ -3381,7 +3381,8 @@ class rx:
     @cached_property
     def _ref_capable_params(self) -> list[tuple[Parameterized, str]]:
         """
-        Return this node's direct ``Parameter(allow_refs=True)`` dependencies.
+        Return the parameters whose reference reassignment can change this
+        node's graph, including those inherited from ``rx`` inputs.
 
         Avoid ``resolve_ref`` for operation arguments: resolving an ``rx``
         creates its override channel.

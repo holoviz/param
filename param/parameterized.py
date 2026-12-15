@@ -249,6 +249,10 @@ class _WeakInvalidator:
     becomes a no-op and the now-dead watcher is removed by a finalizer (see
     ``rx._watch_invalidation``). Defined here rather than in ``reactive`` so
     ``_dispatch_event`` can recognize an unbatched invalidator without an import.
+
+    ``_dispatch_event`` calls unbatched invalidators immediately as
+    ``fn(event, invalidated)``, sharing the set of visited node IDs
+    across all such calls for one write.
     """
 
     __slots__ = ('_ref', '_watcher', '_unbatched', '__weakref__')

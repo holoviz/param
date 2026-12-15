@@ -150,7 +150,7 @@ class _LiveDependencyInfo(dict):
         super().__init__(info, dependencies=args, kw=self.refs, watch=watch, on_init=on_init)
 
 
-def _resolve_dep(reference, arg) -> list[Parameter]:
+def _resolve_dep(reference, arg, snapshot=False) -> list[Parameter]:
     if isinstance(arg, _pm.Parameter):
         return [arg]
     if isinstance(arg, str):
@@ -158,14 +158,5 @@ def _resolve_dep(reference, arg) -> list[Parameter]:
         if owner is None:
             msg = f'Cannot resolve reference {arg!r} on {reference!r} since it is not a method.'
             raise ValueError(msg)
-        if arg in owner.param:
-            arg = owner.param[arg]
-        elif '.' in arg:
-            path = arg.split('.')
-            arg = owner
-            for attr in path[:-1]:
-                arg = getattr(arg, attr)
-            arg = arg.param[path[-1]]
-        else:
-            arg = getattr(owner, arg)
-    return _pm.resolve_ref(arg)
+        return _pm._resolve_spec_ref(owner, arg, snapshot)
+    return _pm._resolve_refs(arg, False, snapshot)

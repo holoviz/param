@@ -422,6 +422,221 @@ def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
         )
     warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
 
+_MISSING = object()
+_UNAVAILABLE = object()
+# Named tuple fields are C descriptors that read tuple storage directly.
+_TupleGetterType = type(inspect.getattr_static(namedtuple('_TupleGetterProbe', 'field'), 'field'))
+_SLOT_DESCRIPTORS = (types.MemberDescriptorType,) + (
+    () if _TupleGetterType is property else (_TupleGetterType,)
+)
+
+# Type checks on objects read from sub-objects use type(), since isinstance
+# consults __class__, which a proxy may implement as a property.
+def _is_type(obj: t.Any) -> bool:
+    return issubclass(type(obj), type)
+
+def _is_parameterized(obj: t.Any) -> bool:
+    return issubclass(type(obj), Parameterized) or (_is_type(obj) and issubclass(obj, Parameterized))
+
+def _instance_value(obj: t.Any, name: str) -> t.Any:
+    """Return the value stored for ``name`` in the instance dictionary of ``obj``."""
+    if _is_type(obj):
+        return _MISSING
+    try:
+        storage = object.__getattribute__(obj, '__dict__')
+    except AttributeError:
+        return _MISSING
+    return dict.get(storage, name, _MISSING) if type(storage) is dict else _MISSING
+
+def _describe(obj: t.Any) -> str:
+    # Diagnostics must not call a user-defined __repr__.
+    return obj.__name__ if _is_type(obj) else type(obj).__name__
+
+def _missing_attr(obj: t.Any, name: str, spec: str, owner: t.Any) -> AttributeError:
+    return AttributeError(
+        f'Cannot resolve dependency {spec!r} on {_describe(owner)}: '
+        f'{_describe(obj)} has no parameter or attribute {name!r}.'
+    )
+
+def _spec_attr(obj: t.Any, name: str, spec: str, owner: t.Any, snapshot: bool) -> t.Any:
+    """
+    Read attribute ``name`` of ``obj`` exactly once while resolving ``spec``.
+
+    In snapshot mode no user code runs: parameters report their stored
+    (for Dynamic parameters, the last generated) value, methods and
+    class/static methods are bound, slots are read and other descriptors
+    such as properties, including properties overriding an inherited
+    parameter, are reported as ``_UNAVAILABLE``. Slots and named tuple
+    fields are read from their storage and values stored on the instance,
+    such as a Parameter or bound method, are returned unchanged.
+    """
+    exc = None
+    if snapshot:
+        value = inspect.getattr_static(obj, name, _MISSING)
+        if value is _MISSING:
+            pass
+        elif value is _instance_value(obj, name):
+            # Instance storage is returned as is, even a Parameter or method.
+            return value
+        elif issubclass(type(value), Parameter) and _is_parameterized(obj) and name in obj.param:
+            return obj.param.inspect_value(name)
+        elif issubclass(type(value), (FunctionType, classmethod, staticmethod)):
+            return value.__get__(None, obj) if _is_type(obj) else value.__get__(obj, type(obj))
+        elif issubclass(type(value), _SLOT_DESCRIPTORS) and not _is_type(obj):
+            try:
+                return value.__get__(obj, type(obj))
+            except AttributeError as e:
+                exc = e
+        elif hasattr(type(value), '__get__'):
+            return _UNAVAILABLE
+        else:
+            return value
+    else:
+        try:
+            return getattr(obj, name)
+        except AttributeError as e:
+            exc = e
+    raise _missing_attr(obj, name, spec, owner) from exc
+
+def _static_dinfo(obj: t.Any) -> t.Any:
+    """
+    Read the ``_dinfo`` stored on ``obj`` (or the function of a bound method).
+
+    Returns ``_MISSING`` if it has none and ``_UNAVAILABLE`` if only running
+    user code could tell: ``_dinfo`` is a descriptor or the class
+    implements ``__getattr__``.
+    """
+    target = obj.__func__ if type(obj) is MethodType else obj
+    dinfo = inspect.getattr_static(target, '_dinfo', _MISSING)
+    if type(dinfo) in (dict, _LiveDependencyInfo):
+        return dinfo
+    elif dinfo is not _MISSING or inspect.getattr_static(type(target), '__getattr__', None) is not None:
+        return _UNAVAILABLE
+    return _MISSING
+
+def _snapshot_leaf_refs(value: t.Any) -> t.Any:
+    """
+    Parameters a leaf read from a sub-object depends on, without running
+    user code or reference transforms: Parameters, ``rx`` expressions and
+    references whose ``_dinfo`` is stored on them. Returns ``_MISSING`` for
+    other values and ``_UNAVAILABLE`` when the metadata cannot be read
+    statically.
+    """
+    if issubclass(type(value), Parameter):
+        return [value]
+    reactive = sys.modules.get('param.reactive')
+    if reactive is not None and issubclass(type(value), reactive.rx):
+        return list(value._params)
+    dinfo = _static_dinfo(value)
+    if isinstance(dinfo, dict):
+        return _dinfo_refs(value, dinfo, True)
+    return dinfo
+
+def _dinfo_specs(dinfo: dict, default: t.Iterable = ()) -> t.Iterable:
+    """Return the raw dependencies declared on ``_dinfo``, before any resolution."""
+    if isinstance(dinfo, _LiveDependencyInfo):
+        return chain(dinfo.args, dinfo.refs.raw.values())
+    return chain(dinfo.get('dependencies', default), dinfo.get('kw', {}).values())
+
+def _dinfo_refs(reference: t.Any, dinfo: dict, snapshot: bool) -> list[Parameter]:
+    return [p for arg in _dinfo_specs(dinfo) for p in _resolve_dep(reference, arg, snapshot)]
+
+def _method_refs(src: t.Any, method: t.Any, snapshot: bool) -> list[Parameter]:
+    """
+    Parameters a method of ``src`` depends on, following ``param.depends``:
+    an undecorated method depends on every parameter of ``src``.
+    """
+    if snapshot:
+        dinfo = _static_dinfo(method)
+        if dinfo is _UNAVAILABLE:
+            return []
+        elif dinfo is _MISSING:
+            dinfo = None
+    else:
+        dinfo = getattr(method, '_dinfo', None)
+    if dinfo is None:
+        return [src.param[name] for name in src.param]
+    refs: list[Parameter] = []
+    for dep in _dinfo_specs(dinfo, list(src.param)):
+        if isinstance(dep, str):
+            refs.extend(_resolve_spec_ref(src, dep, snapshot))
+        else:
+            refs.extend(_resolve_refs(dep, False, snapshot))
+    return refs
+
+def _resolve_spec_ref(owner: t.Any, spec: str, snapshot: bool) -> list[Parameter]:
+    """
+    Resolve a string dependency spec declared on a method of ``owner``.
+
+    Specs follow the ``param.depends`` syntax and resolve to the same
+    parameters as ``method_dependencies``: a ``:what`` suffix reports the
+    parameter itself, ``'child.param'`` reports ``child`` and the child's
+    parameters and a sub-object that is ``None`` is skipped. Each segment
+    is read once, against the sub-objects present at that time. In
+    snapshot mode, used for introspection, no user code runs: sub-objects
+    and leaves that cannot be read statically are skipped. ``param``
+    anywhere but the last segment, an unknown attribute and a dotted leaf
+    that is neither a parameter nor a reference raise.
+    """
+    if spec in owner.param:
+        return [owner.param[spec]]
+    path = spec.strip().partition(':')[0]
+    *subpath, attr = path.split('.')
+    parent: t.Any = owner
+    src: t.Any = owner
+    for i, name in enumerate(subpath):
+        if name == 'param' and _is_parameterized(src):
+            raise ValueError(
+                f'Cannot resolve dependency {spec!r} on {_describe(owner)}: '
+                f"'param' may only be the last segment of a dependency, not "
+                f'{".".join(subpath[:i+1])!r}. Depend on '
+                f'{".".join([*subpath[:i], *subpath[i+1:], attr])!r} instead.'
+            )
+        parent, src = src, _spec_attr(src, name, spec, owner, snapshot)
+        if src is None or src is _UNAVAILABLE:
+            return []
+    if subpath and not _is_parameterized(src):
+        raise ValueError(
+            f'Cannot resolve dependency {spec!r} on {_describe(owner)}: '
+            f'{".".join(subpath)!r} is not a Parameterized class or instance.'
+        )
+    if subpath and attr == 'param':
+        refs = [parent.param[subpath[-1]]] if _is_parameterized(parent) and subpath[-1] in parent.param else []
+        return refs + [src.param[name] for name in src.param]
+    elif attr in src.param:
+        return [src.param[attr]]
+    value = _spec_attr(src, attr, spec, owner, snapshot)
+    if value is _UNAVAILABLE:
+        return []
+    if type(value) is MethodType and (value.__self__ is src or value.__self__ is type(src)):
+        # Methods and classmethods, the latter bound to their class.
+        return _method_refs(value.__self__, value, snapshot)
+    elif _is_type(src) and type(value) is FunctionType:
+        return _method_refs(src, value, snapshot)
+    if snapshot:
+        refs = _snapshot_leaf_refs(value)
+        if refs is _UNAVAILABLE:
+            return []
+        elif refs is not _MISSING:
+            return refs
+        elif subpath:
+            raise AttributeError(
+                f'Cannot resolve dependency {spec!r} on {_describe(owner)}: '
+                f'{attr!r} of {".".join(subpath)!r} is neither a parameter '
+                'nor a reference.'
+            )
+        return []
+    if subpath:
+        reference = transform_reference(value)
+        if not (isinstance(reference, Parameter) or hasattr(reference, '_dinfo')):
+            raise AttributeError(
+                f'Cannot resolve dependency {spec!r} on {_describe(owner)}: '
+                f'{attr!r} of {".".join(subpath)!r} is neither a parameter '
+                'nor a reference.'
+            )
+    return _resolve_refs(value, False, snapshot)
+
+
 def watch_ref(
     reference: t.Any, fn: Callable, *, recursive: bool = False, queued: bool = False, precedence: int = 0,
 ) -> list[Watcher]:
@@ -507,6 +722,9 @@ def resolve_ref(
     expression intact. Set ``recursive=True`` to inspect references inside
     lists, tuples, sets, dictionaries and slices.
 
+    String dependency specs on a method resolve like ``param.depends``
+    (see ``method_dependencies``), against the sub-objects present now.
+
     Examples
     --------
     >>> import param
@@ -520,22 +738,30 @@ def resolve_ref(
         from .reactive import _dependency_inputs, _iter_leaves
         values = _iter_leaves(reference) if recursive else (reference,)
         return [dep for value in values for dep in _dependency_inputs(value)]
+    return _resolve_refs(reference, recursive, False)
+
+def _resolve_refs(reference: t.Any, recursive: bool, snapshot: bool) -> list[Parameter]:
     if recursive:
         if isinstance(reference, (list, tuple, set)):
-            return [r for v in reference for r in resolve_ref(v, recursive)]
+            return [r for v in reference for r in _resolve_refs(v, recursive, snapshot)]
         elif isinstance(reference, dict):
-            return [r for kv in reference.items() for o in kv for r in resolve_ref(o, recursive)]
+            return [r for kv in reference.items() for o in kv for r in _resolve_refs(o, recursive, snapshot)]
         elif isinstance(reference, slice):
-            return [r for v in (reference.start, reference.stop, reference.step) for r in resolve_ref(v, recursive)]
+            return [
+                r for v in (reference.start, reference.stop, reference.step)
+                for r in _resolve_refs(v, recursive, snapshot)
+            ]
     reference = transform_reference(reference)
     if hasattr(reference, '_dinfo'):
         dinfo = getattr(reference, '_dinfo', {})
-        if isinstance(dinfo, _LiveDependencyInfo):
+        if isinstance(dinfo, _LiveDependencyInfo) and type(dinfo.refs) is not _FlatRefs:
+            # An rx reference reports the inputs stored on its node.
+            return dinfo.refs.parameters()
+        elif not snapshot and isinstance(dinfo, _LiveDependencyInfo):
             if not dinfo.args:
                 return dinfo.refs.parameters()
             return [p for arg in dinfo.args for p in _resolve_dep(reference, arg)] + dinfo.refs.parameters()
-        deps = chain(dinfo.get('dependencies', ()), dinfo.get('kw', {}).values())
-        return [p for arg in deps for p in _resolve_dep(reference, arg)]
+        return _dinfo_refs(reference, dinfo, snapshot)
     elif isinstance(reference, Parameter):
         return [reference]
     return []

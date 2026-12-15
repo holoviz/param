@@ -117,7 +117,7 @@ from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
-    _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
+    _register_weak_listener, _resolve_refs, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
     Event as _ParameterEvent, watch_ref, _watch_inputs,
     _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher, _param_batch
 )
@@ -738,16 +738,23 @@ class reactive_ops:
         replace the original entries.
 
         On a Parameter, bound function or other reference this reports
-        ``resolve_ref`` of it without constructing an expression, so no
-        user code runs and no watchers are installed; a bound function is
-        resolved through the expressions it was bound with as they are now.
+        the parameters ``resolve_ref`` resolves without constructing an
+        expression, so no user code runs and no watchers are installed; a
+        bound function is resolved through the expressions it was bound
+        with as they are now. String dependency specs of a bound method are
+        read from the current sub-objects (the last generated value of a
+        Dynamic parameter); a ``:what`` suffix reports the parameter itself,
+        ``'child.param'`` reports ``child`` and the child's parameters, and
+        sub-objects that are ``None`` or properties are skipped. A reference
+        read from a sub-object is only reported if its dependencies can be
+        read without running user code or reference transforms.
 
         .. versionadded:: 2.6.0
         """
         reactive = self._reactive
         if isinstance(reactive, rx):
             return tuple(reactive._params)
-        return tuple(resolve_ref(reactive))
+        return tuple(_resolve_refs(reactive, False, True))
 
     def on_redefine(self, callback: Callable[['rx'], t.Any]) -> RedefineHandle:
         """

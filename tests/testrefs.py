@@ -1,8 +1,10 @@
 import asyncio
+import dataclasses
 import gc
 import sys
 import threading
 import time
+import typing as t
 import warnings
 import weakref
 
@@ -795,3 +797,727 @@ def test_resolve_ref_recursive_slice():
     refs = resolve_ref(nested, recursive=True)
     assert len(refs) == 1
     assert refs[0] is p.param.string
+
+
+class _SpecChild(param.Parameterized):
+    value = param.Integer(0)
+
+    @param.depends('value')
+    def dec(self):
+        return 1
+
+    def raw(self):
+        return 1
+
+
+class _SpecOwner(param.Parameterized):
+    x = param.Integer(1)
+    y = param.Integer(2)
+    child = param.ClassSelector(class_=_SpecChild)
+    missing = param.ClassSelector(class_=_SpecChild, default=None)
+    sub = _SpecChild
+
+    @param.depends('x:constant')
+    def what(self):
+        return 1
+
+    @param.depends('child.param')
+    def subparams(self):
+        return 1
+
+    @param.depends('child.value')
+    def dotted(self):
+        return 1
+
+    @param.depends('x')
+    def base(self):
+        return 1
+
+    @param.depends('base', 'y')
+    def method_spec(self):
+        return 1
+
+    @param.depends('y', 'child.value', 'x')
+    def ordered(self):
+        return 1
+
+    @param.depends('y', 'child.value', 'x:constant')
+    def mixed(self):
+        return 1
+
+    @param.depends('missing.value', 'x')
+    def missing_sub(self):
+        return 1
+
+    @param.depends('child.raw')
+    def undecorated(self):
+        return 1
+
+    @param.depends('sub.dec')
+    def class_sub(self):
+        return 1
+
+    @param.depends('child.typo.value')
+    def typo(self):
+        return 1
+
+
+def _spec_owner():
+    return _SpecOwner(child=_SpecChild())
+
+
+def _pdeps(obj, name):
+    return [
+        (d.inst if d.inst is not None else d.cls).param[d.name]
+        for d in obj.param.method_dependencies(name)
+    ]
+
+
+def _snapshot(fn):
+    return list(param.bind(fn).rx.dependencies)
+
+
+def test_resolve_ref_spec_plain_and_dotted_order():
+    s = _spec_owner()
+    assert resolve_ref(param.bind(s.ordered)) == [s.param.y, s.child.param.value, s.param.x]
+
+
+def test_resolve_ref_spec_method_name():
+    s = _spec_owner()
+    assert resolve_ref(param.bind(s.method_spec)) == [s.param.x, s.param.y]
+
+
+def test_resolve_ref_spec_undecorated_method_depends_on_all_params():
+    s = _spec_owner()
+    expected = [s.child.param.name, s.child.param.value]
+    assert _snapshot(s.undecorated) == expected
+    assert _pdeps(s, 'undecorated') == expected
+    assert resolve_ref(param.bind(s.undecorated)) == expected
+
+
+def test_resolve_ref_spec_method_on_class_subobject():
+    s = _spec_owner()
+    assert resolve_ref(param.bind(s.class_sub)) == [_SpecChild.param.value]
+    assert _pdeps(s, 'class_sub') == [_SpecChild.param.value]
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_resolve_ref_spec_unknown_attribute_raises(snapshot):
+    s = _spec_owner()
+    resolve = _snapshot if snapshot else lambda fn: resolve_ref(param.bind(fn))
+    with pytest.raises(AttributeError, match=r"'child\.typo\.value'.*attribute 'typo'"):
+        resolve(s.typo)
+
+
+def test_resolve_ref_spec_what_reports_parameter():
+    s = _spec_owner()
+    assert resolve_ref(param.bind(s.what)) == [s.param.x]
+    assert resolve_ref(param.bind(s.mixed)) == [s.param.y, s.child.param.value, s.param.x]
+
+
+def test_watch_ref_spec_what_watches_metadata():
+    s = _spec_owner()
+    seen = []
+    watchers = param.parameterized.watch_ref(s.what, lambda *events: seen.extend(e.what for e in events))
+    s.param.x.constant = True
+    assert seen == ['constant']
+    for watcher in watchers:
+        watcher.remove()
+
+
+def test_resolve_ref_spec_subobject_param_expands():
+    s = _spec_owner()
+    expected = [s.param.child, s.child.param.name, s.child.param.value]
+    assert resolve_ref(param.bind(s.subparams)) == expected
+
+
+def test_resolve_ref_spec_missing_subobject_skipped():
+    s = _spec_owner()
+    assert resolve_ref(param.bind(s.missing_sub)) == [s.param.x]
+
+
+def test_allow_refs_spec_missing_subobject_skipped():
+    class Target(param.Parameterized):
+        value = param.Parameter(allow_refs=True)
+
+    s = _spec_owner()
+    target = Target(value=param.bind(s.missing_sub))
+    assert target.value == 1
+    s.x = 2
+    assert target.value == 1
+
+
+def test_resolve_ref_spec_non_method_raises():
+    @param.depends('x')
+    def fn():
+        return 1
+    with pytest.raises(ValueError, match='since it is not a method'):
+        resolve_ref(fn)
+
+
+class _DynamicOwner(param.Parameterized):
+    child = param.Dynamic()
+
+    @param.depends('child.value')
+    def dotted(self):
+        return 1
+
+
+def test_resolve_ref_spec_reads_dynamic_subobject_once():
+    produced = []
+
+    def make():
+        produced.append(_SpecChild())
+        return produced[-1]
+
+    s = _DynamicOwner(child=make)
+    refs = resolve_ref(param.bind(s.dotted))
+    assert len(produced) == 1
+    assert refs == [produced[0].param.value]
+
+
+class _PropertyOwner(param.Parameterized):
+
+    reads = 0
+
+    @property
+    def child(self):
+        type(self).reads += 1
+        return _SpecChild()
+
+    @param.depends('child.value')
+    def dotted(self):
+        return 1
+
+
+def test_resolve_ref_spec_reads_property_subobject_once():
+    s = _PropertyOwner()
+    _PropertyOwner.reads = 0
+    refs = resolve_ref(param.bind(s.dotted))
+    assert _PropertyOwner.reads == 1
+    assert len(refs) == 1 and refs[0].name == 'value'
+
+
+def test_dependencies_spec_what():
+    s = _spec_owner()
+    assert _snapshot(s.what) == [s.param.x]
+
+
+def test_dependencies_spec_subobject_param():
+    s = _spec_owner()
+    assert _snapshot(s.subparams) == [s.param.child, s.child.param.name, s.child.param.value]
+
+
+def test_dependencies_spec_mixed_order():
+    s = _spec_owner()
+    assert _snapshot(s.mixed) == [s.param.y, s.child.param.value, s.param.x]
+
+
+def test_dependencies_spec_missing_subobject_skipped():
+    s = _spec_owner()
+    assert _snapshot(s.missing_sub) == [s.param.x]
+
+
+@pytest.mark.parametrize('name', [
+    'what', 'subparams', 'dotted', 'mixed', 'missing_sub', 'method_spec',
+    'undecorated', 'class_sub',
+])
+def test_dependencies_spec_same_members_as_method_dependencies(name):
+    # Membership only: method_dependencies lists static before dynamic
+    # dependencies, resolve_ref keeps declaration order.
+    s = _spec_owner()
+    refs = _snapshot(getattr(s, name))
+    assert sorted(map(id, refs)) == sorted(map(id, _pdeps(s, name)))
+
+
+def test_dependencies_spec_does_not_run_dynamic_generator():
+    produced = []
+
+    def make():
+        produced.append(_SpecChild())
+        return produced[-1]
+
+    s = _DynamicOwner(child=make)
+    assert _snapshot(s.dotted) == []
+    assert produced == []
+    child = s.child
+    assert _snapshot(s.dotted) == [child.param.value]
+    assert produced == [child]
+
+
+def test_dependencies_spec_does_not_read_property():
+    s = _PropertyOwner()
+    _PropertyOwner.reads = 0
+    assert _snapshot(s.dotted) == []
+    assert _PropertyOwner.reads == 0
+
+
+class _ReplaceChild(param.Parameterized):
+    value = param.Integer(0)
+    flag = 1
+
+    @param.depends('value')
+    def calc(self):
+        return 1
+
+
+class _ReplaceOwner(param.Parameterized):
+    child = param.ClassSelector(class_=_ReplaceChild)
+
+    @param.depends('child.calc')
+    def via_method(self):
+        return 1
+
+    @param.depends('child.value:value')
+    def via_qualifier(self):
+        return 1
+
+    @param.depends('child.flag')
+    def bad_leaf(self):
+        return 1
+
+
+@pytest.mark.parametrize('name', ['via_method', 'via_qualifier'])
+def test_resolve_ref_spec_replaceable_path_live(name):
+    s = _ReplaceOwner(child=_ReplaceChild())
+    assert resolve_ref(param.bind(getattr(s, name))) == [s.child.param.value]
+
+
+@pytest.mark.parametrize('name', ['via_method', 'via_qualifier'])
+def test_dependencies_spec_replaceable_path_snapshot(name):
+    s = _ReplaceOwner(child=_ReplaceChild())
+    assert _snapshot(getattr(s, name)) == [s.child.param.value]
+
+
+class _Box:
+    def __init__(self, item):
+        self.item = item
+
+
+class _BoxOwner(param.Parameterized):
+    box = param.Parameter()
+
+    @param.depends('box.item.value')
+    def deep(self):
+        return 1
+
+
+def test_resolve_ref_spec_through_plain_container():
+    item = _ReplaceChild()
+    s = _BoxOwner(box=_Box(item))
+    assert resolve_ref(param.bind(s.deep)) == [item.param.value]
+    assert _snapshot(s.deep) == [item.param.value]
+    assert _pdeps(s, 'deep') == [item.param.value]
+    calls = []
+    param.bind(lambda v: calls.append(v), param.bind(s.deep), watch=True)
+    item.value = 5
+    assert calls
+
+
+def test_resolve_ref_spec_plain_container_leaf_not_parameterized_raises():
+    s = _BoxOwner(box=_Box(object()))
+    with pytest.raises(ValueError, match="'box.item' is not a Parameterized"):
+        resolve_ref(param.bind(s.deep))
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_resolve_ref_spec_non_reference_leaf_raises(snapshot):
+    s = _ReplaceOwner(child=_ReplaceChild())
+    resolve = _snapshot if snapshot else lambda fn: resolve_ref(param.bind(fn))
+    with pytest.raises(AttributeError, match=r"'child\.flag'.*'flag' of 'child' is neither"):
+        resolve(s.bad_leaf)
+
+
+class _ClsOwner(param.Parameterized):
+    x = param.Integer(1)
+
+    @classmethod
+    @param.depends('x')
+    def source(cls):
+        return 1
+
+    @param.depends('source')
+    def f(self):
+        return 1
+
+
+def test_dependencies_spec_classmethod_matches_live():
+    s = _ClsOwner()
+    assert resolve_ref(param.bind(s.f)) == [_ClsOwner.param.x]
+    assert _snapshot(s.f) == [_ClsOwner.param.x]
+
+
+class _ReprOwner(param.Parameterized):
+    reprs = 0
+    child = param.ClassSelector(class_=_SpecChild)
+
+    def __repr__(self):
+        type(self).reprs += 1
+        raise RuntimeError('repr')
+
+    @param.depends('child.typo')
+    def typo(self):
+        return 1
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_resolve_ref_spec_errors_do_not_call_repr(snapshot):
+    s = _ReprOwner(child=_SpecChild())
+    with pytest.raises(AttributeError, match="'typo'"):
+        if snapshot:
+            _snapshot(s.typo)
+        else:
+            resolve_ref(param.bind(s.typo))
+    assert _ReprOwner.reprs == 0
+
+
+class _RefChild(param.Parameterized):
+    value = param.Integer(1)
+
+    def __init__(self, **params):
+        super().__init__(**params)
+        self.ref = param.bind(lambda v: v, self.param.value)
+
+    @classmethod
+    @param.depends('value')
+    def calc(cls):
+        return 1
+
+
+class _RefChildSub(_RefChild):
+    pass
+
+
+class _RefOwner(param.Parameterized):
+    child = param.ClassSelector(class_=_RefChild)
+
+    @param.depends('child.ref')
+    def via_ref(self):
+        return self.child.ref()
+
+    @param.depends('child.calc')
+    def via_classmethod(self):
+        return 1
+
+
+@pytest.mark.parametrize('name', ['via_ref', 'via_classmethod'])
+def test_resolve_ref_spec_replaceable_reference_leaf_live(name):
+    s = _RefOwner(child=_RefChild())
+    params = resolve_ref(param.bind(getattr(s, name)))
+    assert [p.name for p in params] == ['value']
+
+
+@pytest.mark.parametrize('name', ['via_ref', 'via_classmethod'])
+def test_dependencies_spec_replaceable_reference_leaf_snapshot(name):
+    s = _RefOwner(child=_RefChild())
+    params = _snapshot(getattr(s, name))
+    assert [p.name for p in params] == ['value']
+
+
+class _PropertyChildOwner(_RefOwner):
+    reads = 0
+
+    @property
+    def child(self):
+        type(self).reads += 1
+        raise RuntimeError('getter')
+
+    @param.depends('child.value')
+    def dotted(self):
+        return 1
+
+
+def test_dependencies_spec_does_not_read_property_overriding_parameter():
+    s = _PropertyChildOwner()
+    assert _snapshot(s.dotted) == []
+    assert _PropertyChildOwner.reads == 0
+
+
+class _RaisingDinfo:
+    reads = 0
+
+    @property
+    def _dinfo(self):
+        type(self).reads += 1
+        raise RuntimeError('dinfo')
+
+
+def test_dependencies_spec_does_not_read_dinfo_property():
+    child = _RefChild()
+    child.ref = _RaisingDinfo()
+    s = _RefOwner(child=child)
+    assert _snapshot(s.via_ref) == []
+    assert _RaisingDinfo.reads == 0
+
+
+@dataclasses.dataclass(slots=True)
+class _SlotBox:
+    item: _ReplaceChild
+
+
+def test_resolve_ref_spec_through_slotted_container():
+    item = _ReplaceChild()
+    s = _BoxOwner(box=_SlotBox(item))
+    assert resolve_ref(param.bind(s.deep)) == [item.param.value]
+    assert _snapshot(s.deep) == [item.param.value]
+    assert _pdeps(s, 'deep') == [item.param.value]
+    assert _snapshot(s.deep)[0] is item.param.value
+
+
+class _ParamSegmentOwner(param.Parameterized):
+    child = param.ClassSelector(class_=_SpecChild)
+
+    @param.depends('child.param.value')
+    def bad(self):
+        return 1
+
+    @param.depends('child.param')
+    def whole(self):
+        return 1
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_resolve_ref_spec_intermediate_param_raises(snapshot):
+    s = _ParamSegmentOwner(child=_SpecChild())
+    match = r"'child\.param\.value'.*'child\.param'.*'child\.value'"
+    with pytest.raises(ValueError, match=match):
+        if snapshot:
+            _snapshot(s.bad)
+        else:
+            resolve_ref(param.bind(s.bad))
+
+
+def test_dependencies_spec_terminal_param_expands():
+    s = _ParamSegmentOwner(child=_SpecChild())
+    assert _snapshot(s.whole) == [s.param.child, *(s.child.param[n] for n in s.child.param)]
+
+
+class _OutputOwner(param.Parameterized):
+    value = param.Integer(1)
+
+    @param.output(param.Integer)
+    def output(self):
+        return self.value
+
+    @param.depends('output')
+    def f(self):
+        return 1
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_resolve_ref_spec_output_only_method_depends_on_all_params(snapshot):
+    s = _OutputOwner()
+    expected = [s.param.name, s.param.value]
+    if snapshot:
+        assert _snapshot(s.f) == expected
+    else:
+        assert resolve_ref(param.bind(s.f)) == expected
+    assert _pdeps(s, 'f') == expected
+
+
+class _ForwardingProxy:
+    reads = 0
+
+    def __init__(self, target):
+        self.target = target
+
+    def __getattr__(self, key):
+        type(self).reads += 1
+        return getattr(self.target, key)
+
+
+def test_dependencies_spec_does_not_forward_to_proxy():
+    child = _RefChild()
+    child.ref = _ForwardingProxy(_RaisingDinfo())
+    s = _RefOwner(child=child)
+    assert _snapshot(s.via_ref) == []
+    assert _ForwardingProxy.reads == 0
+    assert _RaisingDinfo.reads == 0
+
+
+def test_dependencies_spec_does_not_run_transforms_on_leaf():
+    calls = []
+
+    class Leaf:
+        pass
+
+    def transform(obj):
+        if isinstance(obj, Leaf):
+            calls.append(obj)
+        return obj
+
+    child = _RefChild()
+    child.ref = Leaf()
+    s = _RefOwner(child=child)
+    param.parameterized._reference_transforms.append(transform)
+    try:
+        with pytest.raises(AttributeError, match="neither a parameter nor a reference"):
+            _snapshot(s.via_ref)
+    finally:
+        param.parameterized._reference_transforms.remove(transform)
+    assert calls == []
+
+
+def test_dependencies_spec_rx_leaf():
+    child = _RefChild()
+    child.ref = child.param.value.rx() + 1
+    s = _RefOwner(child=child)
+    assert _snapshot(s.via_ref) == [child.param.value]
+
+
+class _NamedBox(t.NamedTuple):
+    item: _ReplaceChild
+
+
+def test_resolve_ref_spec_through_named_tuple():
+    item = _ReplaceChild()
+    s = _BoxOwner(box=_NamedBox(item))
+    assert resolve_ref(param.bind(s.deep)) == [item.param.value]
+    assert _pdeps(s, 'deep') == [item.param.value]
+    snapshot = _snapshot(s.deep)
+    assert snapshot == [item.param.value]
+    assert snapshot[0] is item.param.value
+
+
+class _ClsOutputOwner(param.Parameterized):
+    value = param.Integer(1)
+
+    @classmethod
+    @param.output(param.Integer)
+    def output(cls):
+        return 1
+
+    @classmethod
+    @param.depends()
+    def nothing(cls):
+        return 1
+
+    @param.depends('output')
+    def f(self):
+        return 1
+
+    @param.depends('nothing')
+    def g(self):
+        return 1
+
+
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_resolve_ref_spec_output_only_classmethod_depends_on_all_params(snapshot):
+    s = _ClsOutputOwner()
+    expected = [_ClsOutputOwner.param.name, _ClsOutputOwner.param.value]
+    if snapshot:
+        assert _snapshot(s.f) == expected
+        assert _snapshot(s.g) == []
+    else:
+        assert resolve_ref(param.bind(s.f)) == expected
+        assert resolve_ref(param.bind(s.g)) == []
+    assert [p.name for p in _pdeps(s, 'f')] == ['name', 'value']
+
+
+_FLAT_PARITY_CASES = [
+    *((_spec_owner, name) for name in (
+        'what', 'subparams', 'dotted', 'base', 'method_spec', 'ordered',
+        'mixed', 'missing_sub', 'undecorated', 'class_sub',
+    )),
+    *((lambda: _ReplaceOwner(child=_ReplaceChild()), name) for name in ('via_method', 'via_qualifier')),
+    # Not 'via_classmethod': method_dependencies binds a classmethod leaf to
+    # the instance, while resolving the classmethod reports its class.
+    (lambda: _RefOwner(child=_RefChild()), 'via_ref'),
+]
+
+
+@pytest.mark.parametrize('make, name', _FLAT_PARITY_CASES, ids=[name for _, name in _FLAT_PARITY_CASES])
+def test_resolve_ref_spec_flat_values_agree(make, name):
+    # flat=False is what bind, depends, rx and watch_ref subscribe to.
+    s = make()
+    for ref in (getattr(s, name), param.bind(getattr(s, name))):
+        flat = resolve_ref(ref)
+        direct = resolve_ref(ref, flat=False)
+        assert all(isinstance(p, param.Parameter) for p in direct)
+        assert {id(p) for p in flat} == {id(p) for p in direct}
+        assert {id(p) for p in flat} == {id(p) for p in _snapshot(getattr(s, name))}
+
+
+class _ClassProxy:
+    reads = 0
+
+    def __init__(self, target):
+        self.target = target
+
+    @property
+    def __class__(self):
+        type(self).reads += 1
+        raise RuntimeError('proxy forced')
+
+    def __getattr__(self, key):
+        type(self).reads += 1
+        return getattr(self.target, key)
+
+
+class _ProxyHolder(param.Parameterized):
+    value = param.Integer(0)
+
+
+class _ProxyOwner(param.Parameterized):
+    child = param.ClassSelector(class_=_ProxyHolder)
+
+    @param.depends('child.ref')
+    def leaf(self):
+        return 1
+
+    @param.depends('child.ref.value')
+    def through(self):
+        return 1
+
+
+@pytest.mark.parametrize('name', ['leaf', 'through'])
+def test_dependencies_spec_does_not_read_proxy_class(name):
+    child = _ProxyHolder()
+    child.ref = _ClassProxy(_ProxyHolder())
+    s = _ProxyOwner(child=child)
+    _ClassProxy.reads = 0
+    bound = param.bind(getattr(s, name))
+    assert _ClassProxy.reads == 0
+    if name == 'leaf':
+        assert bound.rx.dependencies == ()
+    else:
+        with pytest.raises(ValueError, match="'child.ref' is not a Parameterized"):
+            bound.rx.dependencies
+    assert _ClassProxy.reads == 0
+
+
+class _StoredSource(param.Parameterized):
+    value = param.Integer(0)
+
+    @param.depends('value')
+    def calc(self):
+        return self.value
+
+
+class _StoredOwner(param.Parameterized):
+    child = param.ClassSelector(class_=_StoredSource)
+
+    def source(self):
+        return 1
+
+    @param.depends('source')
+    def g(self):
+        return 1
+
+    @param.depends('child.stored')
+    def dotted(self):
+        return 1
+
+
+@pytest.mark.parametrize('kind', ['parameter', 'method'])
+def test_resolve_ref_spec_stored_reference(kind):
+    src = _StoredSource()
+    stored = src.param.value if kind == 'parameter' else src.calc
+    s = _StoredOwner(child=_StoredSource())
+    s.source = stored
+    s.child.stored = stored
+    for fn in (s.g, s.dotted):
+        live = resolve_ref(param.bind(fn))
+        snapshot = _snapshot(fn)
+        assert len(live) == len(snapshot) == 1
+        assert live[0] is snapshot[0] is src.param.value

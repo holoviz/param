@@ -808,7 +808,7 @@ def _remove_watchers(watchers: Iterable[Watcher]) -> None:
         for w, what in zip(watchers, whats)
     ]
     groups: dict[int, tuple[list[Watcher], list[Watcher]]] = {}
-    custom = []
+    custom: list[tuple[Watcher, str, t.Any]] = []
     for watcher, what, params in zip(watchers, whats, resolved):
         with _registry_lock(watcher.inst, what):
             lists = _watcher_lists(watcher.inst, params, what, True)

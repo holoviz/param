@@ -160,3 +160,24 @@ def _resolve_dep(reference, arg, snapshot=False) -> list[Parameter]:
             raise ValueError(msg)
         return _pm._resolve_spec_ref(owner, arg, snapshot)
     return _pm._resolve_refs(arg, False, snapshot)
+
+
+def _resolve_class_dep(reference, arg) -> list[Parameter]:
+    """
+    Resolve a dependency of a method owned by a class. Such specs are
+    resolved strictly, since a class cannot watch metadata or sub-objects
+    that are missing now or replaced later.
+    """
+    if isinstance(arg, str):
+        owner = _pm.get_method_owner(reference)
+        if arg in owner.param:
+            arg = owner.param[arg]
+        elif '.' in arg:
+            *path, last = arg.split('.')
+            arg = owner
+            for attr in path:
+                arg = getattr(arg, attr)
+            arg = arg.param[last]
+        else:
+            arg = getattr(owner, arg)
+    return _pm.resolve_ref(arg)

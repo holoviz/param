@@ -442,8 +442,13 @@ def _instance_value(obj: t.Any, name: str) -> t.Any:
     """Return the value stored for ``name`` in the instance dictionary of ``obj``."""
     if _is_type(obj):
         return _MISSING
+    # Only the built-in instance dictionary descriptor is read, never a
+    # property or __getattr__ that a proxy may define for __dict__.
+    descriptor = inspect.getattr_static(obj, '__dict__', _MISSING)
+    if type(descriptor) is not types.GetSetDescriptorType:
+        return _MISSING
     try:
-        storage = object.__getattribute__(obj, '__dict__')
+        storage = descriptor.__get__(obj, type(obj))
     except AttributeError:
         return _MISSING
     return dict.get(storage, name, _MISSING) if type(storage) is dict else _MISSING
@@ -5327,8 +5332,20 @@ class Parameters:
             attr_obj = getattr(src, attr)
             if isinstance(attr_obj, Parameterized):
                 return [], []
+            elif isinstance(attr_obj, Parameter):
+                # A Parameter stored as a plain attribute is its own dependency.
+                p_inst = attr_obj.owner if isinstance(attr_obj.owner, Parameterized) else None
+                info = PInfo(
+                    inst=p_inst, cls=attr_obj.owner if p_inst is None else type(p_inst),
+                    name=attr_obj.name, pobj=attr_obj, what=what
+                )
             elif isinstance(attr_obj, (FunctionType, MethodType)):
-                info = MInfo(inst=inst, cls=cls, name=attr, method=attr_obj)
+                method_owner = getattr(attr_obj, '__self__', None)
+                if isinstance(method_owner, Parameterized):
+                    # A bound method stored on src depends on its own object.
+                    info = MInfo(inst=method_owner, cls=type(method_owner), name=attr_obj.__name__, method=attr_obj)
+                else:
+                    info = MInfo(inst=inst, cls=cls, name=attr, method=attr_obj)
             else:
                 raise AttributeError(f"Attribute {attr!r} could not be resolved on {src}.")
         elif getattr(src, "abstract", None):

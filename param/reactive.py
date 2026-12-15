@@ -110,7 +110,7 @@ from itertools import chain, count
 from functools import cached_property, partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
-from ._refs import _LiveDependencyInfo, _bump_ref_epoch, _resolve_dep
+from ._refs import _LiveDependencyInfo, _bump_ref_epoch, _resolve_class_dep, _resolve_dep
 from .depends import depends, _depends_impl
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
@@ -5197,7 +5197,11 @@ def _dependency_inputs(value: t.Any) -> Iterator[Parameter | rx]:
     elif (owner := get_method_owner(ref)) is not None and isinstance(owner, Parameterized):
         yield from (dep.pobj for dep in owner.param._method_dependencies(ref.__name__))
     elif not isinstance(info, _LiveDependencyInfo):
-        yield from resolve_ref(ref)
+        if isinstance(owner, type) and issubclass(owner, Parameterized):
+            deps = chain(info.get('dependencies', ()), info.get('kw', {}).values())
+            yield from (p for arg in deps for p in _resolve_class_dep(ref, arg))
+        else:
+            yield from resolve_ref(ref)
     elif isinstance(info.refs, _RxRefs):
         yield info.refs.raw['__node']
     else:

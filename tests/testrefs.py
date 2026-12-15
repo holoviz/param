@@ -1414,6 +1414,77 @@ def test_resolve_ref_spec_output_only_classmethod_depends_on_all_params(snapshot
     assert [p.name for p in _pdeps(s, 'f')] == ['name', 'value']
 
 
+def test_resolve_ref_spec_stored_reference_direct_owner():
+    for kind in ('parameter', 'method'):
+        src = _StoredSource()
+        stored = src.param.value if kind == 'parameter' else src.calc
+        s = _StoredOwner(child=_StoredSource())
+        s.child.stored = stored
+        for flat in (True, False):
+            deps = resolve_ref(s.dotted, flat=flat)
+            assert deps == [src.param.value]
+        seen = []
+        watchers = param.parameterized.watch_ref(s.dotted, seen.append)
+        s.child.value += 1
+        assert not seen
+        src.value += 1
+        assert len(seen) == 1
+        for watcher in watchers:
+            watcher.remove()
+
+
+class _BoxNoDict:
+    __slots__ = ('item',)
+    reads = 0
+
+    @property
+    def __dict__(self):
+        type(self).reads += 1
+        raise RuntimeError('proxy forced')
+
+
+class _SlotBoxOwner(param.Parameterized):
+    box = param.Parameter()
+
+    @param.depends('box.item.value')
+    def f(self):
+        return 1
+
+
+def test_dependencies_spec_does_not_read_proxy_dict():
+    child = _ProxyHolder()
+    box = _BoxNoDict()
+    box.item = child
+    s = _SlotBoxOwner(box=box)
+    _BoxNoDict.reads = 0
+    assert param.bind(s.f).rx.dependencies == (child.param.value,)
+    assert _BoxNoDict.reads == 0
+
+
+class _ClassMetaOwner(param.Parameterized):
+    x = param.Integer(0)
+    child = param.ClassSelector(class_=param.Parameterized, default=None, allow_None=True)
+
+    @classmethod
+    @param.depends('x:constant')
+    def meta(cls):
+        return cls.param.x.constant
+
+    @classmethod
+    @param.depends('child.x')
+    def via_child(cls):
+        return 1
+
+
+@pytest.mark.parametrize('name, error', [('meta', AttributeError), ('via_child', AttributeError)])
+def test_watch_classmethod_specs_raise(name, error):
+    method = getattr(_ClassMetaOwner, name)
+    with pytest.raises(error):
+        param.parameterized.watch_ref(method, lambda *e: None)
+    with pytest.raises(error):
+        param.bind(lambda v: v, method, watch=True)
+
+
 _FLAT_PARITY_CASES = [
     *((_spec_owner, name) for name in (
         'what', 'subparams', 'dotted', 'base', 'method_spec', 'ordered',

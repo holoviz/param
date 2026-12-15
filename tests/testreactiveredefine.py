@@ -1,6 +1,8 @@
 import asyncio
 import contextvars
+import functools
 import gc
+import operator
 import threading
 import weakref
 
@@ -1229,12 +1231,24 @@ class CallableObject:
         return old + 1
 
 
-@pytest.mark.parametrize('value', [dict, Increment.instance(), CallableObject()], ids=['class', 'parameterized_function', 'callable_object'])
+@pytest.mark.parametrize(
+    'value',
+    [dict, Increment.instance(), CallableObject(), operator.neg, functools.partial(operator.add, 2)],
+    ids=['class', 'parameterized_function', 'callable_object', 'builtin', 'partial'],
+)
 def test_redefine_with_non_function_callable_is_a_value(value):
     r = rx(0)
     out = r.rx.pipe(lambda v: v)
     r.rx.redefine(value)
     assert out.rx.value is value
+
+
+def test_redefine_with_wrapped_partial_is_a_transform():
+    r = rx(1)
+    out = r * 2
+    add_two = functools.partial(operator.add, 2)
+    r.rx.redefine(lambda old: old.rx.pipe(add_two))
+    assert out.rx.value == 6
 
 
 def test_redefine_with_bound_method_is_a_transform():
@@ -1264,7 +1278,7 @@ def test_redefine_notifies_with_the_same_event_as_overrides():
 def test_set_value_on_redefined_root_explains_redefine():
     r = rx(1)
     r.rx.redefine(rx(5))
-    with pytest.raises(AttributeError, match='was redefined'):
+    with pytest.raises(AttributeError, match=r'was redefined.*call `\.rx\.redefine\(\.\.\.\)` again'):
         r.rx.value = 3
 
 

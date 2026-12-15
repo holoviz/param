@@ -1462,12 +1462,16 @@ class reactive_ops:
         previous one, only :meth:`on_redefine` listeners are notified.
 
         ``new`` may be an expression, any other reference (a ``Parameter``, a
-        bound function, a widget) or a plain value. It may also be a function,
-        lambda or bound method, called with a copy of the current definition
-        detached from the node, that returns the new definition; this wraps
-        the existing computation without creating a cycle. Any other callable,
-        such as a class, a ``ParameterizedFunction`` or an object defining
-        ``__call__``, becomes the new value like any other object:
+        bound function, a widget) or a plain value. It may also be a plain
+        Python function, lambda or method, called with a copy of the current
+        definition detached from the node, that returns the new definition;
+        this wraps the existing computation without creating a cycle.
+        Functions returned by :func:`bind` or decorated with :func:`depends`
+        are references, not transforms. Any other callable, such as a class,
+        a builtin like ``operator.neg``, a ``functools.partial``, a
+        ``ParameterizedFunction`` or an object defining ``__call__``, becomes
+        the new value like any other object; to apply one as a transform,
+        wrap it as ``lambda old: old.rx.pipe(f)``:
 
         >>> import param
         >>> a, b = param.rx(1), param.rx(10)
@@ -1482,16 +1486,16 @@ class reactive_ops:
         >>> out.rx.value
         1400
 
-        A redefined root no longer wraps a value, so set the value on the
-        expression it was redefined as instead. Consumers outside param that
+        A redefined root no longer wraps a value and cannot be set; update
+        the sources of the new definition or call ``redefine`` again. Consumers outside param that
         watch the flattened :attr:`dependencies` should re-resolve them from
         :meth:`on_redefine`.
 
         Parameters
         ----------
         new : rx, reference, value or callable
-            The new definition, or a function, lambda or bound method
-            returning it from the detached current definition.
+            The new definition, or a plain Python function, lambda or
+            method returning it from the detached current definition.
         dispose : bool, optional
             Whether to dispose of old inputs nothing else reads anymore, as
             :meth:`dispose` would, instead of leaving them to be collected.
@@ -2242,9 +2246,9 @@ class reactive_ops:
         elif self._reactive._root is not self._reactive:
             if self._reactive._was_redefined:
                 raise AttributeError(
-                    "The value of this expression cannot be set because it was "
-                    "redefined with `.rx.redefine`; set the value on the "
-                    "expression it was redefined as instead."
+                    "This expression was redefined with `.rx.redefine`, so its "
+                    "value cannot be set. Update the new definition's sources or "
+                    "call `.rx.redefine(...)` again."
                 )
             raise AttributeError(
                 "The value of a derived expression cannot be set. Ensure you "

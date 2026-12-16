@@ -1261,9 +1261,9 @@ def _instantiated_parameter(parameterized: Parameterized, param: Parameter):
         params = parameterized._param__private.params
         instance_param = params.get(key)
         if instance_param is None:
-            # setdefault so that concurrent first accesses share one copy.
+            # Concurrent first accesses must return the same copy.
             instance_param = params.setdefault(key, _instantiate_param_obj(param, parameterized))
-        param = instance_param
+        return instance_param
 
     return param
 
@@ -2608,7 +2608,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             return
         private = owner._param__private
         if isinstance(private, _ClassPrivate):
-            private.init_cache = None
+            private.init_cache = _InitCache()
 
     def __getattr__(self, key: str) -> t.Any:
         # Binding sets name, owner and Composite.objtype. Like watchers,
@@ -3438,11 +3438,12 @@ class Parameters:
         defined as parameters.
         """
         self = self_.self
+        cache = self_.cls._param__private.init_cache
         objects = self_._cls_parameters
-        params_to_deepcopy, params_to_ref, _ = _init_cache(self_.cls)
+        params_to_deepcopy, params_to_ref, factories = cache.get(objects)
 
         if not params and not params_to_deepcopy and not params_to_ref:
-            return {}, {}, set()
+            return {}, {}, set(), factories
 
         for p in params_to_deepcopy:
             self_._instantiate_param(p)
@@ -3499,7 +3500,7 @@ class Parameters:
                     scheduled.add(name)
             if not is_async and not (resolved is Undefined or resolved is Skip):
                 setattr(self, name, resolved)
-        return refs, deps, scheduled
+        return refs, deps, scheduled, factories
 
     def _setup_refs(self_, refs: Mapping[str, Iterable[t.Any]]):
         if self_.self is None:
@@ -3934,8 +3935,9 @@ class Parameters:
         cls = self_.cls
         type.__setattr__(cls, param_name, param_obj)
         ParameterizedMetaclass._initialize_parameter(cls, param_name, param_obj)
-        # delete cached params()
-        cls._param__private.params.clear()
+        private = cls._param__private
+        private.params = {}
+        private.init_cache = _InitCache()
 
     # Bothmethods
 
@@ -4092,12 +4094,6 @@ class Parameters:
                 if isinstance(val, Parameter):
                     paramdict[name] = val
 
-        # We only want the cache to be visible to the cls on which
-        # params() is called, so we mangle the name ourselves at
-        # runtime (if we were to mangle it now, it would be
-        # _Parameterized.__params for all classes).
-        # cls._param__private.params[f'_{cls.__name__}__params'] = paramdict
-        private.init_cache = _build_init_cache(paramdict)
         private.params = paramdict
         return paramdict
 
@@ -5981,7 +5977,7 @@ class ParameterizedMetaclass(type):
                     private = cls._param__private
                     if private.params.get(attribute_name) is inherited:
                         private.params[attribute_name] = parameter
-                        private.init_cache = None
+                        private.init_cache = _InitCache()
             mcs.__dict__[attribute_name].__set__(None,value)
 
         else:
@@ -6531,40 +6527,42 @@ def _parameterized_repr_html(p, open):
         '  </table>\n </div>\n</details>\n'
     )
 
-_InitCache = tuple[
+
+_InitSnapshot = tuple[
     tuple[Parameter, ...], tuple[Parameter, ...], tuple[tuple[str, Parameter], ...]
 ]
 
 
-def _build_init_cache(pdict: dict[str, Parameter]) -> _InitCache:
-    to_deepcopy = []
-    to_ref = []
-    with_default_factory = []
-    for pname, pobj in pdict.items():
-        if pname == 'name':
-            continue
-        if pobj.default_factory is not None:
-            with_default_factory.append((pname, pobj))
-        elif pobj.instantiate:
-            to_deepcopy.append(pobj)
-        elif pobj.constant:
-            to_ref.append(pobj)
-    return tuple(to_deepcopy), tuple(to_ref), tuple(with_default_factory)
-
-
-def _init_cache(cls: type[Parameterized]) -> _InitCache:
-    """Return the parameters of ``cls`` that `Parameterized.__init__`
-    deep-copies, references and sets from a ``default_factory``.
-
-    Built and published as one tuple, and invalidated by replacing it
-    with None, so that a reader never sees a partially rebuilt or
-    invalidated cache.
+class _InitCache:
+    """Invalidation replaces the cache object, so a concurrent rebuild can
+    only publish its snapshot to the old cache.
     """
-    private = cls._param__private
-    cache = private.init_cache
-    if cache is None:
-        cache = private.init_cache = _build_init_cache(cls.param._cls_parameters)
-    return cache
+
+    __slots__ = ('snapshot',)
+
+    def __init__(self):
+        self.snapshot: _InitSnapshot | None = None
+
+    def get(self, params: dict[str, Parameter]) -> _InitSnapshot:
+        snapshot = self.snapshot
+        if snapshot is not None:
+            return snapshot
+
+        to_deepcopy = []
+        to_ref = []
+        factories = []
+        for name, pobj in params.items():
+            if name == 'name':
+                continue
+            if pobj.default_factory is not None:
+                factories.append((name, pobj))
+            elif pobj.instantiate:
+                to_deepcopy.append(pobj)
+            elif pobj.constant:
+                to_ref.append(pobj)
+        snapshot = tuple(to_deepcopy), tuple(to_ref), tuple(factories)
+        self.snapshot = snapshot
+        return snapshot
 
 
 # _ClassPrivate and _InstancePrivate are the private namespaces of Parameterized
@@ -6581,10 +6579,8 @@ class _ClassPrivate:
         Whether the class has been renamed by a super class
     params: dict
         Dict of parameter_name:parameter.
-    init_cache: tuple | None
-        The parameters `Parameterized.__init__` deep-copies, references and
-        sets from a ``default_factory`` (see `_init_cache`), or None until
-        next needed.
+    init_cache: _InitCache
+        Parameters to copy, reference or initialize with a default factory.
     """
 
     __slots__ = [
@@ -6602,7 +6598,7 @@ class _ClassPrivate:
     disable_instance_params: bool
     renamed: bool
     params: dict[str, Parameter]
-    init_cache: _InitCache | None
+    init_cache: _InitCache
     initialized: bool
     signature: inspect.Signature | None
     explicit_no_refs: list[str]
@@ -6626,17 +6622,20 @@ class _ClassPrivate:
         self.disable_instance_params = disable_instance_params
         self.renamed = renamed
         self.params = {} if params is None else params
-        self.init_cache = None
+        self.init_cache = _InitCache()
         self.initialized = False
         self.signature = None
         self.explicit_no_refs = [] if explicit_no_refs is None else explicit_no_refs
 
     def __getstate__(self):
-        return {slot: getattr(self, slot) for slot in self.__slots__}
+        return {slot: getattr(self, slot) for slot in self.__slots__ if slot != 'init_cache'}
 
     def __setstate__(self, state):
+        # Rebuild from the parameters, including for pickles with three separate caches.
         for k, v in state.items():
-            setattr(self, k, v)
+            if k in self.__slots__:
+                setattr(self, k, v)
+        self.init_cache = _InitCache()
 
 
 class _InstancePrivate:
@@ -6959,14 +6958,11 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         # has overridden the default of the `name` Parameter.
         if param_ns.name.default == self.__class__.__name__:
             param_ns._generate_name()
-        refs, deps, scheduled = param_ns._setup_params(**params)
+        refs, deps, scheduled, params_with_default_factory = param_ns._setup_params(**params)
         object_count += 1
 
         self._param__private.initialized = True
 
-        # Find parameters with default_factory through the class
-        # parameters to avoid making a copy.
-        params_with_default_factory = _init_cache(type(self))[2]
         # Set from default_factory once initialized so instance parameters
         # are copied.
         if params_with_default_factory:

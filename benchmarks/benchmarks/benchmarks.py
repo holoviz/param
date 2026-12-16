@@ -720,12 +720,28 @@ class ParameterizedFirstSetValueSuite:
         p.x = 2.0
 
 
+class ParameterBoundSlotSuite:
+
+    def __init__(self):
+        class Parent(param.Parameterized):
+            x = param.Number(1.0, bounds=(0, 10))
+
+        self.parent = Parent
+        self.p = Parent.param.x
+
+    def time_slot_reads(self):
+        p = self.p
+        p.owner
+        p.name
+        p.precedence
+        p.default
+
+    def time_subclass_creation(self):
+        class Child(self.parent):
+            x = param.Number(step=0.5)
+
+
 class ParameterUnboundSlotSuite:
-    """
-    Slot access on an unbound Parameter, where a slot still holding
-    ``Undefined`` falls back to ``_slot_defaults`` in
-    ``Parameter.__getattribute__``.
-    """
 
     def setup(self):
         self.p = param.Number(default=1.0)
@@ -737,3 +753,218 @@ class ParameterUnboundSlotSuite:
     def time_concrete_slot(self):
         # Explicitly passed to the constructor, so no fallback.
         self.p.default
+
+
+class DependencyInfoSuite:
+
+    def setup(self):
+        class Source(param.Parameterized):
+            value = param.Number(1)
+
+        self.value = Source().param.value
+        self.bound = param.bind(abs, self.value)
+        self.nested = param.bind(abs, self.bound)
+        self.deep = param.bind(abs, self.nested)
+        self.time_resolve_deep()
+        self.time_read_parameter()
+        self.time_read_nested_values()
+
+    def time_bind(self):
+        param.bind(abs, self.value)
+
+    def time_bind_nested(self):
+        param.bind(abs, self.bound)
+
+    def time_rx(self):
+        param.rx(self.value)
+
+    def time_resolve_deep(self):
+        return param.parameterized.resolve_ref(self.deep)
+
+    def time_read_parameter(self):
+        return self.bound._dinfo['kw']['__arg0']
+
+    def time_read_nested_values(self):
+        return tuple(self.nested._dinfo['kw'].values())
+
+
+class RxChainSuite:
+    """Value write on the root of a chain of ``n`` ``rx`` nodes with a watcher on the tail."""
+
+    params = [100, 400, 800]
+    param_names = ['n']
+
+    def setup(self, n):
+        self.root = param.rx(0)
+        node = self.root
+        for _ in range(n):
+            node = node + 1
+        node.rx.watch(lambda value: None)
+        self.i = 0
+
+    def time_root_write(self, n):
+        self.i += 1
+        self.root.rx.value = self.i
+
+
+class RxFanOutSuite:
+    """Value write on a root read by ``n`` ``rx`` nodes, each with a watcher."""
+
+    params = [100, 1000]
+    param_names = ['n']
+
+    def setup(self, n):
+        self.root = param.rx(0)
+        self.children = [self.root + i for i in range(n)]
+        for child in self.children:
+            child.rx.watch(lambda value: None)
+        self.i = 0
+
+    def time_root_write(self, n):
+        self.i += 1
+        self.root.rx.value = self.i
+
+
+class RxAllowRefsFanOutSuite:
+    """Value write on a root read through ``allow_refs`` by ``n`` Parameterized objects."""
+
+    params = [100, 1000]
+    param_names = ['n']
+
+    def setup(self, n):
+        class Source(param.Parameterized):
+            a = param.Integer(0)
+
+        class Consumer(param.Parameterized):
+            value = param.Parameter(allow_refs=True)
+
+        self.source = Source()
+        root = self.source.param.a.rx() + 1
+        self.consumers = [Consumer(value=root + i) for i in range(n)]
+        self.i = 0
+
+    def time_root_write(self, n):
+        self.i += 1
+        self.source.a = self.i
+
+
+class RxRedefineSuite:
+    """
+    Redefine the second node of a chain of ``n`` ``rx`` nodes with a watcher
+    on the tail, alternating between sources with distinct values so every
+    redefine delivers a new value.
+    """
+
+    params = [100, 400, 800]
+    param_names = ['n']
+
+    def setup(self, n):
+        self.sources = [param.rx(0), param.rx(10)]
+        self.head = self.sources[0] + 1
+        node = self.head
+        for _ in range(n):
+            node = node + 1
+        self.calls = []
+        node.rx.watch(self.calls.append)
+        self.tail = node
+        self.i = 0
+
+    def time_redefine(self, n):
+        self.i += 1
+        self.head.rx.redefine(self.sources[self.i % 2])
+
+    def teardown(self, n):
+        assert len(self.calls) == self.i
+
+
+class RxRedefineWatchWideSuite:
+    """Alternate between disjoint sums of 100 roots with n subscribers."""
+
+    params = [100, 1000]
+    param_names = ['n']
+
+    def setup(self, n):
+        def build(offset):
+            total = param.rx(offset)
+            for i in range(1, 100):
+                total = total + param.rx(i + offset)
+            return total
+
+        self.sources = [build(0), build(1)]
+        self.node = self.sources[0] + 0
+        self.calls = 0
+        for _ in range(n):
+            self.node.rx.watch(self.record)
+        self.i = 0
+
+    def record(self, value):
+        self.calls += 1
+
+    def time_redefine(self, n):
+        self.i += 1
+        self.node.rx.redefine(self.sources[self.i % 2])
+
+    def teardown(self, n):
+        assert self.calls == n * self.i
+
+
+class RxComposeSuite:
+    """Compose ``n`` operator nodes on a chain, reading each one as it is added."""
+
+    params = [100, 200]
+    param_names = ['n']
+
+    def setup(self, n):
+        class Source(param.Parameterized):
+            a = param.Integer(1)
+
+        self.source = Source()
+
+    def time_compose_and_read(self, n):
+        node = param.rx(param.bind(lambda a: a, self.source.param.a))
+        nodes = [node]
+        for i in range(n):
+            node = node + nodes[i // 2]
+            nodes.append(node)
+            node.rx.value
+
+
+class RxDiamondSuite:
+    """Build ``depth`` stacked diamonds of function-rooted ``rx`` nodes and read their value and dependencies."""
+
+    params = [10, 16]
+    param_names = ['depth']
+
+    def setup(self, depth):
+        class Source(param.Parameterized):
+            a = param.Integer(1)
+
+        self.source = Source()
+
+    def _build(self, depth):
+        node = param.rx(param.bind(lambda a: a, self.source.param.a))
+        for _ in range(depth):
+            left = param.rx(param.bind(lambda a: a, node))
+            right = param.rx(param.bind(lambda a: a, node))
+            node = param.rx(param.bind(lambda a, b: a + b, left, right))
+        node.rx.value
+        node.rx.dependencies
+        return node
+
+    def time_build_and_read_dependencies(self, depth):
+        self._build(depth)
+
+    def track_build_dependencies_memory(self, depth):
+        import gc
+        import tracemalloc
+
+        gc.collect()
+        tracemalloc.start()
+        try:
+            node = self._build(depth)
+            return tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+            del node
+
+    track_build_dependencies_memory.unit = 'bytes'

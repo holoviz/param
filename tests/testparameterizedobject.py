@@ -9,6 +9,8 @@ import unittest
 import warnings
 import weakref
 
+from concurrent.futures import ThreadPoolExecutor
+
 import param
 import numbergen
 
@@ -1131,38 +1133,34 @@ class TestSharedParameters(unittest.TestCase):
         self.assertTrue(self.p1.param['inst'].default is not self.p2.inst)
 
     def test_shared_parameters_does_not_leak_to_other_thread(self):
-        entered, release = threading.Event(), threading.Event()
+        def make_pair():
+            return TestPO(), TestPO()
 
-        def share():
-            with shared_parameters():
-                entered.set()
-                release.wait(timeout=5)
-
-        thread = threading.Thread(target=contextvars.Context().run, args=(share,))
-        thread.start()
-        entered.wait(timeout=5)
-        p1, p2 = TestPO(), TestPO()
-        release.set()
-        thread.join(timeout=5)
-        self.assertTrue(p1.inst is not p2.inst)
+        with shared_parameters(), ThreadPoolExecutor(1) as pool:
+            p1, p2 = pool.submit(contextvars.copy_context().run, make_pair).result(timeout=5)
+        self.assertIsNot(p1.inst, p2.inst)
 
     def test_shared_parameters_kept_until_own_block_exits(self):
-        entered, exited = threading.Event(), threading.Event()
+        share = shared_parameters()
 
-        def share():
-            with shared_parameters():
-                entered.set()
-            exited.set()
+        def make_shared():
+            with share:
+                return TestPO(), TestPO()
 
+        with share, ThreadPoolExecutor(1) as pool:
+            outer = TestPO()
+            p1, p2 = pool.submit(contextvars.copy_context().run, make_shared).result(timeout=5)
+            self.assertIs(p1.inst, p2.inst)
+            self.assertIsNot(outer.inst, p1.inst)
+            self.assertIs(outer.inst, TestPO().inst)
+
+    def test_copied_context_does_not_keep_shared_parameters_after_exit(self):
         with shared_parameters():
-            p1 = TestPO()
-            thread = threading.Thread(target=contextvars.Context().run, args=(share,))
-            thread.start()
-            entered.wait(timeout=5)
-            exited.wait(timeout=5)
-            thread.join(timeout=5)
-            p2 = TestPO()
-        self.assertTrue(p1.inst is p2.inst)
+            original = TestPO()
+            ctx = contextvars.copy_context()
+        p1, p2 = ctx.run(TestPO), ctx.run(TestPO)
+        self.assertIsNot(original.inst, p1.inst)
+        self.assertIsNot(p1.inst, p2.inst)
 
 
 def test_inheritance_None_is_not_special_cased_default():

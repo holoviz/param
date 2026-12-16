@@ -11,6 +11,8 @@ import unittest
 import warnings
 import weakref
 
+from concurrent.futures import ThreadPoolExecutor
+
 import param
 import pytest
 
@@ -2035,24 +2037,31 @@ def test_changed_comparison_runs_once_per_event(count_changed, what):
 
 class TestEventModeIsolation:
 
-    def test_update_does_not_stop_event_reset_in_other_thread(self):
+    @pytest.mark.parametrize('nested', [False, True])
+    def test_update_does_not_stop_event_reset_in_other_thread(self, nested):
         class P(param.Parameterized):
             e = param.Event(per_instance=False)
+            other = param.Event()
 
         a, b = P(), P()
-        started, release = threading.Event(), threading.Event()
 
-        def block(event):
-            started.set()
-            release.wait(timeout=5)
+        def fire(event):
+            b.e = True
 
-        a.param.watch(block, 'e')
-        thread = threading.Thread(target=a.param.update, kwargs=dict(e=True))
-        thread.start()
-        started.wait(timeout=5)
-        b.e = True
-        release.set()
-        thread.join(timeout=5)
+        def on_update(event):
+            with ThreadPoolExecutor(1) as pool:
+                ctx = contextvars.copy_context()
+                if nested:
+                    pool.submit(ctx.run, b.param.trigger, 'other').result(timeout=5)
+                else:
+                    pool.submit(ctx.run, fire, event).result(timeout=5)
+
+        fired = []
+        b.param.watch(fired.append, 'e')
+        b.param.watch(fire, 'other')
+        a.param.watch(on_update, 'e')
+        a.param.update(e=True)
+        assert [event.new for event in fired] == [True]
         assert b.e is False
 
     def test_event_resets_after_update_raises(self):

@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import gc
 import sys
 import threading
@@ -6,13 +7,14 @@ import time
 import warnings
 import weakref
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import param
 import pytest
 
 from param._utils import ParamFutureWarning
-from param.parameterized import Skip, resolve_ref
+from param.parameterized import Skip, _syncing, resolve_ref
 from param.reactive import bind, rx
 
 
@@ -797,61 +799,40 @@ def test_resolve_ref_recursive_slice():
     assert refs[0] is p.param.string
 
 
-def _in_other_thread(fn):
-    """Start ``fn`` in a new thread with a fresh context and return the thread."""
-    import contextvars
-    thread = threading.Thread(target=contextvars.Context().run, args=(fn,))
-    thread.start()
-    return thread
-
-
 def test_syncing_does_not_leak_to_other_thread():
-    from param.parameterized import _syncing
-
-    class Source(param.Parameterized):
-        x = param.Number(default=0)
-
-    class Target(param.Parameterized):
-        x = param.Number(default=0, allow_refs=True)
-
-    source = Source()
-    target = Target(x=source.param.x)
-    entered, release = threading.Event(), threading.Event()
-
-    def sync():
-        with _syncing(target, ['x']):
-            entered.set()
-            release.wait(timeout=5)
-
-    thread = _in_other_thread(sync)
-    entered.wait(timeout=5)
-    assert target._param__private.syncing == frozenset()
-    target.x = 5
-    release.set()
-    thread.join(timeout=5)
-    assert 'x' not in target._param__private.refs
+    source = Parameters()
+    target = Parameters(string=source.param.string)
+    with _syncing(target, ['string']), ThreadPoolExecutor(1) as pool:
+        ctx = contextvars.copy_context()
+        pool.submit(ctx.run, setattr, target, 'string', 'manual').result(timeout=5)
+    source.string = 'changed'
+    assert target.string == 'manual'
 
 
 def test_syncing_overlapping_threads_restores_empty():
-    from param.parameterized import _syncing
-
-    class P(param.Parameterized):
-        x = param.Number(default=0)
-        y = param.Number(default=0)
-
-    p = P()
+    p = Parameters()
     entered, release = threading.Event(), threading.Event()
 
     def sync():
-        with _syncing(p, ['y']):
+        with _syncing(p, ['dictionary']):
             entered.set()
-            release.wait(timeout=5)
+            assert release.wait(timeout=5)
+            return p._param__private.syncing
 
-    cm = _syncing(p, ['x'])
-    cm.__enter__()
-    thread = _in_other_thread(sync)
-    entered.wait(timeout=5)
-    cm.__exit__(None, None, None)
-    release.set()
-    thread.join(timeout=5)
-    assert p._param__private.syncing == frozenset()
+    with ThreadPoolExecutor(1) as pool:
+        with _syncing(p, ['string']):
+            task = pool.submit(contextvars.copy_context().run, sync)
+            assert entered.wait(timeout=5)
+        release.set()
+        assert task.result(timeout=5) == {'dictionary'}
+    assert not p._param__private.syncing
+
+
+def test_syncing_is_not_serialized():
+    p = Parameters()
+    with _syncing(p, ['string']):
+        state = p._param__private.__getstate__()
+    assert 'syncing' not in state
+    restored = Parameters()
+    restored._param__private.__setstate__(dict(state, syncing={'string'}))
+    assert not restored._param__private.syncing

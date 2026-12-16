@@ -1025,48 +1025,35 @@ def batch() -> Generator[None, None, None]:
             error = flush_error = None
 
 
-# The mode of each Event parameter being updated in this context, keyed
-# by id (see `Event.__set__` and `Parameters._update`).
-_event_modes: contextvars.ContextVar[dict[int, str]] = contextvars.ContextVar(
-    'param_event_modes', default={}
+def _context_value(var: contextvars.ContextVar[tuple[int, _T] | None]) -> _T | None:
+    # Free-threaded Python copies the parent's context into new threads by default.
+    entry = var.get()
+    if entry is not None and entry[0] == threading.get_ident():
+        return entry[1]
+    return None
+
+
+# Event modes by descriptor id, and syncing names by _InstancePrivate id.
+_event_modes: contextvars.ContextVar[tuple[int, dict[int, str]] | None] = contextvars.ContextVar(
+    'param_event_modes', default=None
 )
-
-
+_syncing_params: contextvars.ContextVar[tuple[int, dict[int, frozenset[str]]] | None] = contextvars.ContextVar(
+    'param_syncing', default=None
+)
 _NOT_SYNCING: frozenset[str] = frozenset()
-
-
-class _SyncingParams(dict):
-    """The names of the parameters being synced on each object (see
-    `_syncing`), by id of its `_InstancePrivate`, owned and only ever
-    accessed by the thread `owner`.
-    """
-
-    __slots__ = ('owner',)
-
-    def __init__(self, owner: int | None):
-        super().__init__()
-        self.owner = owner
-
-
-# Mutated in place rather than replaced, like `_watch_states`, and for the
-# same reasons: setting a ContextVar on every reference update is slow,
-# the owner check keeps a thread that inherited the context out, and an
-# entry only exists while the `_syncing` block that made it is open.
-_syncing_params: contextvars.ContextVar[_SyncingParams] = contextvars.ContextVar(
-    'param_syncing', default=_SyncingParams(None)
-)
 
 
 @contextmanager
 def _syncing(parameterized, parameters):
-    states = _syncing_params.get()
-    ident = threading.get_ident()
-    if states.owner != ident:
-        states = _SyncingParams(ident)
-        _syncing_params.set(states)
+    # Reuse the mapping to avoid a ContextVar.set on every reference update.
+    states = _context_value(_syncing_params)
+    if states is None:
+        states = {}
+        _syncing_params.set((threading.get_ident(), states))
     key = id(parameterized._param__private)
     old = states.get(key)
-    states[key] = frozenset(parameters) if old is None else old | frozenset(parameters)
+    names = frozenset(parameters)
+    states[key] = names if old is None else old | names
     try:
         yield
     finally:
@@ -3067,6 +3054,18 @@ class String(Parameter[_T]):
         self._validate_regex(val, self.regex)
 
 
+class _SharedDefaults:
+    token: contextvars.Token[tuple[int, _SharedDefaults] | None]
+
+    def __init__(self):
+        self.cache: dict[tuple[str, str], t.Any] | None = {}
+
+
+_shared_defaults: contextvars.ContextVar[tuple[int, _SharedDefaults] | None] = contextvars.ContextVar(
+    'param_shared_parameters', default=None
+)
+
+
 class shared_parameters:
     """
     Context manager to share parameter instances when creating
@@ -3081,17 +3080,18 @@ class shared_parameters:
     See https://param.holoviz.org/user_guide/Parameters.html#instantiating-with-shared-parameters
     """
 
-    # The cache of shared default values while a block is open in this
-    # context, or None.
-    _shared_cache: contextvars.ContextVar[dict[tuple[str, str], t.Any] | None] = contextvars.ContextVar(
-        'param_shared_parameters', default=None
-    )
-
     def __enter__(self):
-        self._token = self._shared_cache.set({})
+        # Keep the token with the block, since the manager itself may be shared.
+        defaults = _SharedDefaults()
+        defaults.token = _shared_defaults.set((threading.get_ident(), defaults))
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._shared_cache.reset(self._token)
+        defaults = _context_value(_shared_defaults)
+        assert defaults is not None
+        # A copied context may outlive the block.
+        defaults.cache = None
+        _shared_defaults.reset(defaults.token)
+        del defaults.token
 
 
 def as_uninitialized(fn):
@@ -3772,7 +3772,8 @@ class Parameters:
 
         dict_ = dict_ or self._param__private.values
         key = key or t.cast("str", param_obj.name)
-        shared_cache = shared_parameters._shared_cache.get()
+        defaults = _context_value(_shared_defaults)
+        shared_cache = defaults.cache if defaults is not None else None
         if shared_cache is not None:
             param_key = (str(type(self)), t.cast("str", param_obj.name))
             if param_key in shared_cache:
@@ -4090,12 +4091,14 @@ class Parameters:
         ]
 
         modes: dict[int, str] = {}
+        modes_token = None
         if trigger_params:
-            # Emptied on exit, so a context copied in the meantime does
-            # not keep the modes.
-            modes.update(_event_modes.get())
-            modes.update({id(self_[tp]): 'set' for tp in trigger_params})
-            modes_token = _event_modes.set(modes)
+            outer_modes = _context_value(_event_modes)
+            if outer_modes:
+                modes.update(outer_modes)
+            for tp in trigger_params:
+                modes[id(self_[tp])] = 'set'
+            modes_token = _event_modes.set((threading.get_ident(), modes))
         try:
             # Only the values being replaced are needed, so avoid computing
             # values() for every parameter.
@@ -4124,7 +4127,8 @@ class Parameters:
                 modes[id(p)] = 'reset'
                 setattr(self_or_cls, tp, p._autotrigger_reset_value)
         finally:
-            if trigger_params:
+            if modes_token is not None:
+                # A watcher may have copied the context before the reset.
                 modes.clear()
                 _event_modes.reset(modes_token)
         return restore
@@ -6791,8 +6795,8 @@ class _InstancePrivate:
     @property
     def syncing(self) -> frozenset[str]:
         """Names of the parameters being synced in this thread (see `_syncing`)."""
-        states = _syncing_params.get()
-        if states and states.owner == threading.get_ident():
+        states = _context_value(_syncing_params)
+        if states is not None:
             return states.get(id(self), _NOT_SYNCING)
         return _NOT_SYNCING
 

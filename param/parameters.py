@@ -38,7 +38,7 @@ from os import PathLike
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
     String, Undefined, UndefinedType, get_logger, instance_descriptor, _dt_types,
-    _int_types, _event_modes
+    _int_types, _context_value, _event_modes
 )
 from ._utils import (
     ParamDeprecationWarning as _ParamDeprecationWarning,
@@ -1495,12 +1495,8 @@ class Event(Boolean):
         # 'reset' applies the reset from True to False without
         # triggering watched callbacks
 
-        # This mode is one of the few places where a specific parameter
-        # has a special behavior that is relied upon by the core
-        # functionality implemented in parameterized.py. Specifically,
-        # the ``update`` method temporarily overrides it, for the current
-        # context only (see `_event_modes`), in order to disable resetting
-        # back to False while triggered callbacks are executing
+        # Parameters.update defers the reset until its watchers have run.
+        # The override must not change the mode of a shared descriptor.
         super().__init__(default=default,**params)
 
     def _reset_event(self, obj, val):
@@ -1513,7 +1509,8 @@ class Event(Boolean):
 
     @instance_descriptor
     def __set__(self, obj, val):
-        mode = _event_modes.get().get(id(self), self._mode)
+        modes = _context_value(_event_modes)
+        mode = self._mode if modes is None else modes.get(id(self), self._mode)
         if mode in ['set-reset', 'set']:
             super().__set__(obj, val)
         if mode in ['set-reset', 'reset']:

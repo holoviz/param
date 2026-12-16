@@ -1,5 +1,6 @@
 """Unit test for Parameterized."""
 import abc
+import asyncio
 import contextvars
 import inspect
 import re
@@ -8,6 +9,8 @@ import threading
 import unittest
 import warnings
 import weakref
+
+from concurrent.futures import ThreadPoolExecutor
 
 import param
 import numbergen
@@ -341,6 +344,8 @@ class TestParameterized(unittest.TestCase):
             testpo.const = 2
             assert testpo.param['const'].constant
             assert TestPO.param['const'].constant
+            with pytest.raises(TypeError, match="Read-only parameter 'ro'"):
+                testpo.ro = 'changed'
         assert testpo.const == 2
 
     def test_edit_constant_does_not_leak_to_other_instance(self):
@@ -355,19 +360,14 @@ class TestParameterized(unittest.TestCase):
 
     def test_edit_constant_does_not_leak_to_other_thread(self):
         testpo = TestPO()
-        initial = testpo.const
-        errors = []
-        def set_const():
-            try:
-                testpo.const = 5
-            except TypeError as e:
-                errors.append(e)
-        with edit_constant(testpo):
-            thread = threading.Thread(target=contextvars.Context().run, args=(set_const,))
-            thread.start()
-            thread.join()
-        assert len(errors) == 1
-        assert testpo.const == initial
+        with edit_constant(testpo), ThreadPoolExecutor(max_workers=1) as pool:
+            # Free-threaded builds inherit the context by default.
+            ctx = contextvars.copy_context()
+            future = pool.submit(ctx.run, setattr, testpo, 'const', 5)
+            with pytest.raises(TypeError, match="Constant parameter 'const'"):
+                future.result()
+            testpo.const = 6
+        assert testpo.const == 6
 
     def test_edit_constant_exit_out_of_order(self):
         a, b = TestPO(), TestPO()
@@ -401,21 +401,36 @@ class TestParameterized(unittest.TestCase):
             ctx.run(setattr, testpo, 'const', 2)
 
     def test_edit_constant_does_not_invalidate_init_cache(self):
+        invalidated = []
+
+        class TrackedInteger(param.Integer):
+            def _invalidate_init_cache(self):
+                invalidated.append(self)
+                super()._invalidate_init_cache()
+
         class P(param.Parameterized):
-            c = param.Integer(0, constant=True)
-            l = param.List([], instantiate=True)
+            c = TrackedInteger(0, constant=True)
+            items = param.List()
 
         p = P()
-        invalidated = []
-        original = param.Parameter._invalidate_init_cache
-        param.Parameter._invalidate_init_cache = lambda self: invalidated.append(self)
-        try:
-            with edit_constant(p):
-                p.c = 1
-                assert P().l is not P.l
-        finally:
-            param.Parameter._invalidate_init_cache = original
+        invalidated.clear()
+        with edit_constant(p):
+            p.c = 1
+            assert P().items is not P.items
         assert invalidated == []
+
+    def test_edit_constant_batched_ref_preserves_constant_metadata(self):
+        class P(param.Parameterized):
+            value = param.Integer(constant=True, allow_refs=True)
+
+        source = param.rx(1)
+        p = P(value=source + 1)
+        changes = []
+        p.param.watch(changes.append, 'value', what='constant')
+        with param.batch():
+            source.rx.value = 2
+        assert p.value == 3
+        assert changes == []
 
     def test_edit_constant_does_not_mutate_cls_value_if_not_constant(self):
         # Regression https://github.com/holoviz/param/issues/1100
@@ -1056,6 +1071,19 @@ class TestParameterized(unittest.TestCase):
         assert p.const.name == 'FOO2'
         assert p.ro_i.name.startswith('ParamClass0')
         assert p.const_i.name == 'FOO2'
+
+
+async def test_edit_constant_does_not_leak_to_child_task():
+    p = TestPO()
+
+    async def set_const():
+        p.const = 5
+
+    with edit_constant(p):
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            await asyncio.create_task(set_const())
+        p.const = 6
+    assert p.const == 6
 
 
 class some_fn(param.ParameterizedFunction):

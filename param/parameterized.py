@@ -1818,6 +1818,12 @@ class _RxWatcher(Watcher):
     """A node subscription, queued on the writing owner like a source watcher."""
 
     def remove(self) -> None:
+        # Subscriber cleanup can itself unwatch, so never take the
+        # subscriber lock while holding the watcher swap lock.
+        pending = getattr(_thread_state, 'watcher_swaps', None)
+        if pending is not None:
+            pending.append(partial(self.inst._update_subscribers, self, False))
+            return
         self.inst._update_subscribers(self, False)
 
 
@@ -5149,7 +5155,7 @@ class Parameters:
         # Apply its change after the swap rather than reentering the lock.
         pending = getattr(_thread_state, 'watcher_swaps', None)
         if pending is not None:
-            pending.append((self_, action, watcher, what))
+            pending.append(partial(self_._register_watcher, action, watcher, what))
             return
 
         parameter_names = watcher.parameter_names
@@ -5191,8 +5197,8 @@ class Parameters:
                             param_watchers[what] = watchers
                 finally:
                     del _thread_state.watcher_swaps
-                for obj_param, *args in pending:
-                    obj_param._register_watcher(*args)
+                for callback in pending:
+                    callback()
                 if swapped:
                     break
 

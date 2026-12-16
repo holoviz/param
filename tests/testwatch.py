@@ -2009,13 +2009,25 @@ def _run_concurrently(fn, n_threads=8):
 class TestConcurrentWatcherRegistration:
 
     def test_unwatch_from_finalizer_during_swap_does_not_deadlock(self, monkeypatch):
+        """Finalizers can remove both parameter and rx watchers during a swap."""
         class P(param.Parameterized):
             x = param.Number(0)
 
         p = P()
         dead = p.param.watch(lambda event: None, 'x')
+        source = param.rx(0)
+        subscription = source._subscribe(lambda event: None)
         lock = param.parameterized._watcher_lock
+        subscriber_lock = param.reactive._subscriber_lock
         finalized = []
+
+        class CheckedSubscriberLock:
+            def __enter__(self):
+                assert not lock.locked()
+                subscriber_lock.acquire()
+
+            def __exit__(self, *exc_info):
+                subscriber_lock.release()
 
         class FinalizerOnAcquire:
             def __enter__(self):
@@ -2024,6 +2036,7 @@ class TestConcurrentWatcherRegistration:
                 if not finalized:
                     finalized.append(True)
                     try:
+                        subscription.remove()
                         p.param.unwatch(dead)
                     except BaseException:
                         lock.release()
@@ -2033,8 +2046,10 @@ class TestConcurrentWatcherRegistration:
                 lock.release()
 
         monkeypatch.setattr(param.parameterized, '_watcher_lock', FinalizerOnAcquire())
+        monkeypatch.setattr(param.reactive, '_subscriber_lock', CheckedSubscriberLock())
         live = p.param.watch(lambda event: None, 'x')
         assert p.param.watchers['x']['value'] == [live]
+        assert not source._subscribers
 
     def test_concurrent_watch_keeps_every_watcher(self):
         class P(param.Parameterized):

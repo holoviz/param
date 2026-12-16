@@ -1321,6 +1321,40 @@ class TestBatch:
 
         assert calls == [[2, 20]]
 
+    def test_batch_inside_queued_watcher_delivers_only_latest_value(self):
+        p = SimpleWatchExample()
+        calls = []
+        p.param.watch(lambda event: calls.append(event.new), 'a')
+
+        def update(event):
+            p.a = 1
+            with batch():
+                p.a = 2
+
+        p.param.watch(update, 'e', queued=True)
+        p.e = True
+        assert calls == [2]
+
+    @pytest.mark.parametrize('via_ref', [False, True])
+    def test_batch_inside_batch_call_watchers_combines_events(self, via_ref):
+        p = SimpleWatchExample()
+        calls = []
+
+        def record(*events):
+            calls.append([(event.name, event.new) for event in events])
+
+        if via_ref:
+            param.parameterized.watch_ref(p.param.a.rx() + p.param.b, record)
+        else:
+            p.param.watch(record, ['a', 'b'])
+
+        with batch_call_watchers(p):
+            p.a = 1
+            with batch():
+                p.b = 2
+
+        assert calls == [[('a', 1), ('b', 2)]]
+
     def test_batch_exception_still_notifies(self):
         class P(param.Parameterized):
             x = param.Number(default=1)
@@ -2084,7 +2118,10 @@ class TestWatchStateIsolation:
             _run_in_thread(lambda: setattr(self.p, 'y', 1))
         assert [c[:2] for c in self.calls] == [('y', 1)]
 
-    def test_batch_relay_does_not_drain_another_threads_queue(self):
+    @pytest.mark.parametrize('outer', [
+        lambda obj: batch(), batch_call_watchers,
+    ], ids=['batch', 'batch_call_watchers'])
+    def test_batch_relay_does_not_drain_another_threads_queue(self, outer):
         class Follower(param.Parameterized):
             value = param.Number(allow_refs=True)
 
@@ -2095,7 +2132,7 @@ class TestWatchStateIsolation:
                 self.p.y = 2
             return threading.get_ident()
 
-        with batch():
+        with outer(self.p):
             self.p.x = 1
             ident = _run_in_thread(update, contextvars.copy_context())
             assert follower.value == 3

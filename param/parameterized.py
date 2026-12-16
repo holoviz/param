@@ -803,6 +803,12 @@ def _batch_queue(obj) -> _WatchState | None:
         queue = current.touched.get(obj)
         if queue is None:
             queue = current.touched[obj] = _WatchState()
+            # Move pending writes before queuing the first new one so ordinary
+            # watchers and rx subscriptions coalesce across both batches.
+            local = _local_watch_state(obj)
+            if local is not None and local.events:
+                queue.events, queue.watchers = local.events, local.watchers
+                local.clear_queue()
         if current.recent is not None:
             current.recent.append(obj)
         return queue

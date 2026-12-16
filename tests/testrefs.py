@@ -738,6 +738,23 @@ def test_resolve_ref_parameter():
     assert len(refs) == 1
     assert refs[0] is p.param.string
 
+def test_resolve_ref_direct_inputs():
+    p = Parameters()
+    expr = rx(p.param.string) + '!'
+    ref = bind(str, expr)
+
+    sources = resolve_ref(ref)
+    assert resolve_ref(ref, flat=True) == sources
+    assert p.param.string in sources
+    assert all(isinstance(dep, param.Parameter) for dep in sources)
+    assert resolve_ref(ref, flat=False)[0] is expr
+
+    nested = {'values': [ref, p.param.no_refs]}
+    assert resolve_ref(nested, flat=False) == []
+    first, second = resolve_ref(nested, recursive=True, flat=False)
+    assert first is expr
+    assert second is p.param.no_refs
+
 def test_resolve_ref_depends_method():
     p = Parameters()
     refs = resolve_ref(p.formatted_string)

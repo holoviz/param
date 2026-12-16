@@ -95,6 +95,68 @@ class TestClassSelectorParameters(unittest.TestCase):
         self.assertIn('int', classes)
         self.assertIn('str', classes)
 
+    def test_get_range_keeps_classes_with_identical_names(self):
+        class Base:
+            pass
+
+        first = type("Plugin", (Base,), {"__module__": "first"})
+        second_versions = [type("Plugin", (Base,), {"__module__": "second"}) for _ in range(2)]
+        selector = param.ClassSelector(class_=(Base, first), allow_None=True)
+        choices = selector.get_range()
+
+        # Visiting first as an explicit root gives it the short key again.
+        assert choices == {
+            "Base": Base, "Plugin": first, "second.Plugin": second_versions[-1], "None": None
+        }
+        assert list(choices)[-1] == "None"
+
+    def test_get_range_collapses_redefined_classes(self):
+        class Base(param.Parameterized):
+            pass
+
+        def define_plugin():
+            class Plugin(Base):
+                pass
+            return Plugin
+
+        # Keep all three definitions alive, as old instances in a notebook can.
+        versions = [define_plugin() for _ in range(3)]
+
+        class P(param.Parameterized):
+            x = param.ClassSelector(class_=Base, is_instance=False)
+
+        assert list(P.param.x.get_range().items()) == [
+            ("Base", Base), ("Plugin", versions[-1]), ("None", None)
+        ]
+
+        class Other:
+            class Plugin(Base):
+                pass
+
+        # The explicit root affects which qualified name wins the short key.
+        for roots, short, qualified in (
+            ((Base, versions[0]), versions[-1], Other.Plugin),
+            ((versions[-1], Base), Other.Plugin, versions[-1]),
+        ):
+            choices = param.ClassSelector(class_=roots, default=Base()).get_range()
+            assert choices == {
+                "Base": Base, "Plugin": short,
+                f"{__name__}.{qualified.__qualname__}": qualified,
+            }
+
+    def test_get_range_preserves_occupied_short_label(self):
+        class Base:
+            pass
+
+        first = type("Plugin", (Base,), {"__module__": "first"})
+        second = type("Plugin", (Base,), {"__module__": "second"})
+        reserved = type("first.Plugin", (Base,), {})
+        choices = param.ClassSelector(class_=Base, default=Base()).get_range()
+        assert choices == {
+            "Base": Base, "Plugin": second, "first.Plugin": reserved,
+            "first.Plugin (2)": first,
+        }
+
     def test_multiple_class_type_error(self):
         exception = r"ClassSelector parameter 'P.h' value must be a subclass of \(int, str\), not <class 'float'>."
         with self.assertRaisesRegex(ValueError, exception):

@@ -1,5 +1,7 @@
 import pickle
 
+from pathlib import Path
+
 import param
 import pytest
 
@@ -84,6 +86,41 @@ def test_load_legacy_parameter():
     assert n.default == 0
     assert n.step == 2
     assert n.bounds is None
+
+
+class RefPair(param.Parameterized):
+    a = param.Integer(allow_refs=True)
+    b = param.Integer(allow_refs=True)
+    items = param.List(allow_refs=True, nested_refs=True)
+
+    @param.depends('b')
+    async def doubled(self):
+        return 2 * self.b
+
+
+@pytest.mark.parametrize(('fixture', 'expected'), [('pair', 20), ('async', 40)])
+def test_unpickle_grouped_refs(fixture, expected):
+    """Param 2.5 shared a watcher for a=src.param.a and b=src.param.b or src.doubled."""
+    path = Path(__file__).parent / 'pickles' / f'{fixture}-2.5.0.pkl'
+    src, dst = pickle.loads(path.read_bytes())
+    dst.a = 10
+    src.b = 20
+    assert (dst.a, dst.b) == (10, expected)
+    dst.b = 30
+    assert not src.param.watchers['b']['value']
+
+
+def test_unpickle_grouped_nested_refs():
+    """Restore a target saved before its sources, with items=[left.param.b, right.param.a]."""
+    path = Path(__file__).parent / 'pickles' / 'mixed-2.5.0.pkl'
+    dst, left, right = pickle.loads(path.read_bytes())
+    dst.a = right.param.b
+    left.b = 3
+    assert dst.items == [3, 0]
+    right.a = 4
+    right.b = 5
+    assert dst.items == [3, 4]
+    assert dst.a == 5
 
 
 class P1(param.Parameterized):

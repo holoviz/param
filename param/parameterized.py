@@ -3404,6 +3404,27 @@ class Parameters:
             for owner, names in groups.items():
                 watchers.append(((name,), owner.param._watch(self_._sync_refs, list(names), precedence=-1)))
 
+    def _restore_grouped_refs(self_):
+        private = t.cast("Parameterized", self_.self)._param__private
+        # A source saved first can still be waiting for its target's state
+        # through the watcher's bound callback. Resume when that source loads.
+        for _, watcher in private.ref_watchers:
+            source = watcher.inst
+            if source is not None and '_param__private' not in vars(source):
+                vars(source).setdefault('_param__restore_refs', []).append(self_)
+                return
+
+        # Param 2.5 grouped targets by source, losing the correspondence
+        # between target names and inputs. Recover it without evaluating refs.
+        deps = {
+            name: resolve_ref(ref, self_[name].nested_refs, flat=False)
+            for name, ref in private.refs.items()
+        }
+        for _, watcher in private.ref_watchers:
+            watcher.remove()
+        private.ref_watchers = []
+        self_._setup_refs(deps, private.ref_watchers)
+
     def _rewatch_refs(self_, name, deps, pending):
         obj = t.cast("Parameterized", self_.self)
         private = obj._param__private
@@ -7087,6 +7108,11 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         for name,value in state.items():
             setattr(self,name,value)
         self._param__private.initialized = True
+
+        if any(len(names) > 1 for names, _ in self._param__private.ref_watchers):
+            self.param._restore_grouped_refs()
+        for target in vars(self).pop('_param__restore_refs', ()):
+            target._restore_grouped_refs()
 
     @_recursive_repr()
     def __repr__(self):

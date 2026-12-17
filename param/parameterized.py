@@ -21,7 +21,7 @@ import os
 import re
 import sys
 import threading
-import types as types
+import types
 import typing as t
 import warnings
 import weakref
@@ -40,7 +40,7 @@ if t.TYPE_CHECKING:
     from .reactive import reactive_ops, rx
 
     from collections.abc import (
-        Callable, Iterable, Iterator, Generator
+        Callable, Iterable, Iterator, Generator, Mapping
     )
 
     from typing_extensions import Self, Unpack
@@ -66,34 +66,15 @@ _T = t.TypeVar("_T")
 _P = t.ParamSpec("_P")
 _R = t.TypeVar("_R", covariant=True)
 
-from . import _refs, serializer
+from . import serializer
 from ._refs import (  # noqa: F401
-    _BUILTIN_CALLABLE_TYPES,
-    _NOT_SYNCING,
+    _bump_ref_epoch,
     _FlatRefs,
     _LiveDependencyInfo,
-    _PendingRef,
-    _affected_refs,
-    _bump_ref_epoch,
-    _combine_relays,
-    _is_async_fn,
-    _is_bare_async_ref,
-    _notify_async_ref_settle_change,
-    _notify_ref_change,
-    _notify_ref_changes,
-    _notify_weak_listeners,
-    _queue_reference,
     _ref_epoch,
     _reference_transforms,
-    _register_weak_listener,
     _resolve_dep,
-    _rewire_lock,
-    _rewire_locks,
-    _syncing,
-    _syncing_params,
-    _warn_bare_async_ref,
-    _watch_async_ref_settle_change,
-    _watch_ref_change,
+    register_reference_transform,
 )
 from ._utils import (
     DEFAULT_SIGNATURE,
@@ -240,19 +221,6 @@ docstring_describe_params = True  # Add parameter description to class
 object_count = 0
 warning_count = 0
 
-def register_reference_transform(transform):
-    """
-    Append a transform to extract potential parameter dependencies
-    from an object.
-
-    Parameters
-    ----------
-    transform: Callable[Any, Any]
-
-    """
-    return _reference_transforms.append(transform)
-
-
 def transform_reference(arg):
     """
     Apply transforms to turn objects which should be treated like
@@ -270,6 +238,26 @@ def transform_reference(arg):
 
 _watcher_lock = threading.Lock()
 
+# Rewiring also removes and installs watchers on other objects. Serialize
+# by target, using stripes to keep locks out of instance and pickle state.
+_rewire_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _rewire_lock(obj) -> threading.RLock:
+    return _rewire_locks[(id(obj) >> 4) % len(_rewire_locks)]
+
+
+def _register_weak_listener(store: set, callback: Callable[..., t.Any]) -> None:
+    ref_type = weakref.WeakMethod if inspect.ismethod(callback) else weakref.ref
+    store.add(ref_type(callback, store.discard))
+
+def _notify_weak_listeners(store: set | None, *args: t.Any) -> None:
+    if not store:
+        return
+    for ref in tuple(store):
+        callback = ref()
+        if callback is not None:
+            callback(*args)
 
 class _WeakInvalidator:
     """
@@ -307,6 +295,32 @@ class _WeakInvalidator:
         method = self._ref()
         if method is not None:
             return method(*events)
+
+def _watch_ref_change(owner: 'Parameterized', name: str, callback: Callable[[], t.Any]) -> None:
+    """Notify ``callback`` when a reference is replaced without a value change."""
+    private = owner._param__private
+    if private.ref_change_watchers is None:
+        private.ref_change_watchers = {}
+    _register_weak_listener(private.ref_change_watchers.setdefault(name, set()), callback)
+
+def _notify_ref_change(owner, name):
+    watchers = owner._param__private.ref_change_watchers
+    _notify_weak_listeners(watchers.get(name) if watchers else None)
+
+def _watch_async_ref_settle_change(owner: 'Parameterized', name: str, callback: Callable[[], t.Any]) -> None:
+    """Notify ``callback`` when an async reference schedules or settles."""
+    private = owner._param__private
+    if private.async_ref_settle_watchers is None:
+        private.async_ref_settle_watchers = {}
+    _register_weak_listener(private.async_ref_settle_watchers.setdefault(name, set()), callback)
+
+def _notify_async_ref_settle_change(owner, name):
+    watchers = owner._param__private.async_ref_settle_watchers
+    _notify_weak_listeners(watchers.get(name) if watchers else None)
+
+def _notify_ref_changes(owner, name):
+    _notify_ref_change(owner, name)
+    _notify_async_ref_settle_change(owner, name)
 
 
 def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
@@ -372,6 +386,62 @@ def resolve_value(value: t.Any, recursive: bool = True) -> t.Any:
         value = getattr(value.owner, value.name)
     return value
 
+# PyPy aliases some of these to the Python function and method types.
+_BUILTIN_CALLABLE_TYPES = frozenset({
+    types.BuiltinFunctionType, types.MethodWrapperType,
+    types.WrapperDescriptorType, types.MethodDescriptorType,
+}) - {types.FunctionType, types.MethodType}
+
+def _is_async_fn(value: t.Any) -> bool:
+    """Whether value is a coroutine or generator function."""
+    # The inspect checks are comparatively slow and every function, method
+    # or partial they could match is callable. Builtins (e.g. the operator
+    # functions rx applies) have neither code flags nor a __dict__ to carry
+    # a coroutine marker.
+    if not callable(value) or type(value) in _BUILTIN_CALLABLE_TYPES:
+        return False
+    return iscoroutinefunction(value) or inspect.isgeneratorfunction(value)
+
+def _is_bare_async_ref(value: t.Any) -> bool:
+    """
+    Whether value is a coroutine or generator function that has not been
+    declared a reference with ``bind`` or ``depends``.
+    """
+    return not hasattr(value, '_dinfo') and _is_async_fn(value)
+
+def _warn_bare_async_ref(value: t.Any, operand: bool = False) -> None:
+    """
+    Warn that rx will stop calling the bare coroutine or generator function
+    ``value``. ``operand`` marks an input to an rx operation, which is called
+    but whose result is never awaited or iterated.
+    """
+    if inspect.isasyncgenfunction(value):
+        kind = 'async generator'
+    elif inspect.isgeneratorfunction(value):
+        kind = 'generator'
+    else:
+        kind = 'coroutine'
+    func = value
+    while isinstance(func, partial):
+        func = func.func
+    name = getattr(func, '__name__', repr(func))
+    if operand:
+        result = 'coroutine' if kind == 'coroutine' else 'async generator'
+        message = (
+            f"Passing the {kind} function {name!r} as an input to a reactive "
+            f"operation is deprecated. It is currently called and the resulting "
+            f"{result} is passed on without being awaited or iterated; in a "
+            "future version the function itself will be passed on."
+        )
+    else:
+        bound = f"param.bind({name}, ...)" if func is not value else f"param.bind({name})"
+        message = (
+            f"Passing the {kind} function {name!r} to a reactive expression is "
+            "deprecated. In a future version rx will treat it like any other "
+            "function, i.e. keep it as a value instead of calling and resolving "
+            f"it. Wrap it with {bound} to keep resolving it."
+        )
+    warnings.warn(message, category=_ParamFutureWarning, stacklevel=_find_stack_level())
 
 def watch_ref(
     reference: t.Any, fn: Callable, *, recursive: bool = False, queued: bool = False, precedence: int = 0,
@@ -702,6 +772,32 @@ def _context_value(var: contextvars.ContextVar[tuple[int, _T] | None]) -> _T | N
         return entry[1]
     return None
 
+
+# Syncing names by _InstancePrivate id.
+_syncing_params: contextvars.ContextVar[tuple[int, dict[int, dict[str, object]]] | None] = contextvars.ContextVar(
+    'param_syncing', default=None
+)
+_NOT_SYNCING: frozenset[str] = frozenset()
+
+
+@contextmanager
+def _syncing(parameterized, parameters):
+    # Reuse the mapping to avoid a ContextVar.set on every reference update.
+    states = _context_value(_syncing_params)
+    if states is None:
+        states = {}
+        _syncing_params.set((threading.get_ident(), states))
+    key = id(parameterized._param__private)
+    old = states.get(key)
+    names: dict[str, object] = parameters if isinstance(parameters, dict) else {name: None for name in parameters}
+    states[key] = names if old is None else {**old, **names}
+    try:
+        yield
+    finally:
+        if old is None:
+            del states[key]
+        else:
+            states[key] = old
 
 
 def _current_task():
@@ -1508,6 +1604,23 @@ class _RxWatcher(Watcher):
         self.inst._update_subscribers(self, False)
 
 
+class _PendingRef:
+    """Subscribe before reading, so writes during resolution can request a retry."""
+
+    def __init__(self):
+        self.watchers: list[tuple[tuple[str, ...], Watcher]] = []
+        self.dirty = False
+
+
+def _affected_refs(watchers, events):
+    for names, watcher in watchers:
+        owner = watcher.cls if watcher.inst is None else watcher.inst
+        for event in events:
+            if event.obj is owner and event.name in watcher.parameter_names:
+                yield from names
+                break
+
+
 class _Invalidation:
     """Per-write state, shared across paths but never across reentrant writes."""
 
@@ -1515,6 +1628,41 @@ class _Invalidation:
         self.dirty: set[int] = set()
         self.notified: set[int] = set()
         self.subscribers: list[_RxWatcher] = []
+
+
+def _queue_reference(queue: _WatchState, groups, watcher, event):
+    # Only the writing owner knows which source names reached this subscription.
+    # Accumulate them on a batch-local copy, not the live registration.
+    if groups is None:
+        groups = {w._ref_group: i for i, w in enumerate(queue.watchers) if w._ref_group is not None}
+    group = watcher._ref_group
+    index = groups.get(group)
+    names = queue.watchers[index].parameter_names if index is not None else ()
+    if event.name not in names:
+        entry = watcher._replace(parameter_names=(*names, event.name))
+        entry._ref_group = group
+        if index is None:
+            groups[group] = len(queue.watchers)
+            queue.watchers.append(entry)
+        else:
+            queue.watchers[index] = entry
+    queue.events.append(event)
+    return groups
+
+
+def _combine_relays(calls):
+    """Update all affected parameters of one follower in a single param.update."""
+    relays = {}
+    combined = []
+    for watcher, events in calls:
+        if watcher._is_ref_relay:
+            target = id(watcher.fn.__self__.self)
+            if target in relays:
+                relays[target].extend(events)
+                continue
+            relays[target] = events
+        combined.append((watcher, events))
+    return combined
 
 
 class ParameterMetaclass(type):
@@ -3236,16 +3384,242 @@ class Parameters:
                 setattr(self, name, resolved)
         return refs, deps, scheduled, factories
 
-    # Bind the implementations directly so callbacks retain their method identity.
-    _setup_refs = _refs._setup_refs
-    _rewatch_refs = _refs._rewatch_refs
-    _bind_ref = _refs._bind_ref
-    _sync_refs = _refs._sync_refs
-    _resolve_ref = _refs._resolve_ref
-    _schedule_async_ref = _refs._schedule_async_ref
-    _settle_async_ref = _refs._settle_async_ref
-    _awaiting_ref = _refs._awaiting_ref
-    _async_ref = _refs._async_ref
+    def _setup_refs(self_, refs: Mapping[str, Iterable[t.Any]], watchers):
+        for name, deps in refs.items():
+            groups: defaultdict[t.Any, dict[str, None]] = defaultdict(dict)
+            nodes = {}
+            for dep in deps:
+                if isinstance(dep, Parameter):
+                    if dep.name is not None:
+                        groups[dep.owner][dep.name] = None
+                else:
+                    nodes[id(dep)] = dep
+            for node in nodes.values():
+                watchers.append(((name,), node._subscribe(self_._sync_refs, precedence=-1)))
+            for owner, names in groups.items():
+                watchers.append(((name,), owner.param._watch(self_._sync_refs, list(names), precedence=-1)))
+
+    def _rewatch_refs(self_, name, deps, pending):
+        obj = t.cast("Parameterized", self_.self)
+        private = obj._param__private
+        self_._setup_refs({name: deps}, pending.watchers)
+        with _rewire_lock(obj):
+            if private.pending_refs is None:
+                private.pending_refs = {}
+            private.pending_refs[name] = pending
+
+    def _bind_ref(self_, pobj, name, ref, deps, is_async):
+        obj = t.cast("Parameterized", self_.self)
+        private = obj._param__private
+        if pobj.readonly:
+            raise TypeError("Read-only parameter '%s' cannot be modified" % name)
+        if pobj.constant and not _can_edit_constant(obj):
+            raise TypeError("Constant parameter '%s' cannot be modified" % name)
+
+        pending = _PendingRef()
+        lock = _rewire_lock(obj)
+        committed = False
+        val = Undefined
+        try:
+            self_._rewatch_refs(name, deps, pending)
+            # A bound function may write to its own inputs on every call.
+            for _ in range(3):
+                pending.dirty = False
+                try:
+                    val = resolve_value(ref, pobj.nested_refs)
+                except Skip:
+                    val = Undefined
+                write = not is_async and val is not Undefined
+                if write:
+                    pobj._validate(val)
+                with lock:
+                    if not private.pending_refs or private.pending_refs.get(name) is not pending:
+                        return
+                    if not pending.dirty:
+                        del private.pending_refs[name]
+                        private.replace_ref(name, ref, pending)
+                        committed = True
+                        if write:
+                            old = private.values.get(name, pobj.default)
+                            private.values[name] = val
+                            return old, val, True
+                        generation = private.ref_generations[name]
+                        break
+                if inspect.iscoroutine(val):
+                    val.close()
+                    val = Undefined
+            else:
+                raise RuntimeError(f"Cannot bind parameter {name!r}: its dependencies kept changing")
+        finally:
+            if not committed:
+                with lock:
+                    if private.pending_refs and private.pending_refs.get(name) is pending:
+                        del private.pending_refs[name]
+                for _, watcher in pending.watchers:
+                    watcher.remove()
+                if inspect.iscoroutine(val):
+                    val.close()
+        if is_async:
+            async_executor(partial(self_._async_ref, name, t.cast("t.Awaitable[t.Any]", val), generation))
+        _notify_ref_changes(obj, name)
+
+    def _sync_refs(self_, *events):
+        if self_.self is None:
+            return
+        private = self_.self._param__private
+        with _rewire_lock(self_.self):
+            if private.pending_refs:
+                for pending in private.pending_refs.values():
+                    if any(_affected_refs(pending.watchers, events)):
+                        pending.dirty = True
+            refs = private.refs
+            generations = {}
+            for name in _affected_refs(private.ref_watchers, events):
+                if name not in generations:
+                    private.ref_generations[name] += 1
+                    generations[name] = private.ref_generations[name]
+        if not generations:
+            return
+        scheduled = []
+        updates = {}
+        for pname in generations:
+            ref = refs[pname]
+            recursive = self_[pname].nested_refs
+            try:
+                new_val = resolve_value(ref, recursive)
+            except Skip:
+                new_val = Undefined
+            if new_val is Skip or new_val is Undefined:
+                continue
+            elif _is_async_fn(ref):
+                generation = generations[pname]
+                async_executor(partial(
+                    self_._async_ref, pname, t.cast("t.Awaitable[t.Any]", new_val), generation
+                ))
+                scheduled.append(pname)
+                continue
+
+            updates[pname] = new_val
+
+        # A watcher writing a skipped or scheduled name should unbind it.
+        if len(updates) != len(generations):
+            generations = {name: generations[name] for name in updates}
+        try:
+            with edit_constant(self_.self):
+                with _syncing(self_.self, generations):
+                    self_._update(updates)
+        finally:
+            for pname in scheduled:
+                _notify_async_ref_settle_change(self_.self, pname)
+
+    def _resolve_ref(self_, pobj: Parameter, value: t.Any):
+        is_async = _is_async_fn(value)
+        deps = resolve_ref(value, pobj.nested_refs, flat=False)
+        if not (deps or is_async):
+            return None, None, value, False, False
+        ref = value
+        try:
+            value = resolve_value(value, recursive=pobj.nested_refs)
+        except Skip:
+            value = Undefined
+        if is_async and pobj.name:
+            generation = self_._schedule_async_ref(pobj.name)
+            async_executor(partial(
+                self_._async_ref, pobj.name, t.cast("t.Awaitable[t.Any]", value), generation
+            ))
+            value = None
+        return ref, deps, value, is_async, bool(is_async and pobj.name)
+
+    def _schedule_async_ref(self_, pname: str) -> int:
+        # During initialization there is no previous binding to replace. Mark
+        # the reference unsettled before handing the task to the executor.
+        if self_.self is None:
+            return 0
+        private = self_.self._param__private
+        with _rewire_lock(self_.self):
+            private.ref_generations[pname] += 1
+            return private.ref_generations[pname]
+
+    def _settle_async_ref(self_, pname: str, generation: int):
+        """
+        Record that the resolution identified by ``generation`` produced a
+        value, or gave up on producing one.
+
+        A superseded task settling late must not mark the reference settled for
+        the generation that superseded it, so the generation is recorded rather
+        than cleared. Generators settle on every value they yield, so a
+        reference is unsettled only until its next value arrives, not until the
+        generator is exhausted.
+        """
+        if self_.self is None or not generation:
+            return
+        settled = self_.self._param__private.async_ref_settled
+        with _rewire_lock(self_.self):
+            settled[pname] = max(settled[pname], generation)
+        _notify_async_ref_settle_change(self_.self, pname)
+
+    def _awaiting_ref(self_, pname: str) -> bool:
+        """Whether an asynchronous reference has not yet produced a value."""
+        if self_.self is None:
+            return False
+        private = self_.self._param__private
+        ref = private.refs.get(pname)
+        return _is_async_fn(ref) and private.ref_generations[pname] != private.async_ref_settled[pname]
+
+    async def _async_ref(self_, pname: str, awaitable: t.Awaitable[t.Any], generation: int = 0):
+        if self_.self is None:
+            return
+        if not self_.self._param__private.initialized:
+            async_executor(partial(self_._async_ref, pname, awaitable, generation))
+            return
+
+        import asyncio
+        current_task = asyncio.current_task()
+        private = self_.self._param__private
+        async_refs = private.async_refs
+        with _rewire_lock(self_.self):
+            running_task = async_refs.get(pname)
+            # Queued runs of one binding start in order and cancel their
+            # predecessor. A late start must never cancel a newer task.
+            stale = private.ref_generations.get(pname) != generation and (
+                running_task is not None or not _is_async_fn(private.refs.get(pname))
+            )
+            if not stale:
+                if running_task is not None and running_task is not current_task:
+                    running_task.cancel()
+                async_refs[pname] = current_task
+        if stale:
+            from .reactive import _close_stale
+            await _close_stale(awaitable)
+            return
+        try:
+            # Settle in the same batch as the value is written, so readers
+            # are notified once the reference counts as settled rather than
+            # skipping the update that delivers its value.
+            if isinstance(awaitable, types.AsyncGeneratorType):
+                async for new_obj in awaitable:
+                    with batch():
+                        with _syncing(self_.self, {pname: generation}):
+                            self_._update({pname: new_obj})
+                        self_._settle_async_ref(pname, generation)
+            else:
+                # Await outside _syncing so a cancelled run cannot restore a stale syncing set.
+                try:
+                    value = await awaitable
+                except Skip:
+                    self_._settle_async_ref(pname, generation)
+                else:
+                    with batch():
+                        with _syncing(self_.self, {pname: generation}):
+                            self_._update({pname: value})
+                        self_._settle_async_ref(pname, generation)
+        finally:
+            try:
+                self_._settle_async_ref(pname, generation)
+            finally:
+                with _rewire_lock(self_.self):
+                    if async_refs.get(pname) is current_task:
+                        del async_refs[pname]
 
     @classmethod
     def _changed(cls, event):

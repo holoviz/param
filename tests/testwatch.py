@@ -1872,16 +1872,18 @@ class TestBatch:
         # The earlier write to y keeps its old value in the folded event.
         assert calls == [{'x': (0, 1), 'y': (0, 20)}]
 
-    def test_batch_folded_set_restoring_value_skips_onlychanged_watcher(self):
+    @pytest.mark.parametrize('final', [0, 5])
+    @pytest.mark.parametrize('via_watcher', [True, False])
+    def test_batch_folds_from_first_write_to_final_value(self, final, via_watcher):
         class P(param.Parameterized):
             x = param.Number(default=0)
             y = param.Number(default=0)
             trigger = param.Number(default=0)
 
         p = P()
-        p.param.watch(lambda e: setattr(p, 'y', 0), 'trigger', precedence=0)
+        p.param.watch(lambda e: setattr(p, 'y', final), 'trigger', precedence=0)
         only_y, with_x, every_set = [], [], []
-        p.param.watch(lambda *es: only_y.append(es), 'y', precedence=1)
+        p.param.watch(lambda e: only_y.append((e.old, e.new)), 'y', precedence=1)
         p.param.watch(
             lambda *es: with_x.append({e.name: (e.old, e.new) for e in es}),
             ['x', 'y'], precedence=1,
@@ -1893,13 +1895,36 @@ class TestBatch:
 
         with batch():
             p.y = 5
+            p.y = 10
             p.x = 1
-            p.trigger = 1
+            if via_watcher:
+                p.trigger = 1
+            else:
+                p.y = final
 
-        # y went 0 -> 5 -> 0, so onlychanged watchers only hear about x.
-        assert only_y == []
-        assert with_x == [{'x': (0, 1)}]
-        assert every_set == [{'y': (0, 0)}]
+        assert only_y == ([(0, final)] if final else [])
+        assert with_x == ([{'x': (0, 1), 'y': (0, final)}] if final else [{'x': (0, 1)}])
+        assert every_set == [{'y': (0, final)}]
+
+    @pytest.mark.parametrize('second', [1, 2])
+    def test_batch_keeps_metadata_events_from_distinct_owners(self, second):
+        class P(param.Parameterized):
+            x = param.Number()
+
+        a, b = P(), P()
+        b.param.x.precedence = 0
+        calls = []
+
+        def record(*events):
+            calls.append([(e.cls, e.old, e.new) for e in events])
+
+        for obj in (a, b):
+            obj.param.watch(record, 'x', what='precedence')
+        with batch():
+            a.param.x.precedence = 1
+            b.param.x.precedence = second
+
+        assert calls == [[(a, None, 1), (b, 0, second)]]
 
     def test_batch_set_after_watcher_ran_dispatches_again(self):
         class P(param.Parameterized):
@@ -1934,6 +1959,28 @@ class TestBatch:
 
         # b-low ran before the write to y, so it hears about it in the next pass.
         assert order == ['b-low', 'a', 'b-high', 'b-low']
+
+    @pytest.mark.parametrize('source_first', [True, False])
+    def test_batch_settles_converging_relays_before_notifying(self, source_first):
+        class P(param.Parameterized):
+            x = param.Integer(0, allow_refs=True)
+            y = param.Integer(0)
+
+        source = P()
+        mid = P(x=source.param.x)
+        target = P(x=param.bind(lambda x, y: x + y, mid.param.x, mid.param.y))
+        calls = []
+        target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
+
+        with batch():
+            if source_first:
+                source.x = 5
+                mid.y = 1
+            else:
+                mid.y = 1
+                source.x = 5
+
+        assert calls == [(0, 6)]
 
     def test_batch_reference_chain_dispatches_each_follower_once(self):
         class Node(param.Parameterized):

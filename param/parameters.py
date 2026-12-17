@@ -2774,16 +2774,12 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         objects = self._objects
         if type(objects) is not list:
             objects = list(objects)
-        ndarray = getattr(sys.modules.get('numpy'), 'ndarray', None)
-        skip_types: tuple[type, ...] = ()
-        if ndarray is not None:
-            if isinstance(value, ndarray) and value.size > 1:
-                skip_types = (ndarray, list, tuple)
-            elif isinstance(value, (list, tuple)) and len(value) > 1 and any(
-                isinstance(obj, ndarray) for obj in objects
-            ):
-                skip_types = (ndarray,)
-        if not skip_types:
+        ndarray = getattr(sys.modules.get('numpy'), 'ndarray', ())
+        array_value = value if isinstance(value, ndarray) else None
+        array_choices = ndarray and isinstance(value, (list, tuple)) and any(
+            isinstance(obj, ndarray) for obj in objects
+        )
+        if array_value is None and not array_choices:
             try:
                 return value in objects
             except (TypeError, ValueError):
@@ -2793,9 +2789,15 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
             return True
 
         for obj in objects:
-            # Elementwise equality cannot give a scalar truth value here,
-            # and broadcasting (n, 1) against (n,) would allocate n² booleans.
-            if isinstance(obj, skip_types):
+            # Even a length-one sequence can hold a row that broadcasts
+            # against a column, allocating n² booleans.
+            if array_value is not None and isinstance(obj, ndarray) and (array_value.size > 1 or obj.size > 1):
+                # Same-shaped subclasses may define scalar equality.
+                if obj.shape != array_value.shape or type(obj) is type(array_value) is ndarray:
+                    continue
+            elif array_value is not None and array_value.size > 1 and isinstance(obj, (list, tuple)):
+                continue
+            elif array_choices and isinstance(obj, ndarray) and obj.size > 1:
                 continue
             try:
                 if obj == value:

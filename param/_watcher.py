@@ -300,8 +300,7 @@ class _BatchPass:
 
     A folded event keeps the ``old`` value from the first write pending
     for that watcher. If the parameter ends up back at that
-    value, the event is dropped for ``onlychanged`` watchers, which are
-    not called at all when nothing else they watch changed.
+    value, only an explicit trigger notifies ``onlychanged`` watchers.
     """
 
     def __init__(self, objects):
@@ -328,8 +327,11 @@ class _BatchPass:
         # Keep both ends of a change, ignoring duplicate events queued
         # by several watchers for the same write.
         event_dict: dict[tuple[str, str], tuple[Event, ...]] = {}
+        triggered = set()
         for event in queue.events:
             key = (event.name, event.what)
+            if event.type == 'triggered':
+                triggered.add(key)
             previous = event_dict.get(key)
             if previous is None:
                 event_dict[key] = (event,)
@@ -339,7 +341,7 @@ class _BatchPass:
         queue.clear_queue()
         for watcher in watchers:
             events = [
-                self_._update_event_type(watcher, event, self_._TRIGGER)
+                self_._update_event_type(watcher, event, (name, watcher.what) in triggered)
                 for name in watcher.parameter_names
                 for event in event_dict.get((name, watcher.what), ())
             ]
@@ -381,7 +383,9 @@ class _BatchPass:
         key = (id(obj if event.obj is None else event.obj), event.name, event.what)
         i = group.index.get(key)
         if i is not None:
-            group.events[i] = event._replace(old=group.events[i].old)
+            previous = group.events[i]
+            event_type = 'triggered' if previous.type == 'triggered' else event.type
+            group.events[i] = event._replace(old=previous.old, type=event_type)
             group.merged.add(i)
             return
         group.index[key] = len(group.events)
@@ -430,7 +434,7 @@ class _BatchPass:
                     if group.merged and group.watcher.onlychanged:
                         events = [
                             event for i, event in enumerate(events)
-                            if i not in group.merged or _pm.Parameters._changed(event)
+                            if i not in group.merged or event.type == 'triggered' or _pm.Parameters._changed(event)
                         ]
                     with ExitStack() as stack:
                         for owner in owners:

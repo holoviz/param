@@ -17,7 +17,11 @@ Use `param.parameterized.watch_ref(ref, callback)` to receive source events with
 
 If `expr` is an `rx` expression or a function returned by `param.bind`, `@param.depends(x=expr, watch=True)` now calls the decorated function when an input to `expr` changes. If you added `.rx.watch()` or `param.bind(..., watch=True)` to call the same function in Param 2.5, remove the extra watcher to avoid running it twice.
 
-This applies to standalone functions. On methods, passing a bound function by keyword can raise a `TypeError` about a missing `self` when an input changes.
+Standalone functions receive the resolved value of `expr`. Param calls watched methods on each instance without passing the value.
+
+You can now write `@param.depends(bound, watch=True)` for a single bound function or `@param.depends(bound, "x", watch=True)` on a method. To watch a bound function alongside a `Parameter`, use `@param.depends(obj.param.x, y=bound, watch=True)`. The call `param.depends(bound, obj.param.x)` still wraps `bound`.
+
+`.rx.watch()` now honors `precedence` and `queued`. Lower precedence values run first. With `queued=True`, if your callback writes another parameter on the same object, its watchers wait until the current event has been handled.
 
 A write now marks downstream expressions stale immediately. Outside a batch, watchers on the source parameter and subscribers to its expressions run in order of `precedence` (lowest first), then in registration order for equal precedence.
 

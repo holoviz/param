@@ -25,7 +25,7 @@ import types
 import typing as t
 import warnings
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
@@ -731,11 +731,14 @@ def batch() -> Generator[None, None, None]:
             # a pass adds nothing new.
             while current.touched or current.redefinitions or current.structure:
                 if current.redefinitions:
-                    # One publication can cover many subscriptions, including
-                    # both arms of a fan-in. Publish it only once.
+                    # Remove pending deliveries from the old source before
+                    # publishing each redefine once, even across a fan-in.
+                    for queue in current.touched.values():
+                        queue.watchers = [w for w in queue.watchers if w._order not in current.redefinitions]
                     callbacks = list(dict.fromkeys(current.redefinitions.values()))
                     current.redefinitions.clear()
                 elif current.touched:
+                    current.rx_values.clear()
                     callbacks = [partial(_flush_batch, current.touched)]
                     current.touched = {}
                 else:
@@ -1632,16 +1635,16 @@ class _Invalidation:
         self.subscribers: list[_RxWatcher] = []
 
 
-def _queue_reference(queue: _WatchState, groups, watcher, event):
+def _queue_reference(queue: _WatchState, groups, group, watcher, event):
     # Only the writing owner knows which source names reached this subscription.
     # Accumulate them on a batch-local copy, not the live registration.
     if groups is None:
         groups = {w._ref_group: i for i, w in enumerate(queue.watchers) if w._ref_group is not None}
-    group = watcher._ref_group
     index = groups.get(group)
     names = queue.watchers[index].parameter_names if index is not None else ()
     if event.name not in names:
         entry = watcher._replace(parameter_names=(*names, event.name))
+        entry._order = watcher._order
         entry._ref_group = group
         if index is None:
             groups[group] = len(queue.watchers)
@@ -4247,21 +4250,27 @@ class Parameters:
         queued = set(map(id, queue.watchers)) if queue is not None else set()
         triggering = _is_triggering(self_or_cls)
         current = _param_batch.get() if queue is not None else None
+        if current is not None and not current.active:
+            current = None
         groups = None
         seen = set()
         calls = []
         for watcher in pending:
             # The pending redefine compares the final value with the one before
             # the batch. A subsequent write must not bypass that comparison.
-            if current is not None and current.active and id(watcher) in current.redefinitions:
+            if current is not None and watcher._order in current.redefinitions:
                 continue
             group = watcher._ref_group
             if group is not None:
+                # Global batches coalesce at flush. Keep each input separate
+                # until then so redefining one cannot cancel another's write.
+                if current is not None:
+                    group = watcher._order
                 if group in seen:
                     continue
                 seen.add(group)
                 if queue is not None:
-                    groups = _queue_reference(queue, groups, watcher, event)
+                    groups = _queue_reference(queue, groups, group, watcher, event)
                     continue
             # Queue the invalidation on the writing owner. Its key identifies
             # the node across sources, and its payload must not pull the value.
@@ -4289,11 +4298,18 @@ class Parameters:
                 # An earlier relay may have replaced this reference.
                 continue
             try:
-                if watcher.queued:
-                    with _batch_call_watchers(self_or_cls, run=False):
+                with _batch_call_watchers(self_or_cls, run=False) if watcher.queued else nullcontext():
+                    if watcher._is_coroutine:
                         self_._execute_watcher(watcher, events)
-                else:
-                    self_._execute_watcher(watcher, events)
+                        continue
+                    # Avoid an extra Python frame per hop in a synchronous chain.
+                    try:
+                        if watcher.mode == 'args':
+                            watcher.fn(*events)
+                        else:
+                            watcher.fn(**{event.name: event.new for event in events})
+                    except Skip:
+                        continue
             except Exception as exc:
                 state = _local_watch_state(self_or_cls)
                 if state is not None and not state.batch_watch:
@@ -5786,7 +5802,7 @@ class ParameterizedMetaclass(type):
             minfo = MInfo(inst=None, cls=mcs, name=dname, method=method)
             deps, dynamic_deps = _params_depended_on(minfo, dynamic=False, direct=True)
             if watch:
-                if any(dep.what == 'rx' for dep in deps):
+                if isinstance(dinfo, _LiveDependencyInfo):
                     # At decoration time depends cannot tell a method from a
                     # free function. Only the instance should call the method.
                     for watcher in method._watchers:

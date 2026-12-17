@@ -5,9 +5,8 @@
 Date: TODO
 
 <!-- TODO: Before tagging, set the release date and add any merged fixes from
-fix/ref-sync-stale-writes (#1302), fix/registration-quadratic (#1304),
-fix/batch-watcher-old-values (#1305) and fix/release-behaviour-regressions.
-If fix-depends-ref-watch (#1289) merges, update the method caveat here and in the upgrade guide. -->
+fix/ref-sync-stale-writes (#1302), fix/registration-quadratic (#1304)
+and fix/batch-watcher-old-values (#1305). -->
 
 Param 2.6.0 lets you change what a reactive expression computes without rebuilding the expressions and callbacks that use it. Use `.rx.dependencies` to see which parameters drive the expression and `.rx.on_redefine()` to find out when the definition changes. Large reactive graphs need fewer watchers, and reading a long chain of expressions now takes time proportional to its length. This release also changes [when watchers run and which updates a thread can defer](upgrade_guide.md#version-2-6).
 
@@ -28,7 +27,9 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 ### 🐛 Bug Fixes
 
 - When `param.reactive.lazy_default` is `True`, defer calling `f` in `param.bind(f, x).rx()` until the expression's value is read ([#1272](https://github.com/holoviz/param/pull/1272))
-- Make standalone functions decorated with `@param.depends(..., watch=True)` respond to changes in `rx` expressions and in bound functions passed by keyword. On methods, a bound function passed by keyword can raise a `TypeError` when its input changes ([#1281](https://github.com/holoviz/param/pull/1281))
+- Make `@param.depends(..., watch=True)` respond to changes in reactive expressions and bound functions on both functions and methods. A bound function can be the sole positional dependency or a keyword dependency ([#1281](https://github.com/holoviz/param/pull/1281), [#1306](https://github.com/holoviz/param/pull/1306))
+- Honor `queued` and `precedence` in `.rx.watch()` on expressions, parameters and bound functions ([#1306](https://github.com/holoviz/param/pull/1306))
+- Skip value notifications when a batched redefinition leaves the value unchanged, and support unhashable parameters in derived expressions ([#1306](https://github.com/holoviz/param/pull/1306))
 - Make `.rx.dispose(cascade=False)` detach the expression from its inputs so you can dispose of them later ([#1295](https://github.com/holoviz/param/pull/1295))
 - Keep dependency lookups current when a subobject is replaced, and pass the resolved values of expressions to functions decorated with `@param.depends` ([#1293](https://github.com/holoviz/param/pull/1293))
 - Keep concurrent watcher registrations and reference changes from dropping subscriptions ([#1268](https://github.com/holoviz/param/pull/1268))

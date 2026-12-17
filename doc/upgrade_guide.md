@@ -90,7 +90,7 @@ class CustomParameter(Parameter):
 
     __slots__ = ['some_attribute']
 
-    _slot_defaults = _dict_update(Parameter._slot_defaults,
+    _slot_defaults = dict(Parameter._slot_defaults,
         default=None, some_attribute=10
     )
 
@@ -112,7 +112,7 @@ class CustomParameter(Parameter):
 
 ```
 
-To make Parameter attributes work as expected, we have overridden `Parameter.__getattribute__` to detect whether the attribute value has been set to something that is not `Undefined`, and if not, to fall back to returning the default value declared in `_slot_defaults`:
+If you omit an attribute, its slot stays empty until the `Parameter` is bound to a class, so it can inherit a value from a parent class. Until then, reading the attribute returns its value from `_slot_defaults`:
 
 ```python
 print(CustomParameter(some_attribute=0).some_attribute)
@@ -121,6 +121,8 @@ print(CustomParameter(some_attribute=0).some_attribute)
 print(CustomParameter().some_attribute)  # Fallback case
 # 10
 ```
+
+In a custom `Parameter`, use ordinary assignment (`self.some_attribute = some_attribute`) as in the example above. Assigning `Undefined` this way clears the slot. Writing `Undefined` with `object.__setattr__` bypasses that logic, so an unbound read returns `Undefined` itself. Param still treats it as unset when binding the `Parameter` to a class.
 
 #### Default value of `name` accounted for
 
@@ -237,12 +239,11 @@ Here is the complete list of deprecation warnings added in Param 2.0:
     - `ClassSelector(class_=(str, int))`: OK
     - It's possible that in the future the signature of these two parameters will be aligned with the other parameters to accept `default` as first and only positional argument, but for now please use an explicit keyword so that your code will be compatible with all versions.
 - Parameter slots:
-  - `List._class`: use instead `item_type`.
+  - `List.class_`: use instead `item_type`.
   - `Number.set_hook`: no replacement
 - `param.__init__` module:
   - `param.produce_value`: no replacement
   - `param.as_unicode`: no replacement
-  - `param.is_ordered_dict`: no replacement
   - `param.is_ordered_dict`: no replacement
   - `param.hashable`: no replacement
   - `param.named_objs`: no replacement

@@ -1,6 +1,7 @@
-"""
-Unit tests for checking the API defended to create custom Parameters.
-"""
+"""Unit tests for checking the API defended to create custom Parameters."""
+
+import copy
+import inspect
 
 import param
 import pytest
@@ -115,6 +116,123 @@ def test_customparam_inheritance_override(custom_parameter_with_slot):
     assert B.param.c.doc == 'bar'
     assert B().param.c.doc == 'bar'
 
+
+def test_bound_parameter_reads_bypass_python_getattribute():
+    assert param.Number.__getattribute__ is object.__getattribute__
+
+
+def test_plain_slots_before_and_after_binding():
+    """Validation in a subclass can read defaults before the Parameter has a name."""
+    class Count(param.Number):
+        _slot_defaults = dict(param.Number._slot_defaults, default=2, step=1)
+
+    count = Count()
+    assert count.default == inspect.signature(Count).parameters['default'].default == 2
+    assert count.step == inspect.signature(Count).parameters['step'].default == 1
+    assert count.bounds is None
+
+    class Parent(param.Parameterized):
+        n = Count(4, bounds=(0, 10), step=2, doc='count')
+
+    class Child(Parent):
+        n = count
+
+    class Grandchild(Child):
+        n = Count(step=1, doc=None)
+
+    assert Child.param.n.step == 2
+    assert Grandchild.param.n.step == 1
+    assert Grandchild.param.n.doc is None
+    assert Grandchild.param.n.bounds == (0, 10)
+    assert repr(Grandchild(name='test')) == "Grandchild(n=4, name='test')"
+
+
+@pytest.mark.parametrize(('step', 'expected'), [(0.25, 0.25), (None, None), (param.Undefined, 1)])
+def test_direct_slot_write_after_init(step, expected):
+    """Custom Parameters may bypass __setattr__ when initializing their slots."""
+    class CustomNumber(param.Number):
+        def __init__(self):
+            super().__init__()
+            object.__setattr__(self, 'step', step)
+
+    class Parent(param.Parameterized):
+        x = param.Number(step=1)
+
+    class Child(Parent):
+        x = CustomNumber()
+
+    assert Child.param.x.step == expected
+
+
+def test_custom_parameter_new():
+    class CustomNumber(param.Number):
+        def __new__(cls):
+            return object.__new__(cls)
+
+    n = CustomNumber()
+    assert n.default == 0
+
+    class P(param.Parameterized):
+        x = n
+
+    assert P.x == 0
+
+
+def test_reset_instantiate_before_binding():
+    n = param.Number(instantiate=True)
+    n.instantiate = param.Undefined
+    assert n.instantiate is False
+
+    class P(param.Parameterized):
+        x = n
+
+    assert P.param.x.instantiate is False
+    assert P().x == 0
+
+
+def test_computed_slot_default_before_binding():
+    """The input to a computed default can be assigned later in the constructor."""
+    class Scaled(param.Number):
+        __slots__ = ['scale']
+        _slot_defaults = dict(param.Number._slot_defaults, scale=lambda p: p.step * 2)
+
+        def __init__(self):
+            self.scale = param.Undefined
+            super().__init__(step=3)
+
+    n = Scaled()
+    assert n.scale == 6
+    n.scale = 10
+    n.scale = param.Undefined
+    n.step = 4
+    assert n.scale == 8
+
+    class P(param.Parameterized):
+        x = n
+
+    assert P.param.x.scale == 8
+
+
+@pytest.mark.parametrize('copier', [copy.copy, copy.deepcopy])
+def test_unbound_slot_assignment_after_copy(copier):
+    """Assigning the default explicitly must override inheritance only on the copy."""
+    class Parent(param.Parameterized):
+        a = param.Number(3, step=2)
+        b = param.Number(3, step=2)
+
+    original = param.Number()
+    duplicate = copier(original)
+    duplicate.step = None
+
+    class Child(Parent):
+        a = original
+        b = duplicate
+
+    assert Child.a == Child.b == 3
+    assert Child.param.a.step == 2
+    assert Child.param.b.step is None
+
+
 def test_inheritance_parameter_attribute_without_default():
 
     class CustomParameter(param.Parameter):
@@ -125,7 +243,6 @@ def test_inheritance_parameter_attribute_without_default():
 
         def __init__(self, foo=param.Undefined, **params):
             super().__init__(**params)
-            # To trigger Parameter.__getattribute__
             self.foo = foo
             if self.foo == 'bar':
                 pass

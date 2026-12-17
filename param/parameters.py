@@ -17,63 +17,160 @@ Parameters and Parameterized classes.
 """
 from __future__ import annotations
 
+import copy
+import datetime as dt
+import enum
+import glob
+import inspect
 import numbers
 import os.path
-import sys
-import copy
-import glob
-import re
-import datetime as dt
-import collections
 import pathlib
-import typing
+import re
+import sys
+import typing as t
 import warnings
 
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
+from os import PathLike
 
 from .parameterized import (
-    Parameterized, Parameter, ParameterizedFunction, ParamOverrides, String,
-    Undefined, get_logger, instance_descriptor, dt_types,
-    _int_types, _identity_hook
+    _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
+    String, Undefined, UndefinedType, get_logger, instance_descriptor, _dt_types,
+    _int_types
 )
 from ._utils import (
     ParamDeprecationWarning as _ParamDeprecationWarning,
-    _deprecate_positional_args,
-    _deprecated,
-    _dict_update,
+    _find_stack_level,
     _validate_error_prefix,
     _deserialize_from_path,
+    _get_narwhals,
     _named_objs,
     _produce_value,
     _get_min_max_value,
     _is_number,
-    concrete_descendents,
+    concrete_descendents,  # noqa: F401
+    descendents as _descendents,
     _abbreviate_paths,
     _to_datetime,
 )
+from ._watcher import _local_watch_state
 
 #-----------------------------------------------------------------------------
 # Utilities
 #-----------------------------------------------------------------------------
 
+if t.TYPE_CHECKING:
+    from types import NoneType
 
-def param_union(*parameterizeds, warn=True):
+    import numpy as np
+    import pandas as pd
+
+    from typing_extensions import Unpack
+
+    from .parameterized import _ParameterKwargs
+
+    LT = t.TypeVar("LT")
+    CT = t.TypeVar("CT")
+
+    AT = t.TypeVar("AT", np.ndarray, np.ndarray | None)
+    DF = t.TypeVar("DF", pd.DataFrame, pd.DataFrame | None)
+    ST = t.TypeVar("ST", pd.Series, pd.Series | None)
+
+    class _DateInitKwargs(_ParameterKwargs, total=False):
+        bounds: tuple[t.Any | None, t.Any | None] | None
+        softbounds: tuple[t.Any | None, t.Any | None] | None
+        inclusive_bounds: tuple[bool, bool]
+        step: int | None
+        set_hook: t.Callable[..., t.Any] | None
+
+    class _CalendarDateInitKwargs(_ParameterKwargs, total=False):
+        bounds: tuple[dt.date | None, dt.date | None] | None
+        softbounds: tuple[dt.date | None, dt.date | None] | None
+        inclusive_bounds: tuple[bool, bool]
+        step: int | None
+        set_hook: t.Callable[..., t.Any] | None
+
+    class _NumberInitKwargs(_ParameterKwargs, total=False):
+        bounds: tuple[t.Any | None, t.Any | None] | None
+        softbounds: tuple[t.Any | None, t.Any | None] | None
+        inclusive_bounds: tuple[bool, bool]
+        step: t.Any | None
+        set_hook: t.Callable[..., t.Any] | None
+
+    class _IntegerInitKwargs(_ParameterKwargs, total=False):
+        bounds: tuple[int | None, int | None] | None
+        softbounds: tuple[int | None, int | None] | None
+        inclusive_bounds: tuple[bool, bool]
+        step: int | None
+        set_hook: t.Callable[..., t.Any] | None
+
+    class _RangeInitKwargs(_ParameterKwargs, total=False):
+        bounds: tuple[float, float] | None
+        softbounds: tuple[float, float] | None
+        inclusive_bounds: tuple[bool, bool]
+        step: float | None
+        set_hook: t.Callable[..., t.Any] | None
+
+    class _DataFrameInitKwargs(_ParameterKwargs, total=False):
+        rows: int | tuple[int | None, int | None] | None
+        columns: int | tuple[int | None, int | None] | list[str] | set[str] | None
+        ordered: bool | None
+
+    class _DataFrameLikeInitKwargs(_ParameterKwargs, total=False):
+        rows: int | tuple[int | None, int | None] | None
+        columns: int | tuple[int | None, int | None] | list[str] | set[str] | None
+        ordered: bool | None
+        eager_only: bool | None
+        as_narwhals: bool | None
+        implementation: str | t.Sequence[str] | None
+
+    class _SeriesInitKwargs(_ParameterKwargs, total=False):
+        rows: int | tuple[int | None, int | None] | None
+
+    class _FileSelectorInitKwargs(_ParameterKwargs, total=False):
+        path: str | PathLike
+
+    class _PathInitKwargs(_ParameterKwargs, total=False):
+        search_paths: list[str | PathLike] | None
+        check_exists: bool
+
+    class _ColorInitKwargs(_ParameterKwargs, total=False):
+        allow_named: bool
+
+    class _BytesInitKwargs(_ParameterKwargs, total=False):
+        regex: bytes | str | None
+
+    class _SelectorInitKwargs(_ParameterKwargs, total=False):
+        objects: list[t.Any] | dict[str, t.Any]
+        compute_default_fn: t.Callable[[], t.Any] | None
+        check_on_set: bool
+        empty_default: bool
+
+    class _ClassSelectorKwargs(_ParameterKwargs, total=False):
+        is_instance: bool
+        class_: type | tuple[type, ...]
+
+
+
+def param_union(*parameterizeds: Parameterized, warn: bool = True) -> dict[str, t.Any]:
     """
-    Given a set of Parameterized objects, returns a dictionary
-    with the union of all param name,value pairs across them.
+    Given a set of :class:`Parameterized` objects, returns a dictionary
+    with the union of all param name, value pairs across them.
 
     Parameters
     ----------
     warn : bool, optional
-        Wether to warn if the same parameter have been given multiple values,
+        Whether to warn if the same parameter have been given multiple values,
         otherwise use the last value, by default True
 
     Returns
     -------
     dict
         Union of all param name,value pairs
+
     """
     d = {}
     for o in parameterizeds:
@@ -85,71 +182,77 @@ def param_union(*parameterizeds, warn=True):
     return d
 
 
-def guess_param_types(**kwargs):
+def guess_param_types(**kwargs) -> dict[str, Parameter]:
     """
     Given a set of keyword literals, promote to the appropriate
     parameter type based on some simple heuristics.
     """
-    params = {}
+    params: dict[str, Parameter] = {}
     for k, v in kwargs.items():
-        kws = dict(default=v, constant=True)
         if isinstance(v, Parameter):
             params[k] = v
-        elif isinstance(v, dt_types):
-            params[k] = Date(**kws)
+        elif isinstance(v, _dt_types):
+            params[k] = Date(default=v, constant=True)
         elif isinstance(v, bool):
-            params[k] = Boolean(**kws)
+            params[k] = Boolean(default=v, constant=True)
         elif isinstance(v, int):
-            params[k] = Integer(**kws)
+            params[k] = Integer(default=v, constant=True)
         elif isinstance(v, float):
-            params[k] = Number(**kws)
+            params[k] = Number(default=v, constant=True)
         elif isinstance(v, str):
-            params[k] = String(**kws)
+            params[k] = String(default=v, constant=True)
         elif isinstance(v, dict):
-            params[k] = Dict(**kws)
+            params[k] = Dict(default=v, constant=True)
         elif isinstance(v, tuple):
             if all(_is_number(el) for el in v):
-                params[k] = NumericTuple(**kws)
-            elif all(isinstance(el, dt_types) for el in v) and len(v)==2:
-                params[k] = DateRange(**kws)
+                params[k] = NumericTuple(default=v, constant=True)
+            elif len(v) == 2 and all(isinstance(el, _dt_types) for el in v):
+                params[k] = DateRange(default=v, constant=True)
             else:
-                params[k] = Tuple(**kws)
+                params[k] = Tuple(default=v, constant=True)
         elif isinstance(v, list):
-            params[k] = List(**kws)
+            params[k] = List(default=v, constant=True)
         else:
             if 'numpy' in sys.modules:
-                from numpy import ndarray
+                numpy_mod = sys.modules['numpy']
+                ndarray = numpy_mod.ndarray  # type: ignore[unresolved-attribute]
                 if isinstance(v, ndarray):
-                    params[k] = Array(**kws)
+                    params[k] = Array(default=v, constant=True)
                     continue
             if 'pandas' in sys.modules:
-                from pandas import (
-                    DataFrame as pdDFrame, Series as pdSeries
-                )
+                pandas_mod = sys.modules['pandas']
+                pdDFrame = pandas_mod.DataFrame  # type: ignore[unresolved-attribute]
+                pdSeries = pandas_mod.Series  # type: ignore[unresolved-attribute]
                 if isinstance(v, pdDFrame):
-                    params[k] = DataFrame(**kws)
+                    params[k] = DataFrame(default=v, constant=True)
                     continue
                 elif isinstance(v, pdSeries):
-                    params[k] = Series(**kws)
+                    params[k] = Series(default=v, constant=True)
                     continue
-            params[k] = Parameter(**kws)
+            params[k] = Parameter(default=v, constant=True)
 
     return params
 
 
-def parameterized_class(name, params, bases=Parameterized):
+def parameterized_class(
+    name: str,
+    params: dict[str, Parameter],
+    bases: type[Parameterized] | tuple[type[Parameterized], ...] = Parameterized
+) -> type[Parameterized]:
     """
     Dynamically create a parameterized class with the given name and the
     supplied parameters, inheriting from the specified base(s).
     """
-    if not (isinstance(bases, list) or isinstance(bases, tuple)):
-        bases=[bases]
-    return type(name, tuple(bases), params)
+    if isinstance(bases, type):
+        basecls: tuple[type[Parameterized], ...] = (bases,)
+    else:
+        basecls = tuple(bases)
+    return type(name, basecls, params)
 
 
-def guess_bounds(params, **overrides):
+def guess_bounds(params: dict[str, Parameter], **overrides: tuple[t.Any, t.Any]):
     """
-    Given a dictionary of Parameter instances, return a corresponding
+    Given a dictionary of :class:`Parameter` instances, return a corresponding
     set of copies with the bounds appropriately set.
 
 
@@ -168,7 +271,10 @@ def guess_bounds(params, **overrides):
     return guessed
 
 
-def get_soft_bounds(bounds, softbounds):
+def get_soft_bounds(
+    bounds: tuple[t.Any | None, t.Any | None] | None,
+    softbounds: tuple[t.Any | None, t.Any | None] | None
+) -> tuple[t.Any | None, t.Any | None]:
     """
     For each soft bound (upper and lower), if there is a defined bound
     (not equal to None) and does not exceed the hard bound, then it is
@@ -202,7 +308,7 @@ class Infinity:
     """
     An instance of this class represents an infinite value. Unlike
     Python's float('inf') value, this object can be safely compared
-    with gmpy numeric types across different gmpy versions.
+    with gmpy2 numeric types across different gmpy2 versions.
 
     All operators on Infinity() return Infinity(), apart from the
     comparison and equality operators. Equality works by checking
@@ -286,13 +392,12 @@ class Time(Parameterized):
 
     forever = Infinity()
 
-    label= String(default='Time', doc="""
+    label = String(default='Time', doc="""
          The label given to the Time object. Can be used to convey
          more specific notions of time as appropriate. For instance,
          the label could be 'Simulation Time' or 'Duration'.""")
 
-
-    time_type = Parameter(default=int, constant=True, doc="""
+    time_type: t.Any = Parameter(default=int, constant=True, doc="""
         Callable that Time will use to convert user-specified time
         values into the current time; all times will be of the resulting
         numeric type.
@@ -322,20 +427,20 @@ class Time(Parameterized):
            times in decimal notation, but very slow and needs to be
            installed separately.
 
-         - gmpy.mpq: Allows a natural representation of times in
+         - gmpy2.mpq: Allows a natural representation of times in
            decimal notation, and very fast because it uses the GNU
            Multi-Precision library, but needs to be installed
-           separately and depends on a non-Python library.  gmpy.mpq
-           is gmpy's rational type.
+           separately and depends on a non-Python library.  gmpy2.mpq
+           is gmpy2's rational type.
         """)
 
-    timestep = Parameter(default=1.0,doc="""
+    timestep: t.Any = Parameter(default=1.0,doc="""
         Stepsize to be used with the iterator interface.
         Time can be advanced or decremented by any value, not just
         those corresponding to the stepsize, and so this value is only
         a default.""")
 
-    until = Parameter(default=forever,doc="""
+    until: t.Any = Parameter(default=forever,doc="""
          Declaration of an expected end to time values, if any.  When
          using the iterator interface, iteration will end before this
          value is exceeded.""")
@@ -347,13 +452,11 @@ class Time(Parameterized):
         Typical values for the parameter are 'seconds' (the SI unit
         for time) or subdivisions thereof (e.g. 'milliseconds').""")
 
-
     def __init__(self, **params):
         super().__init__(**params)
         self._time = self.time_type(0)
         self._exhausted = None
         self._pushed_state = []
-
 
     def __eq__(self, other):
         if not isinstance(other, Time):
@@ -364,13 +467,10 @@ class Time(Parameterized):
             return False
         return True
 
-
     def __ne__(self, other):
         return not (self == other)
 
-
     def __iter__(self): return self
-
 
     def __next__(self):
         timestep = self.time_type(self.timestep)
@@ -396,11 +496,12 @@ class Time(Parameterized):
         the current state remains consistent, this is normally the only
         way to change the time_type of an existing Time instance.
         """
-
         if time_type and val is None:
             raise Exception("Please specify a value for the new time_type.")
         if time_type:
             type_param = self.param.objects('existing').get('time_type')
+            if type_param is None:
+                raise ValueError("time_type parameter not found")
             type_param.constant = False
             self.time_type = time_type
             type_param.constant = True
@@ -409,27 +510,22 @@ class Time(Parameterized):
 
         return self._time
 
-
     def advance(self, val):
         self += val
-
 
     def __iadd__(self, other):
         self._time = self._time + self.time_type(other)
         return self
 
-
     def __isub__(self, other):
         self._time = self._time - self.time_type(other)
         return self
-
 
     def __enter__(self):
         """Enter the context and push the current state."""
         self._pushed_state.append((self._time, self.timestep, self.until))
         self.in_context = True
         return self
-
 
     def __exit__(self, exc, *args):
         """
@@ -451,8 +547,7 @@ class Time(Parameterized):
 # Dynamic/Number
 #-----------------------------------------------------------------------------
 
-
-class Dynamic(Parameter):
+class Dynamic(Parameter[_T]):
     """
     Parameter whose value can be generated dynamically by a callable
     object.
@@ -464,14 +559,14 @@ class Dynamic(Parameter):
     Note that at present, the callable object must allow attributes
     to be set on itself.
 
-    If set as time_dependent, setting the Dynamic.time_fn allows the
+    If set as ``time_dependent``, setting the ``Dynamic.time_fn`` allows the
     production of dynamic values to be controlled: a new value will be
-    produced only if the current value of time_fn is different from
+    produced only if the current value of ``time_fn`` is different from
     what it was the last time the parameter value was requested.
 
-    By default, the Dynamic parameters are not time_dependent so that
+    By default, the Dynamic parameters are not ``time_dependent`` so that
     new values are generated on every call regardless of the time. The
-    default time_fn used when time_dependent is a single Time instance
+    default ``time_fn`` used when ``time_dependent`` is a single :class:`Time` instance
     that allows general manipulations of time. It may be set to some
     other callable as required so long as a number is returned on each
     call.
@@ -480,34 +575,61 @@ class Dynamic(Parameter):
     time_fn = Time()
     time_dependent = False
 
-    @typing.overload
-    def __init__(
-        self, default=None, *,
-        doc=None, label=None, precedence=None, instantiate=False, constant=False,
-        readonly=False, pickle_default_value=True, allow_None=False, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+    if t.TYPE_CHECKING:
 
-    def __init__(self, default=Undefined, **params):
+        @t.overload
+        def __init__(
+            self: Dynamic[t.Any],
+            default: t.Any = ...,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Dynamic[t.Any | None],
+            default: t.Any | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **params: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: t.Any | None = Undefined,
+        *,
+        allow_None=t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
         """
         Call the superclass's __init__ and set instantiate=True if the
         default is dynamic.
         """
-        super().__init__(default=default, **params)
+        super().__init__(default=default, allow_None=allow_None, **params)  # ty: ignore[no-matching-overload]
 
         if callable(self.default):
             self._set_instantiate(True)
             self._initialize_generator(self.default)
 
-
-    def _initialize_generator(self,gen,obj=None):
-        """
-        Add 'last time' and 'last value' attributes to the generator.
-        """
+    def _initialize_generator(self, gen, obj: Parameterized | None = None):
+        """Add 'last time' and 'last value' attributes to the generator."""
         # Could use a dictionary to hold these things.
-        if hasattr(obj,"_Dynamic_time_fn"):
-            gen._Dynamic_time_fn = obj._Dynamic_time_fn
+        if obj is not None and hasattr(obj, "_Dynamic_time_fn"):
+            gen._Dynamic_time_fn = obj._Dynamic_time_fn  # type: ignore[attribute-access]
 
         gen._Dynamic_last = None
         # Would have usede None for this, but can't compare a fixedpoint
@@ -517,23 +639,36 @@ class Dynamic(Parameter):
         gen._saved_Dynamic_last = []
         gen._saved_Dynamic_time = []
 
+    def _resolve_dynamic(
+        self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
+    ) -> tuple[t.Any, bool]:
+        """
+        Return ``(value, is_dynamic)`` for this Parameter.
 
-    def __get__(self,obj,objtype):
+        Fetches the stored value once and, if it is a generator, asks it to
+        produce a value. Subclasses that need to know whether the value was
+        dynamically generated should use this rather than calling ``__get__``
+        and ``_value_is_dynamic`` in turn, which resolves the value twice.
+        """
+        gen = super().__get__(obj, objtype)
+        # Generators are always callable, so this avoids the more expensive
+        # hasattr() probe for the common case of a plain, static value.
+        if callable(gen) and hasattr(gen, '_Dynamic_last'):
+            return self._produce_value(gen), True
+        return gen, False
+
+    def __get__(
+        self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
+    ) -> _T:
         """
         Call the superclass's __get__; if the result is not dynamic
         return that result, otherwise ask that result to produce a
         value and return it.
         """
-        gen = super().__get__(obj,objtype)
-
-        if not hasattr(gen,'_Dynamic_last'):
-            return gen
-        else:
-            return self._produce_value(gen)
-
+        return t.cast("_T", self._resolve_dynamic(obj, objtype)[0])
 
     @instance_descriptor
-    def __set__(self,obj,val):
+    def __set__(self, obj: Parameterized | None, val: _T):
         """
         Call the superclass's set and keep this parameter's
         instantiate value up to date (dynamic parameters
@@ -541,14 +676,15 @@ class Dynamic(Parameter):
 
         If val is dynamic, initialize it as a generator.
         """
-        super().__set__(obj,val)
+        super().__set__(obj, val)
 
         dynamic = callable(val)
-        if dynamic: self._initialize_generator(val,obj)
-        if obj is None: self._set_instantiate(dynamic)
+        if dynamic:
+            self._initialize_generator(val, obj)
+        if obj is None:
+            self._set_instantiate(dynamic)
 
-
-    def _produce_value(self,gen,force=False):
+    def _produce_value(self, gen, force: bool = False):
         """
         Return a value from gen.
 
@@ -560,8 +696,7 @@ class Dynamic(Parameter):
         value will be produced and returned. Otherwise, the last value
         gen produced will be returned.
         """
-
-        if hasattr(gen,"_Dynamic_time_fn"):
+        if hasattr(gen, "_Dynamic_time_fn"):
             time_fn = gen._Dynamic_time_fn
         else:
             time_fn = self.time_fn
@@ -573,7 +708,7 @@ class Dynamic(Parameter):
 
             time = time_fn()
 
-            if force or time!=gen._Dynamic_time:
+            if force or time != gen._Dynamic_time:
                 value = _produce_value(gen)
                 gen._Dynamic_last = value
                 gen._Dynamic_time = time
@@ -582,69 +717,62 @@ class Dynamic(Parameter):
 
         return value
 
-
-    def _value_is_dynamic(self,obj,objtype=None):
+    def _value_is_dynamic(
+        self,
+        obj: Parameterized | type[Parameterized] | None,
+        objtype: type[Parameterized] | None = None
+    ) -> bool:
         """
         Return True if the parameter is actually dynamic (i.e. the
         value is being generated).
         """
-        return hasattr(super().__get__(obj,objtype),'_Dynamic_last')
+        return hasattr(t.cast("t.Any", super()).__get__(obj, objtype), '_Dynamic_last')
 
-
-    def _inspect(self,obj,objtype=None):
+    def _inspect(
+        self,
+        obj: Parameterized | type[Parameterized],
+        objtype: type[Parameterized] | None = None
+    ) -> t.Any:
         """Return the last generated value for this parameter."""
-        gen=super().__get__(obj,objtype)
+        gen = t.cast("t.Any", super()).__get__(obj, objtype)
 
         if hasattr(gen,'_Dynamic_last'):
             return gen._Dynamic_last
         else:
             return gen
 
-
-    def _force(self,obj,objtype=None):
+    def _force(
+        self,
+        obj: Parameterized | type[Parameterized],
+        objtype: type[Parameterized] | None = None
+    ) -> t.Any:
         """Force a new value to be generated, and return it."""
-        gen=super().__get__(obj,objtype)
+        gen = t.cast("t.Any", super()).__get__(obj, objtype)
 
         if hasattr(gen,'_Dynamic_last'):
-            return self._produce_value(gen,force=True)
+            return self._produce_value(gen, force=True)
         else:
             return gen
 
 
-class __compute_set_hook:
-    """Remove when set_hook is removed"""
-    def __call__(self, p):
-        return _identity_hook
-
-    def __repr__(self):
-        return repr(self.sig)
-
-    @property
-    def sig(self):
-        return None
-
-
-_compute_set_hook = __compute_set_hook()
-
-
-class Number(Dynamic):
+class Number(Dynamic[_T]):
     """
-    A numeric Dynamic Parameter, with a default value and optional bounds.
+    A numeric :class:`Dynamic` Parameter, with a default value and optional bounds.
 
     There are two types of bounds: ``bounds`` and
     ``softbounds``.  ``bounds`` are hard bounds: the parameter must
     have a value within the specified range.  The default bounds are
-    (None,None), meaning there are actually no hard bounds.  One or
+    ``(None, None)``, meaning there are actually no hard bounds. One or
     both bounds can be set by specifying a value
-    (e.g. bounds=(None,10) means there is no lower bound, and an upper
+    (e.g. ``bounds=(None, 10)`` means there is no lower bound, and an upper
     bound of 10). Bounds are inclusive by default, but exclusivity
     can be specified for each bound by setting inclusive_bounds
-    (e.g. inclusive_bounds=(True,False) specifies an exclusive upper
+    (e.g. ``inclusive_bounds=(True, False)`` specifies an exclusive upper
     bound).
 
-    Number is also a type of Dynamic parameter, so its value
+    Number is also a type of :class:`Dynamic` parameter, so its value
     can be set to a callable to get a dynamically generated
-    number (see Dynamic).
+    number.
 
     When not being dynamically generated, bounds are checked when a
     Number is created or set. Using a default value outside the hard
@@ -653,11 +781,11 @@ class Number(Dynamic):
     of a Number is requested. A generated value that is not numeric,
     or is outside the hard bounds, results in an exception.
 
-    As a special case, if allow_None=True (which is true by default if
-    the parameter has a default of None when declared) then a value
-    of None is also allowed.
+    As a special case, if ``allow_None=True`` (which is true by default if
+    the parameter has a default of ``None`` when declared) then a value
+    of ``None`` is also allowed.
 
-    A separate function set_in_bounds() is provided that will
+    A separate method :meth:`set_in_bounds` is provided that will
     silently crop the given value into the legal range, for use
     in, for instance, a GUI.
 
@@ -672,54 +800,135 @@ class Number(Dynamic):
 
     """
 
-    __slots__ = ['bounds', 'softbounds', 'inclusive_bounds', 'set_hook', 'step']
+    __slots__ = ['bounds', 'softbounds', 'inclusive_bounds', 'step']
 
-    _slot_defaults = _dict_update(
+    _slot_defaults = dict(
         Dynamic._slot_defaults, default=0.0, bounds=None, softbounds=None,
-        inclusive_bounds=(True,True), step=None, set_hook=_compute_set_hook,
+        inclusive_bounds=(True,True), step=None,
     )
 
-    @typing.overload
+    bounds: tuple[float | int | None, float | int | None] | None
+    softbounds: tuple[float | int | None, float | int | None] | None
+    inclusive_bounds: tuple[bool, bool]
+    step: float | int | None
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Number[float | int],
+            default: float | int = 0.0,
+            *,
+            bounds: tuple[float | int | None, float | int | None] | None = None,
+            softbounds: tuple[float | int | None, float | int | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: float | int | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+            set_hook: t.Callable[..., t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Number[float | int | None],
+            default: float | int = 0.0,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_NumberInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Number[float | int | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_NumberInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Number[float | int | None],
+            default: float | int | None = None,
+            *,
+            allow_None: bool = False,
+            **kwargs: Unpack[_NumberInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=0.0, *, bounds=None, softbounds=None, inclusive_bounds=(True,True), step=None, set_hook=None,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, bounds=Undefined, softbounds=Undefined,
-                 inclusive_bounds=Undefined, step=Undefined, set_hook=Undefined, **params):
+        default: float | int | None = t.cast("float | int | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        bounds: tuple[float | int | None, float | int | None] | None = t.cast(  # pyrefly: ignore[bad-argument-type]
+            "tuple[float | int | None, float | int | None] | None", Undefined
+        ),
+        softbounds: tuple[float | int | None, float | int | None] | None = t.cast(  # pyrefly: ignore[bad-argument-type]
+            "tuple[float | int | None, float | int | None] | None", Undefined
+        ),
+        inclusive_bounds: tuple[bool, bool] = t.cast("tuple[bool, bool]", Undefined),  # pyrefly: ignore[bad-argument-type]
+        step: float | int | None = t.cast("float | int | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        set_hook: t.Callable[..., t.Any] | None = t.cast("t.Callable[..., t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
         """
         Initialize this parameter object and store the bounds.
 
         Non-dynamic default values are checked against the bounds.
         """
-        super().__init__(default=default, **params)
-        self.set_hook = set_hook
-        self.bounds = bounds
-        self.inclusive_bounds = inclusive_bounds
-        self.softbounds = softbounds
-        self.step = step
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
+        )
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        if inclusive_bounds is not Undefined:
+            object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
+        if softbounds is not Undefined:
+            object.__setattr__(self, 'softbounds', softbounds)
+        if step is not Undefined:
+            object.__setattr__(self, 'step', step)
         self._validate(self.default)
 
-    def __get__(self, obj, objtype):
-        """
-        Same as the superclass's __get__, but if the value was
-        dynamically generated, check the bounds.
-        """
-        result = super().__get__(obj, objtype)
+    def __get__(
+        self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
+    ) -> _T:
+        """Retrieve the value of the attribute, checking bounds if dynamically generated.
 
-        # Should be able to optimize this commonly used method by
-        # avoiding extra lookups (e.g. _value_is_dynamic() is also
-        # looking up 'result' - should just pass it in).
-        if self._value_is_dynamic(obj, objtype):
+        Parameters
+        ----------
+        obj: Parameterized | None
+            The instance the attribute is accessed on, or `None` for class access.
+        objtype: type[Parameterized]
+            The class that owns the attribute.
+
+        Returns
+        -------
+        The value of the attribute, potentially after applying bounds checks.
+        """
+        # Resolve the value and its dynamism in one pass. Calling
+        # super().__get__() and then _value_is_dynamic() would walk the
+        # descriptor chain twice, which is expensive on this very hot method.
+        result, is_dynamic = self._resolve_dynamic(obj, objtype)
+        if is_dynamic:
             self._validate(result)
         return result
 
-    def set_in_bounds(self,obj,val):
+    def set_in_bounds(self, obj: Parameterized, val: t.Any) -> None:
         """
         Set to the given value, but cropped to be within the legal bounds.
         All objects are accepted, and no exceptions will be raised.  See
@@ -729,9 +938,9 @@ class Number(Dynamic):
             bounded_val = self.crop_to_bounds(val)
         else:
             bounded_val = val
-        super().__set__(obj, bounded_val)
+        super().__set__(obj, t.cast("t.Any", bounded_val))  # ty: ignore[redundant-cast]
 
-    def crop_to_bounds(self, val):
+    def crop_to_bounds(self, val: t.Any) -> t.Any:
         """
         Return the given value cropped to be within the hard bounds
         for this parameter.
@@ -771,7 +980,12 @@ class Number(Dynamic):
 
         return val
 
-    def _validate_bounds(self, val, bounds, inclusive_bounds):
+    def _validate_bounds(
+        self,
+        val: t.Any,
+        bounds: tuple[t.Any | None, t.Any | None] | None,
+        inclusive_bounds: tuple[bool, bool]
+    ) -> None:
         if bounds is None or (val is None and self.allow_None) or callable(val):
             return
         vmin, vmax = bounds
@@ -804,26 +1018,26 @@ class Number(Dynamic):
                         f"{vmin}, not {val}."
                     )
 
-    def _validate_value(self, val, allow_None):
-        if (allow_None and val is None) or callable(val):
+    def _validate_value(self, value: t.Any, allow_None: bool) -> None:
+        if (allow_None and value is None) or (callable(value) and not inspect.isgeneratorfunction(value)):
             return
 
-        if not _is_number(val):
+        if not _is_number(value):
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes numeric values, "
-                f"not {type(val)}."
+                f"not {type(value)}."
             )
 
-    def _validate_step(self, val, step):
+    def _validate_step(self, val: t.Any, step: t.Any) -> None:
         if step is not None and not _is_number(step):
             raise ValueError(
                 f"{_validate_error_prefix(self, 'step')} can only be "
                 f"None or a numeric value, not {type(step)}."
             )
 
-    def _validate(self, val):
+    def _validate(self, val: t.Any) -> None:
         """
-        Checks that the value is numeric and that it is within the hard
+        Check that the value is numeric and that it is within the hard
         bounds; if not, an exception is raised.
         """
         self._validate_value(val, self.allow_None)
@@ -833,33 +1047,90 @@ class Number(Dynamic):
     def get_soft_bounds(self):
         return get_soft_bounds(self.bounds, self.softbounds)
 
-    def __setstate__(self,state):
+    def __setstate__(self, state: dict[str, t.Any]) -> None:
+        # Pickling backward compatibility
         if 'step' not in state:
             state['step'] = None
 
         super().__setstate__(state)
 
 
+class Integer(Number[_T]):
+    """Numeric Parameter required to be an Integer."""
 
-class Integer(Number):
-    """Numeric Parameter required to be an Integer"""
+    _slot_defaults = {**Number._slot_defaults, 'default': 0}
 
-    _slot_defaults = _dict_update(Number._slot_defaults, default=0)
+    if t.TYPE_CHECKING:
 
-    def _validate_value(self, val, allow_None):
-        if callable(val):
+        @t.overload
+        def __init__(
+            self: Integer[int],
+            default: int = 0,
+            *,
+            bounds: tuple[int | None, int | None] | None = None,
+            softbounds: tuple[int | None, int | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: int | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+            set_hook: t.Callable[..., t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Integer[int | None],
+            default: int = 0,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_IntegerInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Integer[int | None],
+            default: None = None,
+            *,
+            allow_None: bool = False,
+            **kwargs: Unpack[_IntegerInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: int | None = t.cast("int | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_IntegerInitKwargs]
+    ) -> None:
+        super().__init__(default=default, allow_None=allow_None, **kwargs)  # type: ignore[misc]  # ty: ignore[no-matching-overload]
+
+    def _validate_value(self, value: t.Any, allow_None: bool) -> None:
+        if callable(value):
             return
 
-        if allow_None and val is None:
+        if allow_None and value is None:
             return
 
-        if not isinstance(val, _int_types):
+        if not isinstance(value, _int_types):
             raise ValueError(
                 f"{_validate_error_prefix(self)} must be an integer, "
-                f"not {type(val)}."
+                f"not {type(value)}."
             )
 
-    def _validate_step(self, val, step):
+    def _validate_step(self, val: t.Any, step: t.Any) -> None:
         if step is not None and not isinstance(step, int):
             raise ValueError(
                 f"{_validate_error_prefix(self, 'step')} can only be "
@@ -867,77 +1138,147 @@ class Integer(Number):
             )
 
 
-class Magnitude(Number):
+class Magnitude(Number[_T]):
     """Numeric Parameter required to be in the range [0.0-1.0]."""
 
-    _slot_defaults = _dict_update(Number._slot_defaults, default=1.0, bounds=(0.0,1.0))
+    _slot_defaults = {**Number._slot_defaults, 'default': 1.0, 'bounds': (0.0, 1.0)}
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+        @t.overload
+        def __init__(
+            self: Magnitude[float],
+            default: float = 1.0,
+            *,
+            bounds: tuple[float | None, float | None] | None = (0.0, 1.0),
+            softbounds: tuple[float | None, float | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: float | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Magnitude[float | None],
+            default: float | None = 1.0,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=1.0, *, bounds=(0.0, 1.0), softbounds=None, inclusive_bounds=(True,True), step=None, set_hook=None,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    def __init__(self, default=Undefined, *, bounds=Undefined, softbounds=Undefined,
-                 inclusive_bounds=Undefined, step=Undefined, set_hook=Undefined, **params):
-        super().__init__(
-            default=default, bounds=bounds, softbounds=softbounds,
-            inclusive_bounds=inclusive_bounds, step=step, set_hook=set_hook, **params
+        default: float | None = t.cast("float | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_NumberInitKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
         )
 
 
-class Date(Number):
-    """
-    Date parameter of datetime or date type.
-    """
+class Date(Number[_T]):
+    """Date parameter of datetime or date type."""
 
-    _slot_defaults = _dict_update(Number._slot_defaults, default=None)
+    _slot_defaults = {**Number._slot_defaults, 'default': None}
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(  # type: ignore[inconsistent-overload]
+            self: Date[dt.datetime | dt.date],
+            default: dt.datetime | dt.date | None = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+            bounds: tuple[t.Any | None, t.Any | None] | None = None,
+            softbounds: tuple[t.Any | None, t.Any | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: t.Any | None = None,
+            set_hook: t.Callable[..., t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(  # type: ignore[inconsistent-overload]
+            self: Date[dt.datetime | dt.date | None],
+            default: dt.datetime | dt.date | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_DateInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, bounds=None, softbounds=None, inclusive_bounds=(True,True), step=None, set_hook=None,
-        doc=None, label=None, precedence=None, instantiate=False, constant=False,
-        readonly=False, pickle_default_value=True, allow_None=False, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+        default=None,
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_DateInitKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, allow_None=allow_None, **kwargs
+        )
 
-    def __init__(self, default=Undefined, **kwargs):
-        super().__init__(default=default, **kwargs)
-
-    def _validate_value(self, val, allow_None):
+    def _validate_value(self, value: t.Any, allow_None: bool) -> None:
         """
-        Checks that the value is numeric and that it is within the hard
+        Check that the value is numeric and that it is within the hard
         bounds; if not, an exception is raised.
         """
-        if self.allow_None and val is None:
+        if self.allow_None and value is None:
             return
 
-        if not isinstance(val, dt_types) and not (allow_None and val is None):
+        if callable(value) and not inspect.isgeneratorfunction(value):
+            return
+
+        if not isinstance(value, _dt_types) and not (allow_None and value is None):
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes datetime and "
-                f"date types, not {type(val)}."
+                f"date types, not {type(value)}."
             )
 
-    def _validate_step(self, val, step):
-        if step is not None and not isinstance(step, dt_types):
+    def _validate_step(self, val: t.Any, step: t.Any) -> None:
+        if step is not None and not isinstance(step, _dt_types):
             raise ValueError(
                 f"{_validate_error_prefix(self, 'step')} can only be None, "
                 f"a datetime or date type, not {type(step)}."
             )
 
-    def _validate_bounds(self, val, bounds, inclusive_bounds):
+    def _validate_bounds(self, val: t.Any, bounds: tuple[t.Any | None, t.Any | None] | None, inclusive_bounds: tuple[bool, bool]) -> None:
         val = _to_datetime(val)
-        bounds = None if bounds is None else map(_to_datetime, bounds)
+        bounds = None if bounds is None else t.cast(
+            "tuple[t.Any | None, t.Any | None]",
+            tuple(map(_to_datetime, bounds)),
+        )
         return super()._validate_bounds(val, bounds, inclusive_bounds)
 
     @classmethod
-    def serialize(cls, value):
+    def serialize(cls, value: dt.datetime | dt.date | None) -> str | None:
         if value is None:
             return None
         if not isinstance(value, (dt.datetime, dt.date)): # i.e np.datetime64
@@ -945,46 +1286,83 @@ class Date(Number):
         return value.strftime("%Y-%m-%dT%H:%M:%S.%f")
 
     @classmethod
-    def deserialize(cls, value):
+    def deserialize(cls, value: str | None) -> dt.datetime | None:
         if value == 'null' or value is None:
             return None
         return dt.datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
 
 
-class CalendarDate(Number):
-    """
-    Parameter specifically allowing dates (not datetimes).
-    """
+class CalendarDate(Number[_T]):
+    """Parameter specifically allowing dates (not datetimes)."""
 
-    _slot_defaults = _dict_update(Number._slot_defaults, default=None)
+    _slot_defaults = {**Number._slot_defaults, 'default': None}
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(  # type: ignore[inconsistent-overload]
+            self: CalendarDate[dt.date],
+            default: dt.date | None = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+            bounds: tuple[dt.date | None, dt.date | None] | None = None,
+            softbounds: tuple[dt.date | None, dt.date | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: int | None = None,
+            set_hook: t.Callable[..., t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(  # type: ignore[inconsistent-overload]
+            self: CalendarDate[dt.date | None],
+            default: dt.date | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_CalendarDateInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, bounds=None, softbounds=None, inclusive_bounds=(True,True), step=None, set_hook=None,
-        doc=None, label=None, precedence=None, instantiate=False, constant=False,
-        readonly=False, pickle_default_value=True, allow_None=False, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+        default: dt.date | None = t.cast("dt.date | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_CalendarDateInitKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
+        )
 
-    def __init__(self, default=Undefined, **kwargs):
-        super().__init__(default=default, **kwargs)
-
-    def _validate_value(self, val, allow_None):
+    def _validate_value(self, value, allow_None):
         """
-        Checks that the value is numeric and that it is within the hard
+        Check that the value is numeric and that it is within the hard
         bounds; if not, an exception is raised.
         """
-        if self.allow_None and val is None:
+        if self.allow_None and value is None:
             return
 
-        if (not isinstance(val, dt.date) or isinstance(val, dt.datetime)) and not (allow_None and val is None):
+        if callable(value) and not inspect.isgeneratorfunction(value):
+            return
+
+        if (not isinstance(value, dt.date) or isinstance(value, dt.datetime)) and not (allow_None and value is None):
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes date types."
             )
 
-    def _validate_step(self, val, step):
+    def _validate_step(self, val: t.Any, step: t.Any) -> None:
         if step is not None and not isinstance(step, dt.date):
             raise ValueError(
                 f"{_validate_error_prefix(self, 'step')} can only be None or "
@@ -992,13 +1370,13 @@ class CalendarDate(Number):
             )
 
     @classmethod
-    def serialize(cls, value):
+    def serialize(cls, value: dt.date | None) -> str | None:
         if value is None:
             return None
         return value.strftime("%Y-%m-%d")
 
     @classmethod
-    def deserialize(cls, value):
+    def deserialize(cls, value: str | None) -> dt.date | None:
         if value == 'null' or value is None:
             return None
         return dt.datetime.strptime(value, "%Y-%m-%d").date()
@@ -1007,57 +1385,98 @@ class CalendarDate(Number):
 # Boolean
 #-----------------------------------------------------------------------------
 
-class Boolean(Parameter):
+class Boolean(Parameter[_T]):
     """Binary or tristate Boolean Parameter."""
 
-    _slot_defaults = _dict_update(Parameter._slot_defaults, default=False)
+    _slot_defaults = dict(Parameter._slot_defaults, default=False)
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Boolean[bool],
+            default: bool = False,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Boolean[bool | None],
+            default: bool | None = False,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Boolean[bool | None],
+            default: None = None,
+            *,
+            allow_None: bool = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=False, *,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, **params):
-        super().__init__(default=default, **params)
+        default: bool | None = t.cast("bool | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]
+            default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
+        )
         self._validate(self.default)
 
-    def _validate_value(self, val, allow_None):
+    def _validate_value(self, value: t.Any, allow_None: bool) -> None:
         if allow_None:
-            if not isinstance(val, bool) and val is not None:
+            if not isinstance(value, bool) and value is not None:
                 raise ValueError(
                     f"{_validate_error_prefix(self)} only takes a "
-                    f"boolean value or None, not {val!r}."
+                    f"boolean value or None, not {value!r}."
                 )
-        elif not isinstance(val, bool):
+        elif not isinstance(value, bool):
             raise ValueError(
                 f"{_validate_error_prefix(self)} must be True or False, "
-                f"not {val!r}."
+                f"not {value!r}."
             )
 
-    def _validate(self, val):
+    def _validate(self, val: t.Any) -> None:
         self._validate_value(val, self.allow_None)
 
 
 class Event(Boolean):
     """
     An Event Parameter is one whose value is intimately linked to the
-    triggering of events for watchers to consume. Event has a Boolean
-    value, which when set to True triggers the associated watchers (as
+    triggering of events for watchers to consume. Event has a boolean
+    value, which when set to ``True`` triggers the associated watchers (as
     any Parameter does) and then is automatically set back to
-    False. Conversely, if events are triggered directly via `.trigger`,
-    the value is transiently set to True (so that it's clear which of
+    ``False``. Conversely, if events are triggered directly via
+    :meth:`~parameterized.Parameters.trigger`, the value is transiently set
+    to ``True`` (so that it's clear which of
     many parameters being watched may have changed), then restored to
-    False when the triggering completes. An Event parameter is thus like
-    a momentary switch or pushbutton with a transient True value that
-    serves only to launch some other action (e.g. via a param.depends
+    ``False`` when the triggering completes. An Event parameter is thus like
+    a momentary switch or pushbutton with a transient ``True`` value that
+    serves only to launch some other action (e.g. via a :func:`depends`
     decorator), rather than encapsulating the action itself as
-    param.Action does.
+    :class:`param.Action` does.
     """
 
     # _autotrigger_value specifies the value used to set the parameter
@@ -1065,21 +1484,10 @@ class Event(Boolean):
     # value change is then what triggers the watcher callbacks.
     __slots__ = ['_autotrigger_value', '_mode', '_autotrigger_reset_value']
 
-    @typing.overload
-    def __init__(
-        self,
-        default=False, *,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self,default=False,**params):
-        self._autotrigger_value = True
-        self._autotrigger_reset_value = False
-        self._mode = 'set-reset'
+    def __init__(self, default=False, **params):
+        object.__setattr__(self, '_autotrigger_value', True)
+        object.__setattr__(self, '_autotrigger_reset_value', False)
+        object.__setattr__(self, '_mode', 'set-reset')
         # Mode can be one of 'set', 'set-reset' or 'reset'
 
         # 'set' is normal Boolean parameter behavior when set with a value.
@@ -1089,12 +1497,8 @@ class Event(Boolean):
         # 'reset' applies the reset from True to False without
         # triggering watched callbacks
 
-        # This _mode attribute is one of the few places where a specific
-        # parameter has a special behavior that is relied upon by the
-        # core functionality implemented in
-        # parameterized.py. Specifically, the set_param method
-        # temporarily sets this attribute in order to disable resetting
-        # back to False while triggered callbacks are executing
+        # Parameters.update defers the reset until its watchers have run.
+        # The override must not change the mode of a shared descriptor.
         super().__init__(default=default,**params)
 
     def _reset_event(self, obj, val):
@@ -1107,9 +1511,13 @@ class Event(Boolean):
 
     @instance_descriptor
     def __set__(self, obj, val):
-        if self._mode in ['set-reset', 'set']:
+        state = _local_watch_state(self.owner if obj is None else obj)
+        mode = self._mode
+        if state is not None and state.event_modes and self.name is not None:
+            mode = state.event_modes.get(self.name, mode)
+        if mode in ['set-reset', 'set']:
             super().__set__(obj, val)
-        if self._mode in ['set-reset', 'reset']:
+        if mode in ['set-reset', 'reset']:
             self._reset_event(obj, val)
 
 #-----------------------------------------------------------------------------
@@ -1131,55 +1539,112 @@ class __compute_length_of_default:
 _compute_length_of_default = __compute_length_of_default()
 
 
-class Tuple(Parameter):
+class Tuple(Parameter[_T]):
     """A tuple Parameter (e.g. ('a',7.6,[3,5])) with a fixed tuple length."""
 
     __slots__ = ['length']
 
-    _slot_defaults = _dict_update(Parameter._slot_defaults, default=(0,0), length=_compute_length_of_default)
+    _slot_defaults = dict(Parameter._slot_defaults, default=(0,0), length=_compute_length_of_default)
 
-    @typing.overload
+    length: int | None
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Tuple[tuple[t.Any, ...]],
+            default: tuple[t.Any, ...] = (0, 0),
+            *,
+            length: int | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Tuple[tuple[t.Any, ...] | None],
+            default: tuple[t.Any, ...] | None = (0, 0),
+            *,
+            length: int | None = None,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Tuple[tuple[t.Any, ...] | None],
+            default: None,
+            *,
+            length: int | None = None,
+            allow_None: bool = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Tuple[tuple[t.Any, ...] | None],
+            default: tuple[t.Any, ...] | None = None,
+            *,
+            length: int | None = None,
+            allow_None: bool = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=(0,0), *, length=None,
-        doc=None, label=None, precedence=None, instantiate=False, constant=False,
-        readonly=False, pickle_default_value=True, allow_None=False, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, length=Undefined, **params):
+        default=t.cast("tuple[t.Any, ...] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        length: int | None = t.cast("int | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
         """
         Initialize a tuple parameter with a fixed length (number of
         elements).  The length is determined by the initial default
         value, if any, and must be supplied explicitly otherwise.  The
         length is not allowed to change after instantiation.
         """
-        super().__init__(default=default, **params)
+        super().__init__(  # type: ignore[misc, call-overload]
+            default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
+        )
         if length is Undefined and self.default is None:
             raise ValueError(
                 f"{_validate_error_prefix(self, 'length')} must be "
                 "specified if no default is supplied."
             )
         elif default is not Undefined and default:
-            self.length = len(default)
-        else:
-            self.length = length
+            object.__setattr__(self, 'length', len(default))
+        elif length is not Undefined:
+            object.__setattr__(self, 'length', length)
         self._validate(self.default)
 
-    def _validate_value(self, val, allow_None):
-        if val is None and allow_None:
+    def _validate_value(self, value, allow_None):
+        if value is None and allow_None:
             return
 
-        if not isinstance(val, tuple):
+        if not isinstance(value, tuple):
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes a tuple value, "
-                f"not {type(val)}."
+                f"not {type(value)}."
             )
 
     def _validate_length(self, val, length):
-        if val is None and self.allow_None:
+        if val is None:
             return
 
         if not len(val) == length:
@@ -1205,14 +1670,83 @@ class Tuple(Parameter):
         return tuple(value) # As JSON has no tuple representation
 
 
-class NumericTuple(Tuple):
+class NumericTuple(Tuple[_T]):
     """A numeric tuple Parameter (e.g. (4.5,7.6,3)) with a fixed tuple length."""
 
-    def _validate_value(self, val, allow_None):
-        super()._validate_value(val, allow_None)
-        if allow_None and val is None:
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: NumericTuple[tuple[float, ...]],
+            default: tuple[float, ...] = (0.0, 0.0),
+            *,
+            length: int | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: NumericTuple[tuple[float, ...] | None],
+            default: tuple[float, ...] | None = (0.0, 0.0),
+            *,
+            length: int | None = None,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: NumericTuple[tuple[float, ...] | None],
+            default: None,
+            *,
+            length: int | None = None,
+            allow_None: bool = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: NumericTuple[tuple[float, ...] | None],
+            default: tuple[float, ...] | None = None,
+            *,
+            length: int | None = None,
+            allow_None: bool = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: tuple[float, ...] | None = t.cast("tuple[float, ...] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        length: int | None = t.cast("int | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        super().__init__( # type: ignore[misc]  # ty: ignore[no-matching-overload]
+            default=default, length=length, allow_None=allow_None, **params
+        )
+
+    def _validate_value(self, value, allow_None):
+        super()._validate_value(value, allow_None)
+        if allow_None and value is None:
             return
-        for n in val:
+        for n in value:
             if _is_number(n):
                 continue
             raise ValueError(
@@ -1221,55 +1755,145 @@ class NumericTuple(Tuple):
             )
 
 
-class XYCoordinates(NumericTuple):
+class XYCoordinates(NumericTuple[_T]):
     """A NumericTuple for an X,Y coordinate."""
 
-    _slot_defaults = _dict_update(NumericTuple._slot_defaults, default=(0.0, 0.0))
+    _slot_defaults = {**NumericTuple._slot_defaults, 'default': (0.0, 0.0)}
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: XYCoordinates[tuple[float, float]],
+            default: tuple[float, float] = (0.0, 0.0),
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: XYCoordinates[tuple[float, float] | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **params: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: XYCoordinates[tuple[float, float] | None],
+            default: tuple[float, float] | None = None,
+            *,
+            allow_None: bool = False,
+            **params: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=(0.0, 0.0), *, length=None,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+        default: tuple[float, float] | None = t.cast("tuple[float, float] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        super().__init__( # type: ignore[misc]  # ty: ignore[no-matching-overload]
+            default=default,
+            length=2,
+            allow_None=allow_None,
+            **params
+        )
 
-    def __init__(self, default=Undefined, **params):
-        super().__init__(default=default, length=2, **params)
 
-
-class Range(NumericTuple):
-    """
-    A numeric range with optional bounds and softbounds.
-    """
+class Range(NumericTuple[_T]):
+    """A numeric range with optional bounds and softbounds."""
 
     __slots__ = ['bounds', 'inclusive_bounds', 'softbounds', 'step']
 
-    _slot_defaults = _dict_update(
-        NumericTuple._slot_defaults, default=None, bounds=None,
-        inclusive_bounds=(True,True), softbounds=None, step=None
-    )
+    _slot_defaults = {
+        **NumericTuple._slot_defaults,
+        'default': None,
+        'bounds': None,
+        'inclusive_bounds': (True, True),
+        'softbounds': None,
+        'step': None,
+    }
 
-    @typing.overload
-    def __init__(
+    bounds: tuple[float, float] | None
+    inclusive_bounds: tuple[bool, bool]
+    softbounds: tuple[float, float] | None
+    step: float | None
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Range[tuple[float, float]],
+            default: tuple[float, float] = (0.0, 0.0),
+            *,
+            bounds: tuple[float, float] | None = None,
+            softbounds: tuple[float, float] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: float | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Range[tuple[float, float] | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **params: Unpack[_RangeInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(  # type: ignore[call-overload, misc]
         self,
-        default=None, *, bounds=None, softbounds=None, inclusive_bounds=(True,True), step=None, length=None,
-        doc=None, label=None, precedence=None, instantiate=False, constant=False,
-        readonly=False, pickle_default_value=True, allow_None=False, per_instance=True,
-        allow_refs=False, nested_refs=False
+        default: tuple[float, float] | None = t.cast("tuple[float, float] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        bounds: tuple[float, float] | None = t.cast("tuple[float, float] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        softbounds: tuple[float, float] | None = t.cast("tuple[float, float] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        inclusive_bounds: tuple[bool, bool] = t.cast("tuple[bool, bool]", Undefined),  # pyrefly: ignore[bad-argument-type]
+        step: float | None = t.cast("float | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
     ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, bounds=Undefined, softbounds=Undefined,
-                 inclusive_bounds=Undefined, step=Undefined, **params):
-        self.bounds = bounds
-        self.inclusive_bounds = inclusive_bounds
-        self.softbounds = softbounds
-        self.step = step
-        super().__init__(default=default,length=2,**params)
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        if inclusive_bounds is not Undefined:
+            object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
+        if softbounds is not Undefined:
+            object.__setattr__(self, 'softbounds', softbounds)
+        if step is not Undefined:
+            object.__setattr__(self, 'step', step)
+        super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
 
     def _validate(self, val):
         super()._validate(val)
@@ -1290,8 +1914,8 @@ class Range(NumericTuple):
                     f"{_validate_error_prefix(self, 'step')} cannot be 0."
                 )
 
-    def _validate_order(self, val, step, allow_None):
-        if val is None and allow_None:
+    def _validate_order(self, val: tuple[t.Any, t.Any] | None, step, allow_None):
+        if val is None:
             return
         elif val is not None and (val[0] is None or val[1] is None):
             return
@@ -1316,16 +1940,17 @@ class Range(NumericTuple):
             )
 
     def _validate_bounds(self, val, bounds, inclusive_bounds, kind):
-        if bounds is not None:
-            for pos, v in zip(['lower', 'upper'], bounds):
-                if v is None:
-                    continue
-                self._validate_bound_type(v, pos, kind)
-        if kind == 'softbound':
+        if bounds is None:
             return
 
-        if bounds is None or (val is None and self.allow_None):
+        for pos, v in zip(['lower', 'upper'], bounds):
+            if v is None:
+                continue
+            self._validate_bound_type(v, pos, kind)
+
+        if val is None or kind == 'softbound':
             return
+
         vmin, vmax = bounds
         incmin, incmax = inclusive_bounds
         for bound, v in zip(['lower', 'upper'], val):
@@ -1340,23 +1965,72 @@ class Range(NumericTuple):
     def get_soft_bounds(self):
         return get_soft_bounds(self.bounds, self.softbounds)
 
-    def rangestr(self):
+    def rangestr(self) -> str | tuple[str, str]:
+        if self.bounds is None:
+            return "(-inf, inf)"
         vmin, vmax = self.bounds
         incmin, incmax = self.inclusive_bounds
-        incmin = '[' if incmin else '('
-        incmax = ']' if incmax else ')'
-        return f'{incmin}{vmin}, {vmax}{incmax}'
+        min_delim = '[' if incmin else '('
+        max_delim = ']' if incmax else ')'
+        return f'{min_delim}{vmin}, {vmax}{max_delim}'
 
 
-class DateRange(Range):
+class DateRange(Range[_T]):
     """
-    A datetime or date range specified as (start, end).
+    A datetime or date range specified as ``(start, end)``.
 
-    Bounds must be specified as datetime or date types (see param.dt_types).
+    Bounds must be specified as datetime or date types (see ``param._dt_types``).
     """
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: DateRange[tuple[dt.datetime | dt.date, dt.datetime | dt.date]],
+            default: tuple[dt.datetime | dt.date, dt.datetime | dt.date] = (dt.datetime.now(), dt.datetime.now()),
+            *,
+            bounds: tuple[dt.datetime | dt.date | None, dt.datetime | dt.date | None] | None = None,
+            softbounds: tuple[dt.datetime | dt.date | None, dt.datetime | dt.date | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: t.Any | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+            set_hook: t.Callable[..., t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: DateRange[tuple[dt.datetime | dt.date, dt.datetime | dt.date] | None],
+            default: tuple[dt.datetime | dt.date, dt.datetime | dt.date] | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_DateInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: tuple[dt.datetime | dt.date, dt.datetime | dt.date] | None = t.cast("tuple[dt.datetime | dt.date, dt.datetime | dt.date] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_DateInitKwargs]
+    ) -> None:
+        super().__init__(default=default, allow_None=allow_None, **kwargs)  # type: ignore[misc, call-overload, ty:invalid-argument-type]
 
     def _validate_bound_type(self, value, position, kind):
-        if not isinstance(value, dt_types):
+        if not isinstance(value, _dt_types):
             raise ValueError(
                 f"{_validate_error_prefix(self)} {position} {kind} can only be "
                 f"None or a date/datetime value, not {type(value)}."
@@ -1367,31 +2041,31 @@ class DateRange(Range):
         bounds = None if bounds is None else tuple(map(_to_datetime, bounds))
         super()._validate_bounds(val, bounds, inclusive_bounds, kind)
 
-    def _validate_value(self, val, allow_None):
+    def _validate_value(self, value, allow_None):
         # Cannot use super()._validate_value as DateRange inherits from
         # NumericTuple which check that the tuple values are numbers and
         # datetime objects aren't numbers.
-        if allow_None and val is None:
+        if allow_None and value is None:
             return
 
-        if not isinstance(val, tuple):
+        if not isinstance(value, tuple):
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes a tuple value, "
-                f"not {type(val)}."
+                f"not {type(value)}."
             )
-        for n in val:
-            if isinstance(n, dt_types):
+        for n in value:
+            if isinstance(n, _dt_types):
                 continue
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes date/datetime "
                 f"values, not {type(n)}."
             )
 
-        start, end = val
+        start, end = value
         if not end >= start:
             raise ValueError(
-                f"{_validate_error_prefix(self)} end datetime {val[1]} "
-                f"is before start datetime {val[0]}."
+                f"{_validate_error_prefix(self)} end datetime {value[1]} "
+                f"is before start datetime {value[0]}."
             )
 
     @classmethod
@@ -1404,13 +2078,14 @@ class DateRange(Range):
             if not isinstance(v, (dt.datetime, dt.date)): # i.e np.datetime64
                 v = v.astype(dt.datetime)
             # Separate date and datetime to deserialize to the right type.
-            if type(v) == dt.date:
+            if type(v) is dt.date:
                 v = v.strftime("%Y-%m-%d")
             else:
                 v = v.strftime("%Y-%m-%dT%H:%M:%S.%f")
             serialized.append(v)
         return serialized
 
+    @classmethod
     def deserialize(cls, value):
         if value == 'null' or value is None:
             return None
@@ -1427,26 +2102,72 @@ class DateRange(Range):
         return tuple(deserialized)
 
 
-class CalendarDateRange(Range):
-    """
-    A date range specified as (start_date, end_date).
-    """
-    def _validate_value(self, val, allow_None):
-        if allow_None and val is None:
+class CalendarDateRange(Range[_T]):
+    """A date range specified as ``(start_date, end_date)``."""
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: CalendarDateRange[tuple[dt.date, dt.date]],
+            default: tuple[dt.date, dt.date] = (dt.date(2024, 1, 1), dt.date(2024, 1, 2)),
+            *,
+            bounds: tuple[dt.date | None, dt.date | None] | None = None,
+            softbounds: tuple[dt.date | None, dt.date | None] | None = None,
+            inclusive_bounds: tuple[bool, bool] = (True, True),
+            step: int | None = None,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+            set_hook: t.Callable[..., t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: CalendarDateRange[tuple[dt.date, dt.date] | None],
+            default: tuple[dt.date, dt.date] | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_CalendarDateInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: tuple[dt.date, dt.date] | None = t.cast("tuple[dt.date, dt.date] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_CalendarDateInitKwargs]
+    ) -> None:
+        super().__init__(default=default, allow_None=allow_None, **kwargs)  # type: ignore[misc, call-overload]  # ty: ignore[invalid-argument-type]
+
+    def _validate_value(self, value, allow_None):
+        if allow_None and value is None:
             return
 
-        for n in val:
+        for n in value:
             if not isinstance(n, dt.date):
                 raise ValueError(
                     f"{_validate_error_prefix(self)} only takes date types, "
-                    f"not {val}."
+                    f"not {value}."
                 )
 
-        start, end = val
+        start, end = value
         if not end >= start:
             raise ValueError(
-                f"{_validate_error_prefix(self)} end date {val[1]} is before "
-                f"start date {val[0]}."
+                f"{_validate_error_prefix(self)} end date {value[1]} is before "
+                f"start date {value[0]}."
             )
 
     def _validate_bound_type(self, value, position, kind):
@@ -1474,48 +2195,118 @@ class CalendarDateRange(Range):
 # Callable
 #-----------------------------------------------------------------------------
 
-class Callable(Parameter):
+class Callable(Parameter[_T]):
     """
     Parameter holding a value that is a callable object, such as a function.
 
-    A keyword argument instantiate=True should be provided when a
+    A keyword argument ``instantiate=True`` should be provided when a
     function object is used that might have state.  On the other hand,
     regular standalone functions cannot be deepcopied as of Python
     2.4, so instantiate must be False for those values.
     """
 
-    @typing.overload
-    def __init__(
-        self,
-        default=None, *,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+    if t.TYPE_CHECKING:
 
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, **params):
+        @t.overload
+        def __init__(
+            self: Callable[t.Callable[..., t.Any]],
+            default: t.Callable[..., t.Any] = lambda: None,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Callable[t.Callable[..., t.Any] | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **params: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+    def __init__(self,
+        default: t.Callable[..., t.Any] | None = t.cast("t.Callable[..., t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
         super().__init__(default=default, **params)
         self._validate(self.default)
 
-    def _validate_value(self, val, allow_None):
-        if (allow_None and val is None) or callable(val):
+    def _validate_value(self, value, allow_None):
+        if (allow_None and value is None) or callable(value):
             return
         raise ValueError(
             f"{_validate_error_prefix(self)} only takes a callable object, "
-            f"not objects of {type(val)}."
+            f"not objects of {type(value)}."
         )
 
     def _validate(self, val):
         self._validate_value(val, self.allow_None)
 
 
-class Action(Callable):
+class Action(Callable[_T]):
     """
     A user-provided function that can be invoked like a class or object method using ().
     In a GUI, this might be mapped to a button, but it can be invoked directly as well.
     """
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Action[t.Callable[[], t.Any]],
+            default: t.Callable[[], t.Any] = lambda: None,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Action[t.Callable[[], t.Any] | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **params: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+    def __init__(self,
+        default: t.Callable[[], t.Any] | None = t.cast("t.Callable[[], t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        super().__init__(default=default, **params)  # type: ignore[misc]  # pyrefly: ignore[bad-argument-type]  # ty: ignore[no-matching-overload]
+        self._validate(self.default)
+
 # Currently same implementation as Callable, but kept separate to allow different handling in GUIs
 
 #-----------------------------------------------------------------------------
@@ -1526,7 +2317,7 @@ class Composite(Parameter):
     """
     A Parameter that is a composite of a set of other attributes of the class.
 
-    The constructor argument 'attribs' takes a list of attribute
+    The constructor argument ``attribs`` takes a list of attribute
     names, which may or may not be Parameters.  Getting the parameter
     returns a list of the values of the constituents of the composite,
     in the order specified.  Likewise, setting the parameter takes a
@@ -1539,27 +2330,29 @@ class Composite(Parameter):
 
     __slots__ = ['attribs', 'objtype']
 
-    @typing.overload
+    attribs: list[str]
+    objtype: type[Parameterized]
+
     def __init__(
         self,
-        *, attribs=None,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, *, attribs=Undefined, **kw):
+        *,
+        attribs: list[str] = t.cast("list[str]", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", False),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_ParameterKwargs]
+    ) -> None:
         if attribs is Undefined:
             attribs = []
-        super().__init__(default=Undefined, **kw)
-        self.attribs = attribs
+        super().__init__(  # type: ignore[misc, call-overload]
+            default=Undefined, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
+        )
+        object.__setattr__(self, 'attribs', attribs)  # type: ignore[attr-defined, ty:invalid-assignment]
 
-    def __get__(self, obj, objtype):
-        """
-        Return the values of all the attribs, as a list.
-        """
+    def __get__(
+        self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
+    ) -> list[t.Any]:
+        """Return the values of all the attribs, as a list."""
+        if objtype is None:
+            objtype = self.objtype
         if obj is None:
             return [getattr(objtype, a) for a in self.attribs]
         else:
@@ -1588,14 +2381,12 @@ class Composite(Parameter):
 # Selector
 #-----------------------------------------------------------------------------
 
-class SelectorBase(Parameter):
+class SelectorBase(Parameter[_T]):
     """
     Parameter whose value must be chosen from a list of possibilities.
 
     Subclasses must implement get_range().
     """
-
-    __abstract = True
 
     def get_range(self):
         raise NotImplementedError("get_range() must be implemented in subclasses.")
@@ -1609,7 +2400,7 @@ class ListProxy(list):
     items).
     """
 
-    def __init__(self, iterable, parameter=None):
+    def __init__(self, iterable, parameter: Selector):
         super().__init__(iterable)
         self._parameter = parameter
 
@@ -1672,7 +2463,7 @@ class ListProxy(list):
             super().append(object)
             self._parameter._objects.append(object)
 
-    def copy(self):
+    def copy(self):  # type: ignore[override]
         if self._parameter.names:
             return self._parameter.names.copy()
         return list(self)
@@ -1752,7 +2543,7 @@ class ListProxy(list):
         objects = objects.items() if isinstance(objects, dict) else objects
         with self._trigger():
             for i, o in enumerate(objects):
-                if not isinstance(o, collections.abc.Sequence):
+                if not isinstance(o, Sequence):
                     raise TypeError(
                         f'cannot convert dictionary update sequence element #{i} to a sequence'
                     )
@@ -1780,6 +2571,7 @@ class __compute_selector_default:
     then the object in _slot_defaults would itself be updated and the next Selector
     instance created wouldn't have [] as the default but a populated list.
     """
+
     def __call__(self, p):
         return []
 
@@ -1807,9 +2599,9 @@ class __compute_selector_checking_default:
 _compute_selector_checking_default = __compute_selector_checking_default()
 
 
-class _SignatureSelector(Parameter):
+class _SignatureSelector(Parameter[_T]):
     # Needs docstring; why is this a separate mixin?
-    _slot_defaults = _dict_update(
+    _slot_defaults = dict(
         SelectorBase._slot_defaults, _objects=_compute_selector_default,
         compute_default_fn=None, check_on_set=_compute_selector_checking_default,
         allow_None=None, instantiate=False, default=None,
@@ -1822,7 +2614,7 @@ class _SignatureSelector(Parameter):
         return defaults
 
 
-class Selector(SelectorBase, _SignatureSelector):
+class Selector(SelectorBase, _SignatureSelector[_T]):
     """
     Parameter whose value must be one object from a list of possible objects.
 
@@ -1830,45 +2622,53 @@ class Selector(SelectorBase, _SignatureSelector):
     the provided set of objects, as long as the objects are in an
     ordered data collection.
 
-    check_on_set restricts the value to be among the current list of
+    ``check_on_set`` restricts the value to be among the current list of
     objects. By default, if objects are initially supplied,
-    check_on_set is True, whereas if no objects are initially
-    supplied, check_on_set is False. This can be overridden by
+    ``check_on_set`` is ``True``, whereas if no objects are initially
+    supplied, ``check_on_set`` is ``False``. This can be overridden by
     explicitly specifying check_on_set initially.
 
-    If check_on_set is True (either because objects are supplied
+    If ``check_on_set`` is ``True`` (either because objects are supplied
     initially, or because it is explicitly specified), the default
     (initial) value must be among the list of objects (unless the
-    default value is None).
+    default value is ``None``).
 
     The list of objects can be supplied as a list (appropriate for
     selecting among a set of strings, or among a set of objects with a
-    "name" parameter), or as a (preferably ordered) dictionary from
+    ``name`` parameter), or as a (preferably ordered) dictionary from
     names to objects.  If a dictionary is supplied, the objects
     will need to be hashable so that their names can be looked
     up from the object value.
 
-    empty_default is an internal argument that does not have a slot.
+    ``empty_default`` is an internal argument that does not have a slot.
     """
 
     __slots__ = ['_objects', 'compute_default_fn', 'check_on_set', 'names']
 
-    @typing.overload
-    def __init__(
-        self,
-        *, objects=[], default=None, instantiate=False, compute_default_fn=None,
-        check_on_set=None, allow_None=None, empty_default=False,
-        doc=None, label=None, precedence=None, constant=False, readonly=False,
-        pickle_default_value=True, per_instance=True, allow_refs=False, nested_refs=False
-    ):
-        ...
+    _objects: list[t.Any]
+    compute_default_fn: t.Callable[[], t.Any] | None
+    check_on_set: bool
+    names: dict[str, t.Any]
 
     # Selector is usually used to allow selection from a list of
     # existing objects, therefore instantiate is False by default.
-    @_deprecate_positional_args
-    def __init__(self, *, objects=Undefined, default=Undefined, instantiate=Undefined,
-                 compute_default_fn=Undefined, check_on_set=Undefined,
-                 allow_None=Undefined, empty_default=False, **params):
+    def __init__(
+        self,
+        *,
+        objects: list[t.Any] | dict[str, t.Any] = t.cast("list[t.Any] | dict[str, t.Any]", Undefined),  # pyrefly: ignore[bad-argument-type]
+        default: t.Any =  Undefined,
+        compute_default_fn: t.Callable[[], t.Any] | None = t.cast("t.Callable[[], t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        check_on_set: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        empty_default: bool = False,
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        if compute_default_fn is not Undefined:
+            warnings.warn(
+                'compute_default_fn has been deprecated and will be removed in a future version.',
+                _ParamDeprecationWarning,
+                stacklevel=_find_stack_level(),
+            )
 
         autodefault = Undefined
         if objects is not Undefined and objects:
@@ -1879,17 +2679,23 @@ class Selector(SelectorBase, _SignatureSelector):
 
         default = autodefault if (not empty_default and default is Undefined) else default
 
-        self.objects = objects
-        self.compute_default_fn = compute_default_fn
-        self.check_on_set = check_on_set
+        object.__setattr__(self, 'objects', objects)
+        if compute_default_fn is not Undefined:
+            object.__setattr__(self, 'compute_default_fn', compute_default_fn)
+        if check_on_set is not Undefined:
+            object.__setattr__(self, 'check_on_set', check_on_set)
 
-        super().__init__(
-            default=default, instantiate=instantiate, **params)
+        instantiate = params.pop("instantiate", Undefined)
+        if isinstance(instantiate, bool):
+            params["instantiate"] = instantiate
+        else:
+            params["instantiate"] = False
+        super().__init__(default=default, **params)
         # Required as Parameter sets allow_None=True if default is None
         if allow_None is Undefined:
-            self.allow_None = self._slot_defaults['allow_None']
+            object.__setattr__(self, 'allow_None', self._slot_defaults['allow_None'])
         else:
-            self.allow_None = allow_None
+            object.__setattr__(self, 'allow_None', allow_None)
         if self.default is not None:
             self._validate_value(self.default)
         self._update_state()
@@ -1903,9 +2709,9 @@ class Selector(SelectorBase, _SignatureSelector):
         return ListProxy(self._objects, self)
 
     @objects.setter
-    def objects(self, objects):
-        if isinstance(objects, collections.abc.Mapping):
-            self.names = objects
+    def objects(self, objects: dict[str, t.Any] | list[t.Any]):
+        if isinstance(objects, Mapping):
+            self.names = dict(objects)
             self._objects = list(objects.values())
         else:
             self.names = {}
@@ -1921,7 +2727,15 @@ class Selector(SelectorBase, _SignatureSelector):
 
         Also removes None from the list of objects (if the default is
         no longer None).
+
+        .. deprecated:: 2.3.0
         """
+        warnings.warn(
+            'compute_default() has been deprecated and will be removed in a future version.',
+            _ParamDeprecationWarning,
+            stacklevel=_find_stack_level(),
+        )
+
         if self.default is None and callable(self.compute_default_fn):
             self.default = self.compute_default_fn()
             self._ensure_value_is_in_objects(self.default)
@@ -1933,8 +2747,10 @@ class Selector(SelectorBase, _SignatureSelector):
 
         self._validate_value(val)
 
-    def _validate_value(self, val):
-        if self.check_on_set and not (self.allow_None and val is None) and val not in self.objects:
+    def _validate_value(self, value, allow_None=None):
+        if allow_None is None:
+            allow_None = self.allow_None
+        if self.check_on_set and not (allow_None and value is None) and value not in self.objects:
             items = []
             limiter = ']'
             length = 0
@@ -1948,7 +2764,7 @@ class Selector(SelectorBase, _SignatureSelector):
                     break
             items = '[' + ', '.join(items) + limiter
             raise ValueError(
-                f"{_validate_error_prefix(self)} does not accept {val!r}; "
+                f"{_validate_error_prefix(self)} does not accept {value!r}; "
                 f"valid options include: {items!r}"
             )
 
@@ -1958,10 +2774,10 @@ class Selector(SelectorBase, _SignatureSelector):
         Subclasses can override if they support multiple items on a list,
         to check each item instead.
         """
-        if not (val in self.objects):
+        if val not in self.objects:
             self._objects.append(val)
 
-    def get_range(self):
+    def get_range(self) -> dict[str, t.Any]:
         """
         Return the possible objects to which this parameter could be set.
 
@@ -1976,96 +2792,129 @@ class ObjectSelector(Selector):
     historical reasons.
     """
 
-    @typing.overload
     def __init__(
         self,
-        default=None, *, objects=[], instantiate=False, compute_default_fn=None,
-        check_on_set=None, allow_None=None, empty_default=False,
-        doc=None, label=None, precedence=None, constant=False, readonly=False,
-        pickle_default_value=True, per_instance=True, allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, objects=Undefined, **kwargs):
-        super().__init__(objects=objects, default=default,
-                         empty_default=True, **kwargs)
+        default: t.Any = Undefined,
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_SelectorInitKwargs]
+    ) -> None:
+        kwargs["empty_default"] = True
+        super().__init__(default=default, allow_None=allow_None, **kwargs) # type: ignore[misc, call-overload]
 
 
-class FileSelector(Selector):
-    """
-    Given a path glob, allows one file to be selected from those matching.
-    """
+class FileSelector(Selector[_T]):
+    """Given a path glob, allows one file to be selected from those matching."""
+
     __slots__ = ['path']
 
-    _slot_defaults = _dict_update(
-        Selector._slot_defaults, path="",
-    )
+    _slot_defaults = {**Selector._slot_defaults, 'path': ""}
 
-    @typing.overload
+    path: str | PathLike
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: FileSelector[PathLike | str],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[False] = False,
+            path: str | PathLike = pathlib.Path(""),
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: FileSelector[PathLike | str | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_FileSelectorInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: FileSelector[PathLike | str | None],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_FileSelectorInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, path="", objects=[], instantiate=False, compute_default_fn=None,
-        check_on_set=None, allow_None=None, empty_default=False,
-        doc=None, label=None, precedence=None, constant=False, readonly=False,
-        pickle_default_value=True, per_instance=True, allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, path=Undefined, **kwargs):
-        self.default = default
-        self.path = path
-        self.update(path=path)
+        default: PathLike | str | None = t.cast("PathLike | str", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        path: str | PathLike = t.cast("str | PathLike", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", False),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_ParameterKwargs]
+    ) -> None:
         if default is not Undefined:
-            self.default = default
-        super().__init__(default=self.default, objects=self._objects, **kwargs)
+            object.__setattr__(self, 'default', default)
+        if path is not Undefined:
+            object.__setattr__(self, 'path', path)
+        self.update(path=path)
+        super().__init__(default=default, objects=self._objects, **kwargs) # type: ignore[misc, call-overload]
 
-    def _on_set(self, attribute, old, new):
-        super()._on_set(attribute, new, old)
+    def _on_set(self, attribute: str, old: t.Any, value: t.Any):
+        super()._on_set(attribute, old, value)
         if attribute == 'path':
-            self.update(path=new)
+            self.update(path=value)
 
-    def update(self, path=Undefined):
-        if path is Undefined:
-            path = self.path
-        if path == "":
+    def update(self, path: str | PathLike[str] = t.cast("str | PathLike[str]", Undefined)):  # pyrefly: ignore[bad-argument-type]
+        resolved = self.path if path is Undefined else path
+        if resolved is Undefined or resolved == "":
             self.objects = []
         else:
             # Convert using os.fspath and pathlib.Path to handle ensure
             # the path separators are consistent (on Windows in particular)
-            pathpattern = os.fspath(pathlib.Path(path))
+            pathpattern = os.fspath(pathlib.Path(t.cast("str | PathLike[str]", resolved)))  # type: ignore[redundant-cast]
             self.objects = sorted(glob.glob(pathpattern))
         if self.default in self.objects:
             return
         self.default = self.objects[0] if self.objects else None
 
-    def get_range(self):
-        return _abbreviate_paths(self.path,super().get_range())
+    def get_range(self) -> dict[str, str | PathLike]:
+        return _abbreviate_paths(self.path, super().get_range())
 
 
 class ListSelector(Selector):
     """
-    Variant of Selector where the value can be multiple objects from
+    Variant of :class:`Selector` where the value can be multiple objects from
     a list of possible objects.
     """
 
-    @typing.overload
     def __init__(
         self,
-        default=None, *, objects=[], instantiate=False, compute_default_fn=None,
-        check_on_set=None, allow_None=None, empty_default=False,
-        doc=None, label=None, precedence=None, constant=False, readonly=False,
-        pickle_default_value=True, per_instance=True, allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, objects=Undefined, **kwargs):
-        super().__init__(
-            objects=objects, default=default, empty_default=True, **kwargs)
+        default: list[t.Any] | None = t.cast("list[t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_SelectorInitKwargs]
+    ) -> None:
+        kwargs["empty_default"] = True
+        super().__init__(default=default, allow_None=allow_None, **kwargs) # type: ignore[misc, call-overload]
 
     def compute_default(self):
+        warnings.warn(
+            'compute_default() has been deprecated and will be removed in a future version.',
+            _ParamDeprecationWarning,
+            stacklevel=_find_stack_level(),
+        )
         if self.default is None and callable(self.compute_default_fn):
             self.default = self.compute_default_fn()
             for o in self.default:
@@ -2073,14 +2922,14 @@ class ListSelector(Selector):
                     self.objects.append(o)
 
     def _validate(self, val):
-        if (val is None and self.allow_None):
+        if val is None and self.allow_None:
             return
         self._validate_type(val)
 
         if self.check_on_set:
             self._validate_value(val)
         else:
-            for v in val:
+            for v in val:  # pyright: ignore[reportOptionalIterable]
                 self._ensure_value_is_in_objects(v)
 
     def _validate_type(self, val):
@@ -2090,10 +2939,14 @@ class ListSelector(Selector):
                 f"not {val!r}."
             )
 
-    def _validate_value(self, val):
-        self._validate_type(val)
-        if val is not None:
-            for o in val:
+    def _validate_value(self, value, allow_None=None):
+        if allow_None is None:
+            allow_None = self.allow_None
+        self._validate_type(value)
+        if allow_None and value is None:
+            return
+        if value is not None:
+            for o in value:
                 super()._validate_value(o)
 
     def _update_state(self):
@@ -2103,161 +2956,423 @@ class ListSelector(Selector):
 
 
 class MultiFileSelector(ListSelector):
-    """
-    Given a path glob, allows multiple files to be selected from the list of matches.
-    """
+    """Given a path glob, allows multiple files to be selected from the list of matches."""
+
     __slots__ = ['path']
 
-    _slot_defaults = _dict_update(
-        Selector._slot_defaults, path="",
-    )
+    _slot_defaults = {**Selector._slot_defaults, 'path': ""}
 
-    @typing.overload
     def __init__(
         self,
-        default=None, *, path="", objects=[], compute_default_fn=None,
-        check_on_set=None, allow_None=None, empty_default=False,
-        doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True,
-        per_instance=True, allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, path=Undefined, **kwargs):
-        self.default = default
-        self.path = path
+        default: list[PathLike | str] | None = t.cast("list[PathLike | str] | None", Undefined),
+        *,
+        path: str | PathLike = t.cast("str | PathLike", Undefined),
+        **kwargs: Unpack[_SelectorInitKwargs]
+    ) -> None:
+        if default is not Undefined:
+            object.__setattr__(self, 'default', default)
+        if path is not Undefined:
+            object.__setattr__(self, 'path', path)
         self.update(path=path)
-        super().__init__(default=default, objects=self._objects, **kwargs)
+        kwargs["objects"] = self._objects
+        super().__init__(default=default, **kwargs)
 
-    def _on_set(self, attribute, old, new):
-        super()._on_set(attribute, new, old)
+    def _on_set(self, attribute: str, old: t.Any, value: t.Any):
+        super()._on_set(attribute, old, value)
         if attribute == 'path':
-            self.update(path=new)
+            self.update(path=value)
 
-    def update(self, path=Undefined):
+    def update(self, path: str | PathLike | UndefinedType = Undefined):
         if path is Undefined:
             path = self.path
-        self.objects = sorted(glob.glob(path))
+        self.objects = sorted(glob.glob(t.cast("str", path)))
         if self.default and all([o in self.objects for o in self.default]):
             return
         elif not self.default:
             return
         self.default = self.objects
 
-    def get_range(self):
-        return _abbreviate_paths(self.path,super().get_range())
+    def get_range(self) -> dict[str, str | PathLike]:
+        return _abbreviate_paths(self.path, super().get_range())
 
 
-class ClassSelector(SelectorBase):
+class NoNoneType(enum.Enum):
+    NO_NONE = enum.auto()
+
+
+NoNone = NoNoneType.NO_NONE
+
+
+
+class ClassSelector(SelectorBase[_T]):
     """
-    Parameter allowing selection of either a subclass or an instance of a given set of classes.
-    By default, requires an instance, but if is_instance=False, accepts a class instead.
-    Both class and instance values respect the instantiate slot, though it matters only
-    for is_instance=True.
+    Parameter allowing selection of either a subclass or an instance of a class
+    or tuple of classes.
+
+    By default, requires an instance, but if ``is_instance=False``, accepts a
+    class instead. Both class and instance values respect the ``instantiate``
+    slot, though it matters only for ``is_instance=True``.
     """
 
-    __slots__ = ['class_', 'is_instance']
+    __slots__ = ["class_", "is_instance"]
 
-    _slot_defaults = _dict_update(SelectorBase._slot_defaults, instantiate=True, is_instance=True)
+    _slot_defaults = {
+        **SelectorBase._slot_defaults,
+        "instantiate": True,
+        "is_instance": True,
+    }
 
-    @typing.overload
+    instantiate: bool
+    is_instance: bool
+    class_: type | tuple[type, ...]
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[CT],
+            *,
+            default: CT,
+            class_: type[CT],
+            is_instance: t.Literal[True] = True,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[CT | None],
+            *,
+            default: None = None,
+            class_: type[CT],
+            is_instance: t.Literal[True] = True,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[CT],
+            *,
+            default: CT | None = None,
+            class_: type[CT],
+            is_instance: t.Literal[True] = True,
+            allow_None: NoNoneType,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[CT | None],
+            *,
+            default: CT | None = None,
+            class_: type[CT],
+            is_instance: t.Literal[True] = True,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[t.Any],
+            *,
+            default: t.Any = None,
+            class_: tuple[type, ...],
+            is_instance: t.Literal[True] = True,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None: ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[t.Any],
+            *,
+            default: t.Any = None,
+            class_: tuple[type, ...],
+            is_instance: t.Literal[True] = True,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None: ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[type[CT]],
+            *,
+            default: type[CT],
+            class_: type[CT],
+            is_instance: t.Literal[False],
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[type[CT]],
+            *,
+            default: type[CT] | None = None,
+            class_: type[CT],
+            is_instance: t.Literal[False],
+            allow_None: NoNoneType,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[type[CT] | None],
+            *,
+            default: None = None,
+            class_: type[CT] | tuple[type[CT], ...],
+            is_instance: t.Literal[False],
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[type[CT] | None],
+            *,
+            default: type[CT] | None = None,
+            class_: type[CT] | tuple[type[CT], ...],
+            is_instance: t.Literal[False],
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: ClassSelector[t.Any],
+            *,
+            default: t.Any = None,
+            class_: tuple[type, ...],
+            is_instance: t.Literal[False] = False,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None: ...
+
     def __init__(
-        self,
-        *, class_, default=None, instantiate=True, is_instance=True,
-        allow_None=False, doc=None, label=None, precedence=None,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, *, class_, default=Undefined, instantiate=Undefined, is_instance=Undefined, **params):
-        self.class_ = class_
-        self.is_instance = is_instance
-        super().__init__(default=default,instantiate=instantiate,**params)
+        self, *,
+        class_: type | tuple[type, ...] = t.cast("type | tuple[type, ...]", Undefined),  # pyrefly: ignore[bad-argument-type]
+        default: t.Any | None = Undefined,
+        is_instance: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool | NoNoneType = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        allow_None = t.cast("bool", Undefined if allow_None is NoNone else allow_None)
+        if class_ is not Undefined:
+            object.__setattr__(self, 'class_', class_)
+        if is_instance is not Undefined:
+            object.__setattr__(self, 'is_instance', is_instance)
+        super().__init__(  # type: ignore[misc, call-overload]
+            default=default, allow_None=allow_None, **params
+        )
         self._validate(self.default)
 
     def _validate(self, val):
         super()._validate(val)
         self._validate_class_(val, self.class_, self.is_instance)
 
-    def _validate_class_(self, val, class_, is_instance):
+    def _validate_class_(self, val: t.Any, class_: type | tuple[type, ...], is_instance: bool):
         if (val is None and self.allow_None):
             return
+        if (is_instance and isinstance(val, class_)) or (
+            not is_instance and isinstance(val, type) and issubclass(val, class_)
+        ):
+            return
+
         if isinstance(class_, tuple):
-            class_name = ('(%s)' % ', '.join(cl.__name__ for cl in class_))
+            class_name = ('({})'.format(', '.join(cl.__name__ for cl in class_)))
         else:
             class_name = class_.__name__
-        if is_instance:
-            if not (isinstance(val, class_)):
-                raise ValueError(
-                    f"{_validate_error_prefix(self)} value must be an instance of {class_name}, not {val!r}.")
-        else:
-            if not (issubclass(val, class_)):
-                raise ValueError(
-                    f"{_validate_error_prefix(self)} value must be a subclass of {class_name}, not {val}.")
+
+        raise ValueError(
+            f"{_validate_error_prefix(self)} value must be "
+            f"{'an instance' if is_instance else 'a subclass'} of {class_name}, not {val!r}."
+        )
 
     def get_range(self):
         """
         Return the possible types for this parameter's value.
 
-        (I.e. return `{name: <class>}` for all classes that are
-        concrete_descendents() of `self.class_`.)
+        (I.e. return ``{name: <class>}`` for all classes that are
+        :func:`param.parameterized.descendents` of ``self.class_``.)
 
         Only classes from modules that have been imported are added
-        (see concrete_descendents()).
+        (see :func:`param.parameterized.descendents`).
+        When several classes have the same short name, the previously selected
+        class keeps it. Other classes use their module and qualified name.
+        Repeated definitions at the same module and qualified name share one
+        entry in the range.
         """
         classes = self.class_ if isinstance(self.class_, tuple) else (self.class_,)
-        all_classes = {}
-        for cls in classes:
-            all_classes.update(concrete_descendents(cls))
-        d = OrderedDict((name, class_) for name,class_ in all_classes.items())
+        branches = [_descendents(root, concrete=True) for root in classes]
+        short_names = {}
+        by_qualified_name = {}
+        seen_ids = set()
+        for branch in branches:
+            seen_in_branch = set()
+            for cls in branch:
+                key = (cls.__module__, cls.__qualname__)
+                short_names[cls.__name__] = key
+                # A later root may revisit an old definition. Its traversal
+                # can establish a new order only when it sees both versions.
+                if id(cls) not in seen_ids or id(by_qualified_name[key]) in seen_in_branch:
+                    by_qualified_name[key] = cls
+                seen_ids.add(id(cls))
+                seen_in_branch.add(id(cls))
+
+        choices: OrderedDict[str, type | NoneType] = OrderedDict(
+            (name, by_qualified_name[key]) for name, key in short_names.items()
+        )
         if self.allow_None:
-            d['None'] = None
-        return d
+            choices['None'] = None
+
+        for (module, qualname), cls in by_qualified_name.items():
+            if choices[cls.__name__] is cls:
+                continue
+            # A dynamically created class may already own the dotted short key.
+            name = label = f"{module}.{qualname}"
+            suffix = 2
+            while label in choices and choices[label] is not cls:
+                label = f"{name} ({suffix})"
+                suffix += 1
+            choices[label] = cls
+
+        if self.allow_None:
+            choices.move_to_end('None')
+        return choices
 
 
-class Dict(ClassSelector):
-    """
-    Parameter whose value is a dictionary.
-    """
+class Dict(ClassSelector[_T]):
+    """Parameter whose value is a dictionary."""
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Dict[dict[t.Any, t.Any]],
+            default: dict[t.Any, t.Any] | None = {},
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Dict[dict[t.Any, t.Any] | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Dict[dict[t.Any, t.Any] | None],
+            default: dict[t.Any, t.Any] | None = None,
+            *,
+            allow_None: bool = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, is_instance=True,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=True,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+        default: dict[t.Any, t.Any] | None = t.cast("dict[t.Any, t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ClassSelectorKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, class_=dict, allow_None=allow_None, **params  # type: ignore[arg-type]
+        )
 
-    def __init__(self, default=Undefined, **params):
-        super().__init__(default=default, class_=dict, **params)
 
+class Array(ClassSelector["AT"]):
+    """Parameter whose value is a numpy array."""
 
-class Array(ClassSelector):
-    """
-    Parameter whose value is a numpy array.
-    """
+    if t.TYPE_CHECKING:
 
-    @typing.overload
+        @t.overload
+        def __init__(
+            self: Array[np.ndarray],
+            default: np.ndarray = np.array([]),
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Array[np.ndarray | None],
+            default: np.ndarray | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, is_instance=True,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=True,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    def __init__(self, default=Undefined, **params):
-        from numpy import ndarray
-        super().__init__(default=default, class_=ndarray, **params)
+        default: np.ndarray | None = t.cast("np.ndarray | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ClassSelectorKwargs]
+    ) -> None:
+        import numpy
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default,  # type: ignore[arg-type]
+            class_=numpy.ndarray,  # type: ignore[arg-type]
+            is_instance=True,
+            allow_None=allow_None,  # type: ignore[arg-type]
+            **params,  # type: ignore[arg-type]
+        )
 
     @classmethod
-    def serialize(cls, value):
+    def serialize(cls, value: np.ndarray | None) -> list | None:
         if value is None:
             return None
         return value.tolist()
@@ -2276,17 +3391,36 @@ class Array(ClassSelector):
             return numpy.asarray(value)
 
 
-class DataFrame(ClassSelector):
+def _length_bounds_check(parameter, bounds, length, name):
+    """Check ``length`` against an int or ``(lower, upper)`` ``bounds``.
+
+    Shared by :class:`DataFrame` and :class:`DataFrameLike`; ``parameter`` is
+    only used for the error-message prefix.
     """
-    Parameter whose value is a pandas DataFrame.
+    message = f'{name} length {length} does not match declared bounds of {bounds}'
+    if not isinstance(bounds, tuple):
+        if (bounds != length):
+            raise ValueError(f"{_validate_error_prefix(parameter)}: {message}")
+        else:
+            return
+    (lower, upper) = bounds
+    failure = ((lower is not None and (length < lower))
+               or (upper is not None and length > upper))
+    if failure:
+        raise ValueError(f"{_validate_error_prefix(parameter)}: {message}")
+
+
+class DataFrame(ClassSelector["DF"]):
+    """
+    Parameter whose value is a pandas ``DataFrame``.
 
     The structure of the DataFrame can be constrained by the rows and
     columns arguments:
 
-    rows: If specified, may be a number or an integer bounds tuple to
+    ``rows``: If specified, may be a number or an integer bounds tuple to
     constrain the allowable number of rows.
 
-    columns: If specified, may be a number, an integer bounds tuple, a
+    ``columns``: If specified, may be a number, an integer bounds tuple, a
     list or a set. If the argument is numeric, constrains the number of
     columns using the same semantics as used for rows. If either a list
     or set of strings, the column names will be validated. If a set is
@@ -2297,41 +3431,84 @@ class DataFrame(ClassSelector):
 
     __slots__ = ['rows', 'columns', 'ordered']
 
-    _slot_defaults = _dict_update(
-        ClassSelector._slot_defaults, rows=None, columns=None, ordered=None
-    )
+    _slot_defaults = {
+        **ClassSelector._slot_defaults,
+        'rows': None,
+        'columns': None,
+        'ordered': None,
+    }
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: DataFrame[pd.DataFrame],
+            default: pd.DataFrame = pd.DataFrame([]),
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: DataFrame[pd.DataFrame | None],
+            default: pd.DataFrame | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_DataFrameInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: DataFrame[pd.DataFrame | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_DataFrameInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, rows=None, columns=None, ordered=None, is_instance=True,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=True,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, rows=Undefined, columns=Undefined, ordered=Undefined, **params):
-        from pandas import DataFrame as pdDFrame
-        self.rows = rows
-        self.columns = columns
-        self.ordered = ordered
-        super().__init__(default=default, class_=pdDFrame, **params)
+        default: pd.DataFrame | None = t.cast("pd.DataFrame | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        rows: int | tuple[int | None, int | None] | None = t.cast("int | tuple[int | None, int | None] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        columns: int | tuple[int | None, int | None] | list[str] | set[str] | None = t.cast("int | tuple[int | None, int | None] | list[str] | set[str] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        ordered: bool | None = t.cast("bool | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        import pandas
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        if columns is not Undefined:
+            object.__setattr__(self, 'columns', columns)
+        if ordered is not Undefined:
+            object.__setattr__(self, 'ordered', ordered)
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default,  # type: ignore[arg-type]
+            class_=pandas.DataFrame,  # type: ignore[arg-type]
+            is_instance=True,
+            allow_None=allow_None,  # type: ignore[arg-type]
+            **params,
+        )
         self._validate(self.default)
 
     def _length_bounds_check(self, bounds, length, name):
-        message = f'{name} length {length} does not match declared bounds of {bounds}'
-        if not isinstance(bounds, tuple):
-            if (bounds != length):
-                raise ValueError(f"{_validate_error_prefix(self)}: {message}")
-            else:
-                return
-        (lower, upper) = bounds
-        failure = ((lower is not None and (length < lower))
-                   or (upper is not None and length > upper))
-        if failure:
-            raise ValueError(f"{_validate_error_prefix(self)}: {message}")
+        _length_bounds_check(self, bounds, length, name)
 
     def _validate(self, val):
         super()._validate(val)
@@ -2362,7 +3539,7 @@ class DataFrame(ClassSelector):
         else:
             self._length_bounds_check(self.columns, len(val.columns), 'column')
 
-        if self.ordered:
+        if self.ordered and isinstance(self.columns, Iterable):
             if list(val.columns) != list(self.columns):
                 raise ValueError(
                     f"{_validate_error_prefix(self)}: provided columns "
@@ -2402,9 +3579,274 @@ class DataFrame(ClassSelector):
             return pandas.DataFrame(value)
 
 
-class Series(ClassSelector):
+class DataFrameLike(ClassSelector[t.Any]):
     """
-    Parameter whose value is a pandas Series.
+    Parameter whose value is any dataframe-like object that Narwhals recognises.
+
+    Unlike :class:`DataFrame`, which is restricted to ``pandas.DataFrame``,
+    ``DataFrameLike`` accepts any object supported by
+    `Narwhals <https://narwhals-dev.github.io/narwhals/>`_ (pandas, Polars,
+    PyArrow, ...). The native value is passed through unchanged; authors who
+    want a backend-agnostic API can call ``narwhals.from_native`` themselves.
+
+    ``rows``: number or ``(lower, upper)`` bounds on row count.
+
+    ``columns``: number, ``(lower, upper)`` bounds, a list (exact columns,
+    same order unless ``ordered=False``), or a set (required subset).
+
+    ``eager_only``: when ``True`` (default), reject lazy frames. Set
+    ``eager_only=False`` to also accept lazy frames (Polars ``LazyFrame``,
+    Dask, DuckDB) with no implicit execution of the query plan. Because
+    counting rows requires running the plan, ``rows`` is not enforced on
+    lazy values; ``columns``/``ordered`` still are, since resolving a
+    schema is metadata-only and does not execute the plan.
+
+    ``implementation``: restrict which backend(s) are accepted, as a single
+    name or a sequence, e.g. ``'pandas'`` or ``['pandas', 'polars']``. Valid
+    names are those Narwhals recognises via ``narwhals.Implementation``:
+    ``'pandas'``, ``'polars'``, ``'pyarrow'``, ``'modin'``, ``'cudf'``,
+    ``'dask'``, ``'duckdb'``, ``'ibis'``, ``'pyspark'``,
+    ``'pyspark[connect]'``, and ``'sqlframe'``. Checked against the name
+    Narwhals reports for the value (``nw.from_native(val).implementation``);
+    unrecognised names raise ``ValueError`` at declaration time.
+
+    ``as_narwhals``: when ``True``, reading the value (e.g. ``instance.param_name``)
+    returns the Narwhals ``DataFrame``/``LazyFrame`` wrapper (via
+    ``narwhals.from_native``) instead of the native object; the stored
+    value itself is left untouched, so watchers still see the native
+    object as ``event.new``. Defaults to ``False``, matching the
+    pass-through behaviour of a plain ``DataFrameLike``.
+
+    Serialization emits a list of records via Narwhals; ``deserialize``
+    reconstructs a ``pandas.DataFrame`` because JSON carries no backend.
+    """
+
+    __slots__ = ['rows', 'columns', 'ordered', 'eager_only', 'implementation', 'as_narwhals']
+
+    _slot_defaults = {
+        **ClassSelector._slot_defaults,
+        'rows': None,
+        'columns': None,
+        'ordered': None,
+        'eager_only': True,
+        'implementation': None,
+        'as_narwhals': False,
+    }
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: DataFrameLike,
+            default: t.Any = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: DataFrameLike,
+            default: t.Any | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_DataFrameLikeInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: DataFrameLike,
+            default: None = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_DataFrameLikeInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: t.Any | None = t.cast("t.Any | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        rows: int | tuple[int | None, int | None] | None = t.cast("int | tuple[int | None, int | None] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        columns: int | tuple[int | None, int | None] | list[str] | set[str] | None = t.cast("int | tuple[int | None, int | None] | list[str] | set[str] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        ordered: bool | None = t.cast("bool | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        eager_only: bool | None = t.cast("bool | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        implementation: str | t.Sequence[str] | None = t.cast("str | t.Sequence[str] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        as_narwhals: bool | None = t.cast("bool | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        _get_narwhals()
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        if columns is not Undefined:
+            object.__setattr__(self, 'columns', columns)
+        if ordered is not Undefined:
+            object.__setattr__(self, 'ordered', ordered)
+        if eager_only is not Undefined:
+            object.__setattr__(self, 'eager_only', eager_only)
+        if implementation is not Undefined:
+            object.__setattr__(self, 'implementation', implementation)
+        if as_narwhals is not Undefined:
+            object.__setattr__(self, 'as_narwhals', as_narwhals)
+        super().__init__(  # type: ignore[misc, call-overload]
+            default=default,  # type: ignore[arg-type]
+            class_=object,  # type: ignore[arg-type]
+            is_instance=True,
+            allow_None=allow_None,  # type: ignore[arg-type]
+            **params,
+        )
+        self._validate(self.default)
+
+    def _as_narwhals(self, val):
+        narwhals = _get_narwhals()
+        try:
+            return narwhals.from_native(val, eager_only=t.cast("bool", self.eager_only), pass_through=False)
+        except TypeError as e:
+            kind = 'an eager dataframe-like' if self.eager_only else 'a dataframe-like'
+            raise ValueError(
+                f"{_validate_error_prefix(self)} value must be {kind} object "
+                f"that Narwhals recognises (pandas, Polars, PyArrow, ...), "
+                f"not {type(val).__name__!r}."
+            ) from e
+
+    def _accepted_implementations(self):
+        """Resolve ``implementation`` into a tuple of Narwhals ``Implementation`` members."""
+        narwhals = _get_narwhals()
+        if isinstance(self.implementation, str):
+            names = [self.implementation]
+        elif isinstance(self.implementation, Iterable):
+            names = list(self.implementation)
+        else:
+            raise ValueError(
+                f"{_validate_error_prefix(self)}: implementation must be a "
+                f"string or a sequence of strings, not "
+                f"{type(self.implementation).__name__!r}."
+            )
+        if not names:
+            raise ValueError(
+                f"{_validate_error_prefix(self)}: implementation must not be "
+                f"empty; omit it (or pass None) to accept any backend."
+            )
+        implementations = []
+        for name in names:
+            impl = narwhals.Implementation.from_backend(name)  # pyrefly: ignore[bad-argument-type]
+            if impl is narwhals.Implementation.UNKNOWN:
+                valid = sorted(
+                    i.value for i in narwhals.Implementation
+                    if i is not narwhals.Implementation.UNKNOWN
+                )
+                raise ValueError(
+                    f"{_validate_error_prefix(self)}: implementation {name!r} is "
+                    f"not recognised by Narwhals; valid options include {valid}."
+                )
+            implementations.append(impl)
+        return tuple(implementations)
+
+    def __get__(self, obj, objtype=None):
+        # Resolve references before converting their dataframe value.
+        val = super().__get__(obj, objtype)
+        if self.as_narwhals and val is not None:
+            val = self._as_narwhals(val)
+        return val
+
+    def _validate(self, val):
+        super()._validate(val)
+
+        if isinstance(self.columns, set) and self.ordered is True:
+            raise ValueError(
+                f'{_validate_error_prefix(self)}: columns cannot be ordered '
+                f'when specified as a set'
+            )
+
+        accepted_implementations = None
+        if self.implementation is not None:
+            # Validate declarations even when their default is None.
+            accepted_implementations = self._accepted_implementations()
+
+        if val is None:
+            # class_=object means ClassSelector accepts None even when
+            # allow_None is False, so reject it explicitly here.
+            if self.allow_None:
+                return
+            raise ValueError(
+                f"{_validate_error_prefix(self)} value must be a dataframe-like "
+                f"object that Narwhals recognises, not None."
+            )
+
+        nwframe = self._as_narwhals(val)
+        narwhals = _get_narwhals()
+        is_lazy = isinstance(nwframe, narwhals.LazyFrame)
+
+        if accepted_implementations is not None and nwframe.implementation not in accepted_implementations:
+            raise ValueError(
+                f"{_validate_error_prefix(self)} value must originate from "
+                f"one of the following implementations: "
+                f"{sorted(i.value for i in accepted_implementations)}, not "
+                f"{nwframe.implementation.value!r}."
+            )
+
+        if self.columns is not None:
+            cols = list(nwframe.collect_schema().names())
+            if (isinstance(self.columns, tuple) and len(self.columns)==2
+                  and all(isinstance(v, (type(None), numbers.Number)) for v in self.columns)): # Numeric bounds tuple
+                _length_bounds_check(self, self.columns, len(cols), 'columns')
+            elif isinstance(self.columns, (list, set)):
+                self.ordered = isinstance(self.columns, list) if self.ordered is None else self.ordered
+                difference = set(self.columns) - {str(el) for el in cols}
+                if difference:
+                    raise ValueError(
+                        f"{_validate_error_prefix(self)}: provided columns "
+                        f"{cols} does not contain required "
+                        f"columns {sorted(self.columns)}"
+                    )
+            else:
+                _length_bounds_check(self, self.columns, len(cols), 'column')
+
+            if self.ordered and isinstance(self.columns, Iterable):
+                if cols != list(self.columns):
+                    raise ValueError(
+                        f"{_validate_error_prefix(self)}: provided columns "
+                        f"{cols} must exactly match {self.columns}"
+                    )
+
+        # Avoid executing lazy query plans just to count rows.
+        if self.rows is not None and not is_lazy:
+            _length_bounds_check(self, self.rows, nwframe.shape[0], 'row')
+
+    @classmethod
+    def serialize(cls, value):
+        # Computation graphs must be collected before serializing records.
+        if value is None:
+            return None
+        narwhals = _get_narwhals()
+        nwframe = narwhals.from_native(value)
+        if isinstance(nwframe, narwhals.LazyFrame):
+            nwframe = nwframe.collect()
+        return nwframe.rows(named=True)
+
+    @classmethod
+    def deserialize(cls, value):
+        # JSON does not preserve backend information.
+        return DataFrame.deserialize(value)
+
+
+class Series(ClassSelector["ST"]):
+    """
+    Parameter whose value is a pandas ``Series``.
 
     The structure of the Series can be constrained by the rows argument
     which may be a number or an integer bounds tuple to constrain the
@@ -2413,26 +3855,62 @@ class Series(ClassSelector):
 
     __slots__ = ['rows']
 
-    _slot_defaults = _dict_update(
+    _slot_defaults = dict(
         ClassSelector._slot_defaults, rows=None, allow_None=False
     )
 
-    @typing.overload
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Series[pd.Series],
+            default: pd.Series = pd.Series([]),
+            *,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Series[pd.Series | None],
+            default: pd.Series | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_SeriesInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, rows=None, allow_None=False, is_instance=True,
-        doc=None, label=None, precedence=None, instantiate=True,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, rows=Undefined, allow_None=Undefined, **params):
-        from pandas import Series as pdSeries
-        self.rows = rows
-        super().__init__(default=default, class_=pdSeries, allow_None=allow_None,
-                         **params)
+        default: pd.Series | None = t.cast("pd.Series | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        rows: int | tuple[int | None, int | None] | None = t.cast("int | tuple[int | None, int | None] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        is_instance: t.Literal[True] = True,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        import pandas
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, # type: ignore[arg-type]
+            class_=pandas.Series,  # type: ignore[arg-type]
+            allow_None=allow_None,  # type: ignore[arg-type]
+            is_instance=True,
+            **params,
+        )
         self._validate(self.default)
 
     def _length_bounds_check(self, bounds, length, name):
@@ -2461,70 +3939,117 @@ class Series(ClassSelector):
 # List
 #-----------------------------------------------------------------------------
 
-class List(Parameter):
+class List(Parameter[_T]):
     """
     Parameter whose value is a list of objects, usually of a specified type.
 
     The bounds allow a minimum and/or maximum length of
-    list to be enforced.  If the item_type is non-None, all
-    items in the list are checked to be of that type.
-
-    `class_` is accepted as an alias for `item_type`, but is
-    deprecated due to conflict with how the `class_` slot is
-    used in Selector classes.
+    list to be enforced.  If the ``item_type`` is non-None, all
+    items in the list are checked to be instances of that type if
+    ``is_instance`` is ``True`` (default) or subclasses of that type when False.
     """
 
-    __slots__ = ['bounds', 'item_type', 'class_']
+    __slots__ = ['bounds', 'item_type', 'is_instance']
 
-    _slot_defaults = _dict_update(
-        Parameter._slot_defaults, class_=None, item_type=None, bounds=(0, None),
-        instantiate=True, default=[],
+    _slot_defaults = dict(
+        Parameter._slot_defaults, item_type=None, bounds=(0, None),
+        instantiate=True, default=[], is_instance=True,
     )
 
-    @typing.overload
+    bounds: tuple[int, int | None] | None
+    item_type: type | tuple[type, ...] | None
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: List[list[LT]],
+            default: list[LT] = [],
+            *,
+            item_type: type[LT] | tuple[type[LT], ...],
+            bounds: tuple[int, int | None] | None = (0, None),
+            is_instance: bool = True,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = True,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: List[list[LT] | None],
+            default: list[LT] | None = None,
+            *,
+            item_type: type[LT] | tuple[type[LT], ...],
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: List[list[t.Any]],
+            default: list[t.Any] = [],
+            *,
+            item_type: None = None,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: List[list[t.Any] | None],
+            default: list[t.Any] | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ParameterKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=[], *, class_=None, item_type=None, instantiate=True, bounds=(0, None),
-        allow_None=False, doc=None, label=None, precedence=None,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, class_=Undefined, item_type=Undefined,
-                 instantiate=Undefined, bounds=Undefined, **params):
-        if class_ is not Undefined:
-            # PARAM3_DEPRECATION
-            warnings.warn(
-                message="The 'class_' attribute on 'List' is deprecated. Use instead 'item_type'",
-                category=_ParamDeprecationWarning,
-                stacklevel=3,
-            )
-        if item_type is not Undefined and class_ is not Undefined:
-            self.item_type = item_type
-        elif item_type is Undefined or item_type is None:
-            self.item_type = class_
-        else:
-            self.item_type = item_type
-        self.class_ = self.item_type
-        self.bounds = bounds
-        Parameter.__init__(self, default=default, instantiate=instantiate,
-                           **params)
+        default: list[t.Any] | None = t.cast("list[t.Any] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        item_type: type[t.Any] | tuple[type[t.Any], ...] | None = t.cast(  # pyrefly: ignore[bad-argument-type]
+            "type[t.Any] | tuple[type[t.Any], ...] | None", Undefined
+        ),
+        bounds: tuple[int, int | None] | None = t.cast("tuple[int, int | None] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        is_instance: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
+        if item_type is not Undefined:
+            object.__setattr__(self, 'item_type', item_type)
+        if is_instance is not Undefined:
+            object.__setattr__(self, 'is_instance', is_instance)
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        Parameter.__init__(self, default=default, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
         self._validate(self.default)
 
     def _validate(self, val):
         """
-        Checks that the value is numeric and that it is within the hard
+        Check that the value is numeric and that it is within the hard
         bounds; if not, an exception is raised.
         """
         self._validate_value(val, self.allow_None)
         self._validate_bounds(val, self.bounds)
-        self._validate_item_type(val, self.item_type)
+        self._validate_item_type(val, self.item_type, self.is_instance)
 
     def _validate_bounds(self, val, bounds):
-        "Checks that the list is of the right length and has the right contents."
-        if bounds is None or (val is None and self.allow_None):
+        """Check that the list is of the right length and has the right contents."""
+        if bounds is None or val is None:
             return
         min_length, max_length = bounds
         l = len(val)
@@ -2547,42 +4072,47 @@ class List(Parameter):
                     f"most {max_length}, not {l}."
                 )
 
-    def _validate_value(self, val, allow_None):
-        if allow_None and val is None:
+    def _validate_value(self, value, allow_None):
+        if allow_None and value is None:
             return
-        if not isinstance(val, list):
+        if not isinstance(value, list):
             raise ValueError(
                 f"{_validate_error_prefix(self)} must be a list, not an "
-                f"object of {type(val)}."
+                f"object of {type(value)}."
             )
 
-    def _validate_item_type(self, val, item_type):
+    def _validate_item_type(self, val, item_type, is_instance):
         if item_type is None or (self.allow_None and val is None):
             return
+        err_kind = None
         for v in val:
-            if isinstance(v, item_type):
-                continue
-            raise TypeError(
-                f"{_validate_error_prefix(self)} items must be instances "
-                f"of {item_type!r}, not {type(v)}."
-            )
+            obj_display = lambda v: v
+            if is_instance and not isinstance(v, item_type):
+                err_kind = "instances"
+                obj_display = lambda v: type(v)
+            elif not is_instance and (not isinstance(v, type) or not issubclass(v, item_type)):
+                err_kind = "subclasses"
+            if err_kind:
+                raise TypeError(
+                    f"{_validate_error_prefix(self)} items must be {err_kind} "
+                    f"of {item_type!r}, not {obj_display(v)}."
+                )
 
 
 class HookList(List):
     """
     Parameter whose value is a list of callable objects.
 
-    This type of List Parameter is typically used to provide a place
+    This type of :class:`List` Parameter is typically used to provide a place
     for users to register a set of commands to be called at a
     specified place in some sequence of processing steps.
     """
-    __slots__ = ['class_', 'bounds']
 
-    def _validate_value(self, val, allow_None):
-        super()._validate_value(val, allow_None)
-        if allow_None and val is None:
+    def _validate_value(self, value, allow_None):
+        super()._validate_value(value, allow_None)
+        if allow_None and value is None:
             return
-        for v in val:
+        for v in value:
             if callable(v):
                 continue
             raise ValueError(
@@ -2597,15 +4127,14 @@ class HookList(List):
 # For portable code:
 #   - specify paths in unix (rather than Windows) style;
 #   - use resolve_path(path_to_file=True) for paths to existing files to be read,
-#   - use resolve_path(path_to_file=False) for paths to existing folders to be read,
-#     and normalize_path() for paths to new files to be written.
+#   - use resolve_path(path_to_file=False) for paths to existing folders to be read.
 
-def _get_default_search_paths()->typing.Tuple[str]:
+def _get_default_search_paths() -> tuple[str]:
     return (os.getcwd(), )
 @lru_cache
 def _resolve_path_fast(
     path: str,
-    search_paths: typing.Tuple[str|pathlib.Path],
+    search_paths: tuple[str | PathLike, ...],
     path_to_file: bool|None=None
 
 ):
@@ -2637,7 +4166,7 @@ def _resolve_path_fast(
 
 def _resolve_path(
     path: str,
-    search_paths: typing.List[str|pathlib.Path]|None=None,
+    search_paths: list[str | PathLike] | None = None,
     path_to_file: bool|None=None
 )->str:
     """
@@ -2669,9 +4198,6 @@ def _resolve_path(
         _search_paths = tuple(search_paths)
     return _resolve_path_fast(path, _search_paths, path_to_file)
 
-def _get_default_search_paths_as_list()->typing.List[str]:
-    return [str(path) for path in _get_default_search_paths()]
-
 class resolve_path(ParameterizedFunction):
     """
     Find the path to an existing file, searching the paths specified
@@ -2689,12 +4215,11 @@ class resolve_path(ParameterizedFunction):
     than just os.getcwd() can be used, and the file must exist.
     """
 
-    search_paths = List(default=_get_default_search_paths_as_list(), pickle_default_value=False, doc="""
+    search_paths = List(default=[os.getcwd()], doc="""
         Prepended to a non-relative path, in order, until a file is
         found.""")
 
-    path_to_file = Boolean(default=True, pickle_default_value=False,
-                           allow_None=True, doc="""
+    path_to_file = Boolean(default=True, allow_None=True, doc="""
         String specifying whether the path refers to a 'File' or a
         'Folder'. If None, the path may point to *either* a 'File' *or*
         a 'Folder'.""")
@@ -2706,51 +4231,21 @@ class resolve_path(ParameterizedFunction):
         return _resolve_path(path, p.search_paths, p.path_to_file)
 
 
-# PARAM3_DEPRECATION
-@_deprecated()
-class normalize_path(ParameterizedFunction):
+class Path(Parameter[_T]):
     """
-    Convert a UNIX-style path to the current OS's format,
-    typically for creating a new file or directory.
-
-    If the path is not already absolute, it will be made absolute
-    (using the prefix parameter).
-
-    Should do the same as Python's os.path.abspath(), except using
-    prefix rather than os.getcwd).
-    """
-
-    prefix = String(default=os.getcwd(),pickle_default_value=False,doc="""
-        Prepended to the specified path, if that path is not
-        absolute.""")
-
-    def __call__(self,path="",**params):
-        p = ParamOverrides(self,params)
-
-        if not os.path.isabs(path):
-            path = os.path.join(os.path.normpath(p.prefix),path)
-
-        return os.path.normpath(path)
-
-
-
-class Path(Parameter):
-    """Parameter that can be set to a string specifying the path of a file or folder.
+    Parameter that can be set to a string specifying the path of a file or folder.
 
     The string should be specified in UNIX style, but it will be
     returned in the format of the user's operating system. Please use
-    the Filename or Foldername Parameters if you require discrimination
+    the :class:`Filename` or :class:`Foldername` Parameters if you require discrimination
     between the two possibilities.
 
     The specified path can be absolute, or relative to either:
 
-    * any of the paths specified in the search_paths attribute (if
-       search_paths is not None);
-
-    or
-
-    * any of the paths searched by resolve_path() (if search_paths
-      is None).
+    * any of the paths specified in the ``search_paths`` attribute (if
+      ``search_paths`` is not ``None``);
+    * any of the paths searched by :func:`resolve_path` (if ``search_paths``
+      is ``None``).
 
     Parameters
     ----------
@@ -2763,35 +4258,79 @@ class Path(Parameter):
 
     __slots__ = ['search_paths', 'check_exists']
 
-    _slot_defaults = _dict_update(
-        Parameter._slot_defaults, check_exists=True,
+    _slot_defaults = dict(
+        Parameter._slot_defaults, check_exists=True, search_paths=None
     )
 
-    @typing.overload
+    search_paths: list[str | PathLike] | None
+    check_exists: bool
+
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Path[PathLike | str],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            search_paths: list[str | PathLike] | None = None,
+            check_exists: bool = True,
+            allow_None: t.Literal[False] = False,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Path[PathLike | str | None],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_PathInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Path[PathLike | str | None],
+            default: PathLike | str | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_PathInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=None, *, search_paths=None, check_exists=True,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, search_paths=Undefined, check_exists=Undefined, **params):
+        default: str | PathLike | None = t.cast("str | PathLike | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        search_paths: list[str | PathLike] | None = t.cast("list[str | PathLike] | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        check_exists: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **params: Unpack[_ParameterKwargs]
+    ) -> None:
         if search_paths is Undefined:
             search_paths = []
-
-        self.search_paths = search_paths
+        object.__setattr__(self, 'search_paths', t.cast("list[str | PathLike] | None", search_paths))
         if check_exists is not Undefined and not isinstance(check_exists, bool):
             raise ValueError("'check_exists' attribute value must be a boolean")
-        self.check_exists = check_exists
-        super().__init__(default,**params)
-
+        if check_exists is not Undefined:
+            object.__setattr__(self, 'check_exists', check_exists)
+        super().__init__(default=default, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
         self._validate(self.default)
 
     def _resolve(self, path):
-        return _resolve_path(path=path, search_paths=self.search_paths)
+        return _resolve_path(path=path, path_to_file=None, search_paths=self.search_paths)
 
     def _validate(self, val):
         if val is None:
@@ -2806,22 +4345,22 @@ class Path(Parameter):
                 if self.check_exists:
                     raise OSError(e.args[0]) from None
 
-    def __get__(self, obj, objtype):
-        """
-        Return an absolute, normalized path (see resolve_path).
-        """
-        raw_path = super().__get__(obj,objtype)
-
+    def __get__(
+        self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
+    ) -> _T:
+        """Return an absolute, normalized path (see resolve_path)."""
+        raw_path = super().__get__(obj, objtype)
         if raw_path is None:
-            return None
-
-        try:
-            return self._resolve(raw_path)
-        except OSError:
-            if self.check_exists:
-                raise
-
-        return raw_path
+            path = None
+        else:
+            try:
+                path = self._resolve(raw_path)
+            except OSError:
+                if self.check_exists:
+                    raise
+                else:
+                    path = raw_path
+        return t.cast("_T", path)
 
     def __getstate__(self):
         # don't want to pickle the search_paths
@@ -2833,8 +4372,7 @@ class Path(Parameter):
         return state
 
 
-
-class Filename(Path):
+class Filename(Path[_T]):
     """
     Parameter that can be set to a string specifying the path of a file.
 
@@ -2843,20 +4381,73 @@ class Filename(Path):
 
     The specified path can be absolute, or relative to either:
 
-    * any of the paths specified in the search_paths attribute (if
-      search_paths is not None);
-
-    or
-
-    * any of the paths searched by resolve_path() (if search_paths
-      is None).
+    * any of the paths specified in the ``search_paths`` attribute (if
+      ``search_paths`` is not ``None``);
+    * any of the paths searched by :func:`resolve_path` (if ``search_paths``
+      is ``None``).
     """
 
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Filename[PathLike | str],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[False] = False,
+            search_paths: list[str | PathLike] | None = None,
+            check_exists: bool = True,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Filename[PathLike | str | None],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_PathInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Filename[PathLike | str | None],
+            default: PathLike | str | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_PathInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: str | PathLike | None = t.cast("str | PathLike | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_PathInitKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
+        )
+
     def _resolve(self, path):
-        return _resolve_path(path, path_to_file=True, search_paths=self.search_paths)
+        return _resolve_path(path=path, path_to_file=True, search_paths=self.search_paths)
 
 
-class Foldername(Path):
+class Foldername(Path[_T]):
     """
     Parameter that can be set to a string specifying the path of a folder.
 
@@ -2865,25 +4456,78 @@ class Foldername(Path):
 
     The specified path can be absolute, or relative to either:
 
-    * any of the paths specified in the search_paths attribute (if
-      search_paths is not None);
-
-    or
-
-    * any of the paths searched by resolve_dir_path() (if search_paths
-      is None).
+    * any of the paths specified in the ``search_paths`` attribute (if
+      ``search_paths`` is not ``None``);
+    * any of the paths searched by resolve_dir_path() (if ``search_paths``
+      is ``None``).
     """
 
+    if t.TYPE_CHECKING:
+
+        @t.overload
+        def __init__(
+            self: Foldername[PathLike | str],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[False] = False,
+            search_paths: list[str | PathLike] | None = None,
+            check_exists: bool = True,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Foldername[PathLike | str | None],
+            default: PathLike | str = pathlib.Path(""),
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_PathInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Foldername[PathLike | str | None],
+            default: PathLike | str | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_PathInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(
+        self,
+        default: str | PathLike | None = t.cast("str | PathLike | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_PathInitKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
+        )
+
     def _resolve(self, path):
-        return _resolve_path(path, path_to_file=False, search_paths=self.search_paths)
+        return _resolve_path(path=path, path_to_file=False, search_paths=self.search_paths)
 
 #-----------------------------------------------------------------------------
 # Color
 #-----------------------------------------------------------------------------
 
-class Color(Parameter):
+class Color(Parameter[_T]):
     """
-    Color parameter defined as a hex RGB string with an optional #
+    Color parameter defined as a hex RGB string with an optional ``#``
     prefix or (optionally) as a CSS3 color name.
     """
 
@@ -2926,41 +4570,81 @@ class Color(Parameter):
 
     __slots__ = ['allow_named']
 
-    _slot_defaults = _dict_update(Parameter._slot_defaults, allow_named=True)
+    _slot_defaults = dict(Parameter._slot_defaults, allow_named=True)
 
-    @typing.overload
-    def __init__(
-        self,
-        default=None, *, allow_named=True,
-        allow_None=False, doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
+    if t.TYPE_CHECKING:
 
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, allow_named=Undefined, **kwargs):
+        @t.overload
+        def __init__(
+            self: Color[str],
+            default: str = "#ffffff",
+            *,
+            allow_None: t.Literal[False] = False,
+            allow_named: bool = True,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Color[str | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_ColorInitKwargs]
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Color[str | None],
+            default: None = None,
+            *,
+            allow_None: t.Literal[False] = False,
+            **kwargs: Unpack[_ColorInitKwargs]
+        ) -> None:
+            ...
+
+    def __init__(self,
+        default: str | None = t.cast("str | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        allow_named: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_ParameterKwargs]
+    ) -> None:
         super().__init__(default=default, **kwargs)
-        self.allow_named = allow_named
+        if allow_named is not Undefined:
+            object.__setattr__(self, 'allow_named', allow_named)
         self._validate(self.default)
 
     def _validate(self, val):
         self._validate_value(val, self.allow_None)
         self._validate_allow_named(val, self.allow_named)
 
-    def _validate_value(self, val, allow_None):
-        if (allow_None and val is None):
+    def _validate_value(self, value, allow_None):
+        if (allow_None and value is None):
             return
-        if not isinstance(val, str):
+        if not isinstance(value, str):
             raise ValueError(
                 f"{_validate_error_prefix(self)} expects a string value, "
-                f"not an object of {type(val)}."
+                f"not an object of {type(value)}."
             )
 
     def _validate_allow_named(self, val, allow_named):
-        if (val is None and self.allow_None):
+        if val is None:
             return
-        is_hex = re.match('^#?(([0-9a-fA-F]{2}){3}|([0-9a-fA-F]){3})$', val)
+        is_hex = re.search('^#?(([0-9a-fA-F]{2}){3}|([0-9a-fA-F]){3})$', val)
         if self.allow_named:
             if not is_hex and val.lower() not in self._named_colors:
                 raise ValueError(
@@ -2977,54 +4661,86 @@ class Color(Parameter):
 # Bytes
 #-----------------------------------------------------------------------------
 
-class Bytes(Parameter):
+class Bytes(Parameter[_T]):
     """
     A Bytes Parameter, with a default value and optional regular
     expression (regex) matching.
 
-    Similar to the String parameter, but instead of type string
-    this parameter only allows objects of type bytes (e.g. b'bytes').
+    Similar to the :class:`String` parameter, but instead of type string
+    this parameter only allows objects of type bytes (e.g. ``b'bytes'``).
     """
 
     __slots__ = ['regex']
 
-    _slot_defaults = _dict_update(
+    _slot_defaults = dict(
         Parameter._slot_defaults, default=b"", regex=None, allow_None=False,
     )
 
+    if t.TYPE_CHECKING:
 
-    @typing.overload
+        @t.overload
+        def __init__(
+            self: Bytes[bytes],
+            default: bytes = b"",
+            *,
+            allow_None: t.Literal[False] = False,
+            regex: bytes | str | None = None,
+            doc: str | None = None,
+            label: str | None = None,
+            precedence: float | None = None,
+            instantiate: bool = False,
+            constant: bool = False,
+            readonly: bool = False,
+            pickle_default_value: bool = True,
+            per_instance: bool = True,
+            allow_refs: bool = False,
+            nested_refs: bool = False,
+            default_factory: t.Callable[[], t.Any] | None = None,
+            metadata: dict[str, t.Any] | None = None,
+        ) -> None:
+            ...
+
+        @t.overload
+        def __init__(
+            self: Bytes[bytes | None],
+            default: bytes | None = None,
+            *,
+            allow_None: t.Literal[True] = True,
+            **kwargs: Unpack[_BytesInitKwargs]
+        ) -> None:
+            ...
+
     def __init__(
         self,
-        default=b"", *, regex=None, allow_None=False,
-        doc=None, label=None, precedence=None, instantiate=False,
-        constant=False, readonly=False, pickle_default_value=True, per_instance=True,
-        allow_refs=False, nested_refs=False
-    ):
-        ...
-
-    @_deprecate_positional_args
-    def __init__(self, default=Undefined, *, regex=Undefined, allow_None=Undefined, **kwargs):
-        super().__init__(default=default, **kwargs)
-        self.regex = regex
+        default: bytes | str | None = t.cast("bytes | str | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        *,
+        regex: bytes | str | None = t.cast("bytes | str | None", Undefined),  # pyrefly: ignore[bad-argument-type]
+        allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
+        **kwargs: Unpack[_ParameterKwargs]
+    ) -> None:
+        super().__init__(  # type: ignore[misc, call-overload]
+            default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
+        )
+        if regex is not Undefined:
+            object.__setattr__(self, 'regex', regex)
         self._validate(self.default)
 
     def _validate_regex(self, val, regex):
-        if (val is None and self.allow_None):
+        if val is None or regex is None:
             return
-        if regex is not None and re.match(regex, val) is None:
+        if re.search(regex, val) is None:
             raise ValueError(
                 f"{_validate_error_prefix(self)} value {val!r} "
                 f"does not match regex {regex!r}."
             )
 
-    def _validate_value(self, val, allow_None):
-        if allow_None and val is None:
+    def _validate_value(self, value, allow_None):
+        if allow_None and value is None:
             return
-        if not isinstance(val, bytes):
+        if not isinstance(value, bytes):
             raise ValueError(
                 f"{_validate_error_prefix(self)} only takes a byte string value, "
-                f"not value of {type(val)}."
+                f"not value of {type(value)}."
             )
 
     def _validate(self, val):

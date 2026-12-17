@@ -1,5 +1,474 @@
 # Releases
 
+## Version 2.5.0
+
+Date: 2026-11-25
+
+Param 2.5.0 introduces `param.Model`, a `Parameterized` subclass that builds its parameters from plain type annotations, and a new `DataFrameLike` parameter that accepts pandas, Polars, PyArrow and any other dataframe supported by Narwhals. Reactive expressions (`rx`) get a large set of new capabilities for building and inspecting complex, asynchronous pipelines, including opt-in error propagation, input overrides, node-local metadata, graph traversal, explicit disposal and partial results across several async inputs, alongside many async bug fixes. `param.batch()` defers watcher notification across every object touched inside it. The release also speeds up the `Parameter` get/set hot paths, making `Number` reads about 2.4x faster and sets that trigger watchers about 2.2x faster. Python 3.10 is no longer supported.
+
+Many thanks to our new contributors @ghostiee-11, @binggao1230, @syahra712 and @YashAnand69, as well as to @Coderambling, @hoxbro and @philippjfr for their contributions to this release.
+
+### 🚀 Features
+
+- Add `param.Model`, a `Parameterized` subclass that synthesizes Parameters from type annotations, with `param.Field` for explicit parameter configuration ([#1133](https://github.com/holoviz/param/pull/1133))
+- Add `DataFrameLike` parameter for cross-backend dataframe inputs via Narwhals ([#1144](https://github.com/holoviz/param/pull/1144))
+- Add `param.batch()` to globally defer watcher notification ([#1204](https://github.com/holoviz/param/pull/1204), [#1229](https://github.com/holoviz/param/pull/1229), [#1237](https://github.com/holoviz/param/pull/1237))
+- Add `Watcher.remove()` to remove a watcher without going through `.param.unwatch` ([#1205](https://github.com/holoviz/param/pull/1205))
+- Add opt-in error propagation to `rx` with `error_mode="propagate"` and `process_failures=True` ([#1185](https://github.com/holoviz/param/pull/1185), [#1193](https://github.com/holoviz/param/pull/1193), [#1212](https://github.com/holoviz/param/pull/1212), [#1213](https://github.com/holoviz/param/pull/1213), [#1223](https://github.com/holoviz/param/pull/1223), [#1224](https://github.com/holoviz/param/pull/1224))
+- Add `.rx.awaiting` and `.rx.stale` to report whether an expression is still resolving or out of date ([#1176](https://github.com/holoviz/param/pull/1176), [#1183](https://github.com/holoviz/param/pull/1183), [#1186](https://github.com/holoviz/param/pull/1186), [#1191](https://github.com/holoviz/param/pull/1191))
+- Add `.rx.overrides` to temporarily replace the inputs of an `rx` node ([#1190](https://github.com/holoviz/param/pull/1190), [#1208](https://github.com/holoviz/param/pull/1208), [#1222](https://github.com/holoviz/param/pull/1222))
+- Add node-local `.rx.meta`, `param.current_node()`, `.rx.inputs()` and `.rx.generation` so operations can attach and read per-node state ([#1181](https://github.com/holoviz/param/pull/1181), [#1198](https://github.com/holoviz/param/pull/1198), [#1215](https://github.com/holoviz/param/pull/1215))
+- Add `param.collect()` to combine partial results across several async inputs ([#1199](https://github.com/holoviz/param/pull/1199), [#1206](https://github.com/holoviz/param/pull/1206), [#1248](https://github.com/holoviz/param/pull/1248))
+- Add `.rx.upstream()` and `.rx.dependents()` to walk the `rx` graph and make `rx` nodes hashable ([#1200](https://github.com/holoviz/param/pull/1200))
+- Add `.rx.dispose()` and `.rx.unwatch()`, make `.rx.watch()` return its watchers and fix a `.rx.resolve()` leak ([#1197](https://github.com/holoviz/param/pull/1197))
+- Add `.rx.distinct()` to skip propagation when a recompute leaves the value unchanged ([#1209](https://github.com/holoviz/param/pull/1209))
+- Add `param.reactive.lazy_default` to make `rx` expressions lazy unless `lazy=False` is passed ([#1244](https://github.com/holoviz/param/pull/1244))
+- Guard registered `rx` accessor names from reassignment and add a `memoize` opt-out ([#1194](https://github.com/holoviz/param/pull/1194))
+- Add `Comparator.register()` to add how two objects of a type are compared, ahead of the defaults ([#1252](https://github.com/holoviz/param/pull/1252))
+
+### ⚡ Performance
+
+- Speed up the `Parameter` get/set hot paths, making `Number` reads about 2.4x faster and sets that trigger watchers about 2.2x faster ([#1167](https://github.com/holoviz/param/pull/1167))
+- Speed up `rx` attribute access and async checks ([#1238](https://github.com/holoviz/param/pull/1238))
+- Compare old and new values once per event instead of once per watcher ([#1234](https://github.com/holoviz/param/pull/1234))
+- Lazily evaluate registered `rx` accessors instead of resolving every node at construction ([#1182](https://github.com/holoviz/param/pull/1182))
+- Serve class-defined `rx` attributes without resolving the node ([#1230](https://github.com/holoviz/param/pull/1230))
+- Only re-run async refs when one of their dependencies changes ([#1233](https://github.com/holoviz/param/pull/1233))
+
+### 🐛 Bug Fixes
+
+- Allow callable (dynamic) values for `Date` and `CalendarDate` ([#1163](https://github.com/holoviz/param/pull/1163))
+- Fix duplicated parameter names in `watch` ([#1202](https://github.com/holoviz/param/pull/1202))
+- Use a class-level default set after the parameters were looked up ([#1219](https://github.com/holoviz/param/pull/1219))
+- Remove ref watchers when a ref parameter is overwritten with a plain value ([#1232](https://github.com/holoviz/param/pull/1232))
+- Ensure an `rx` node does not publish its previous value on a second read ([#1188](https://github.com/holoviz/param/pull/1188))
+- Ensure async `rx` nodes do not resolve when branched ([#1189](https://github.com/holoviz/param/pull/1189))
+- Ensure a sync child of an async `rx` node does not resolve it at construction ([#1196](https://github.com/holoviz/param/pull/1196))
+- Settle an `rx` generator operation whose stream ends without yielding ([#1192](https://github.com/holoviz/param/pull/1192))
+- Make `.rx.updating()` span an asynchronous wait ([#1195](https://github.com/holoviz/param/pull/1195))
+- Stop a skipped reference from discarding a sibling argument's genuine change ([#1210](https://github.com/holoviz/param/pull/1210), [#1251](https://github.com/holoviz/param/pull/1251))
+- Notify composed `rx.where` watchers on selected branch changes ([#1211](https://github.com/holoviz/param/pull/1211))
+- Skip an async `rx` input whose recompute is started by reading it ([#1217](https://github.com/holoviz/param/pull/1217))
+- Make `rx.where` return a reactive expression ([#1220](https://github.com/holoviz/param/pull/1220))
+- Notify watchers downstream of an async `rx` node of a landing started upstream ([#1226](https://github.com/holoviz/param/pull/1226))
+- Return the value of a `when` expression with an `initial` placeholder after an Event fired, also when nothing read it before the event ([#1240](https://github.com/holoviz/param/pull/1240))
+- Keep an async reference following its dependencies after one of its runs is superseded while still awaiting ([#1241](https://github.com/holoviz/param/pull/1241))
+- Skip an operation whose previous node, or a node it derives from, is still awaiting an async result instead of computing with the stale value ([#1243](https://github.com/holoviz/param/pull/1243), [#1247](https://github.com/holoviz/param/pull/1247))
+- Make lazy `rx` expressions call async and generator functions, answer `hasattr` and other attribute probes, and resolve inside callbacks ([#1245](https://github.com/holoviz/param/pull/1245))
+
+### ⚠️ Deprecations
+
+- Deprecate passing bare zero-argument coroutine and generator functions to `param.rx`; wrap them with `param.bind` instead ([#1227](https://github.com/holoviz/param/pull/1227))
+
+### 🔧 Compatibility
+
+- Drop support for Python 3.10 ([#1207](https://github.com/holoviz/param/pull/1207))
+- Compare `nan`, `NaT`, `timedelta`, `pd.Timedelta`, paths and UUIDs equal to an equal value, so setting a parameter to `nan` again, or to an equal path, no longer notifies `onlychanged` watchers ([#1252](https://github.com/holoviz/param/pull/1252))
+
+### 📚 Documentation
+
+- Document `rx.watch` `onlychanged` and how it relates to `distinct` ([#1225](https://github.com/holoviz/param/pull/1225))
+- Mention `script_repr_suppress_defaults` in the `script_repr` docstring ([#1162](https://github.com/holoviz/param/pull/1162))
+- Set `script_repr_suppress_defaults` to `False` in the serialization example ([#1159](https://github.com/holoviz/param/pull/1159))
+- Document what a parameter with an asynchronous reference holds while it is pending, how to check whether it is current and how to get partial results with `collect` ([#1249](https://github.com/holoviz/param/pull/1249))
+- Document that a parameter named like a `.param` method, e.g. `objects`, has to be looked up as `obj.param['objects']` ([#1242](https://github.com/holoviz/param/pull/1242))
+- Document that long chains of watchers or references can raise `RecursionError` and recommend `param.batch()` for deep dataflow graphs ([#1254](https://github.com/holoviz/param/pull/1254))
+
+### 🧪 Tests & CI
+
+- Pin `nodejs>=20` in the type environment ([#1221](https://github.com/holoviz/param/pull/1221))
+
+### 🧹 Maintenance
+
+- Review, fixes and cleanup for the new `rx` features ([#1203](https://github.com/holoviz/param/pull/1203))
+- Fix line endings ([#1187](https://github.com/holoviz/param/pull/1187))
+- Fix the type check of the `eager_only` argument passed to Narwhals ([#1246](https://github.com/holoviz/param/pull/1246))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.4.2...v2.5.0)
+
+## Version 2.4.2
+
+Date: 2026-09-03
+
+This patch release fixes a cluster of bugs in async `rx` pipelines (stale value propagation, cancellation leaks, branching, invalidation finalizers, and an unhandled exception in async operations), plus a memory leak on short-lived reactive pipelines, a thread-safety issue in the `Parameter` init cache, and a `List` item_type validation bug rejecting subclasses with a custom metaclass.
+
+Many thanks to @philippjfr, @hoxbro, @maximlt, @s-t-e-v-e-n-k and @Coderambling for their contributions to this release.
+
+### 🐛 Bug Fixes
+
+- Fix memory leak on short-lived reactive pipelines ([#1156](https://github.com/holoviz/param/pull/1156))
+- Fix `List` item_type validation rejecting subclasses with a custom metaclass ([#1166](https://github.com/holoviz/param/pull/1166))
+- Switch to `os.path.commonpath` to fix `FileSelector` path abbreviation splitting on partial path components ([#1165](https://github.com/holoviz/param/pull/1165))
+- Fix thread-unsafe init cache rebuild and unmask errors ([#1171](https://github.com/holoviz/param/pull/1171))
+- Stop `rx` from propagating a stale value while an async node is awaiting ([#1173](https://github.com/holoviz/param/pull/1173))
+- Fix `rx` invalidation finalizer keeping its own node alive ([#1174](https://github.com/holoviz/param/pull/1174))
+- Fix superseded async references escaping cancellation ([#1175](https://github.com/holoviz/param/pull/1175))
+- Fix branching off an async `rx` node ([#1178](https://github.com/holoviz/param/pull/1178))
+- Fix an unhandled exception in an async `rx` operation ([#1179](https://github.com/holoviz/param/pull/1179))
+- Fix `async_executor` leaking an event loop per call and leaking cancellations ([#1180](https://github.com/holoviz/param/pull/1180))
+
+### 📚 Documentation
+
+- A few minor text optimizations in Typing.ipynb ([#1161](https://github.com/holoviz/param/pull/1161))
+
+### 🧪 Tests & CI
+
+- Bump pyrefly compat to 1.1.0 ([#1157](https://github.com/holoviz/param/pull/1157))
+- Run type CI in parallel ([#1158](https://github.com/holoviz/param/pull/1158))
+- Fix feather serialization tests ([#1168](https://github.com/holoviz/param/pull/1168))
+- Ignore python 3.10 for feather test ([#1169](https://github.com/holoviz/param/pull/1169))
+- Update CI action versions ([#1170](https://github.com/holoviz/param/pull/1170))
+- Ignore gmpy2 on Windows for now ([#1172](https://github.com/holoviz/param/pull/1172))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.4.1...v2.4.2)
+
+## Version 2.4.1
+
+Date: 2026-06-09
+
+This patch release adds a mypy plugin to handle the descriptor `__set__` type narrowing issue, reorders `param.List` overloads to allow default type inference, and fixes the conda build.
+
+Many thanks to @philippjfr and @hoxbro for their contributions to this release.
+
+### 🚀 Features
+
+- Add mypy plugin to handle descriptor `__set__` issue ([#1148](https://github.com/holoviz/param/pull/1148))
+
+### 🐛 Bug Fixes
+
+- Reorder `param.List` overloads to allow default type inference ([#1149](https://github.com/holoviz/param/pull/1149))
+
+### 🏗️ Build
+
+- Fix conda build ([b7bcd74](https://github.com/holoviz/param/commit/b7bcd74))
+
+### 📚 Documentation
+
+- Add instructions about basedpyright to Typing docs ([#1151](https://github.com/holoviz/param/pull/1151))
+
+### 🧹 Maintenance
+
+- Fix spelling mistakes and add typos to pre-commit ([#1152](https://github.com/holoviz/param/pull/1152))
+- Bump TY version ([#1150](https://github.com/holoviz/param/pull/1150))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.4.0...v2.4.1)
+
+## Version 2.4.0
+
+Date: 2026-05-21
+
+Param 2.4.0 brings first-class static typing support to the entire Param ecosystem — all major parameter types now carry precise type information that flows through to your IDE and type checker, with types inferred directly from your existing parameter declarations. The release also adds a `lazy` mode to reactive expressions (`rx`) and includes performance optimizations that speed up parameter initialization in large class hierarchies.
+
+Many thanks to @philippjfr, @hoxbro and @camriddell for their contributions to this release.
+
+### 🚀 Features
+
+- Implement descriptor factory typing system by implementing `Parameter` generics (`Parameter[_T]`) and add typed overloads for all major Parameter subclasses and add typing for public APIs ([#1066](https://github.com/holoviz/param/pull/1066), [#1112](https://github.com/holoviz/param/pull/1112), [#1130](https://github.com/holoviz/param/pull/1130), [#1131](https://github.com/holoviz/param/pull/1131), [#1132](https://github.com/holoviz/param/pull/1132), [#1134](https://github.com/holoviz/param/pull/1134), [#1136](https://github.com/holoviz/param/pull/1136), [#1137](https://github.com/holoviz/param/pull/1137), [#1141](https://github.com/holoviz/param/pull/1141))
+- Add `py.typed` PEP 561 marker so type checkers automatically recognize Param's inline annotations without requiring separate stubs ([#1066](https://github.com/holoviz/param/pull/1066))
+- Add `rx(..., lazy=)` argument ([#1106](https://github.com/holoviz/param/pull/1106))
+
+### ⚡ Performance
+
+- Add caches to speed up `Parameter` initialization ([#1124](https://github.com/holoviz/param/pull/1124))
+- Optimize `Parameter` instantiation ([#1122](https://github.com/holoviz/param/pull/1122))
+- Implement custom `__copy__` for `Parameter` to speed up instance `Parameter` creation ([#1128](https://github.com/holoviz/param/pull/1128))
+
+### 🐛 Bug Fixes
+
+- Use `re.search` for `param.String` regex check ([#1142](https://github.com/holoviz/param/pull/1142))
+
+### 📚 Documentation
+
+- Add Typing user guide ([#1139](https://github.com/holoviz/param/pull/1139))
+
+### 🧪 Tests & CI
+
+- Add `tests/assert_types.py` with `assert_type()` assertions verified in CI ([#1066](https://github.com/holoviz/param/pull/1066))
+- Add CI jobs for `mypy`, `pyright`, `pyrefly`, and `ty` ([#1066](https://github.com/holoviz/param/pull/1066), [#1140](https://github.com/holoviz/param/pull/1140))
+- Add `zizmor` for GitHub Actions security scanning ([#1143](https://github.com/holoviz/param/pull/1143))
+
+
+## Version 2.3.3
+
+Date: 2026-03-31
+
+This patch release fixes an issue where `rx` pipelines with shared provenance would not use a shared cache, resulting in unnecessary re-evaluation of shared inputs.
+
+Fixes:
+
+- Ensure shared `rx` inputs are reused ([#1117](https://github.com/holoviz/param/pull/1117))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.3.2...v2.3.3)
+
+## Version 2.3.2
+
+Date: 2026-02-06
+
+This patch release fixes a regression introduced in `Parameterized` by adding a docstring to its `__init__` method, shadowing user-defined class docstrings displayed in IDEs like VSCode.
+
+Fixes:
+
+- Remove Parameterized `__init__` docstring as it shadows class user docstrings ([#1104](https://github.com/holoviz/param/pull/1104))
+
+Compatibility / Tests:
+
+- Pandas 3 test suite compatibility ([#1107](https://github.com/holoviz/param/pull/1107))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.3.1...v2.3.2)
+
+## Version 2.3.1
+
+Date: 2025-11-25
+
+This patch release fixes a regression introduced in the `param.parameterized.edit_constant` context manager.
+
+Fixes:
+
+- Fix `edit_constant` to prevent class value mutation when not constant
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.3.0...v2.3.1)
+
+## Version 2.3.0
+
+Date: 2025-11-13
+
+This minor release brings a number of new features, enhancements, bug fixes, and documentation improvements. Notably, it introduces the new Parameter attributes `default_factory` and `metadata`, and the `ParameterizedABC` class to declare Parameterized abstract base classes. All the docstrings have been improved thanks to a massive effort from @MarcSkovMadsen. Several deprecated APIs have now been removed, and the minimum supported Python version has been bumped to 3.10. Many thanks to our new contributors @Azaya89, @Coderambling, and @ypsah, as well as to @MarcSkovMadsen, @hoxbro, @maximlt, @philippjfr, and all others for their continued maintenance and development efforts.
+
+Features:
+
+- Add a `default_factory` attribute to the base Parameter ([#1092](https://github.com/holoviz/param/pull/1092))
+- Add a `metadata` attribute to the base Parameter ([#1094](https://github.com/holoviz/param/pull/1094))
+- Allow declaring Parameterized abstract base classes by inheriting from `ParameterizedABC` => This approach should be favored over `__abstract = True` ([#1031](https://github.com/holoviz/param/pull/1031))
+- Add `.rx.set()` method ([#957](https://github.com/holoviz/param/pull/957))
+
+Enhancements:
+
+- Add missing docstrings and enhance existing ones ([#992](https://github.com/holoviz/param/pull/992), [#994](https://github.com/holoviz/param/pull/994), [#997](https://github.com/holoviz/param/pull/997), [#998](https://github.com/holoviz/param/pull/998))
+- Better error when calling `len()` on a reactive expression ([#1033](https://github.com/holoviz/param/pull/1033))
+- Raise `AttributeError` when attempting to set the `value` attribute of a reactive expression ([#1022](https://github.com/holoviz/param/pull/1022))
+- Add an `is_instance` attribute to the `List` Parameter ([#1023](https://github.com/holoviz/param/pull/1023))
+- Allow `depends(..., on_init=True)` to be applied to async method ([#1067](https://github.com/holoviz/param/pull/1067))
+- Add `concrete` keyword to the `descendents` function => Prefer `concrete(<cls>, descendents=True)` over `concrete_descendents(<cls>)` ([#1027](https://github.com/holoviz/param/pull/1027))
+
+Performance Enhancements:
+
+- Improve import time by lazy importing "slow" modules ([#1037](https://github.com/holoviz/param/pull/1037))
+- Only update Parameter signatures when needed ([#1038](https://github.com/holoviz/param/pull/1038))
+
+Bug Fixes:
+
+- Fix calling `descendents` on an `object()` instance ([#1024](https://github.com/holoviz/param/pull/1024))
+- Ensure `edit_constant` resets class and instance level parameters ([#1015](https://github.com/holoviz/param/pull/1015))
+- Ensure `constant` attribute is inherited ([#1017](https://github.com/holoviz/param/pull/1017))
+- Ensure type checkers skip `ParameterizedFunction.__init__` ([#1039](https://github.com/holoviz/param/pull/1039))
+- Fix `.values()/get_value_generator()` dealing with Dynamic params and an updated default value ([#1058](https://github.com/holoviz/param/pull/1058))
+- Do not remove `nested_refs` when updating another ref ([#1061](https://github.com/holoviz/param/pull/1061))
+- Fix error message of `ReactiveESMMetaClass` ([#1064](https://github.com/holoviz/param/pull/1064))
+- Fix `reactive_ops.__call__` ([#1069](https://github.com/holoviz/param/pull/1069))
+- `unwatch` no longer logs a warning and idempotent behavior clarified ([#1018](https://github.com/holoviz/param/pull/1018))
+- Remove bad abstract declaration on `SelectorBase` ([#1086](https://github.com/holoviz/param/pull/1086))
+- Do not override refs when parameter is triggered ([#1089](https://github.com/holoviz/param/pull/1089))
+
+Documentation:
+
+- Add a new page that lists deprecated and removed APIs ([#1016](https://github.com/holoviz/param/pull/1016))
+- Add a version switcher ([#1079](https://github.com/holoviz/param/pull/1079))
+- Small refactor and fixes to the API reference ([#1082](https://github.com/holoviz/param/pull/1082))
+- README and landing page updates ([#1095](https://github.com/holoviz/param/pull/1095))
+- Various minor fixes and improvements ([#1006](https://github.com/holoviz/param/pull/1006), [#1034](https://github.com/holoviz/param/pull/1034), [#1036](https://github.com/holoviz/param/pull/1036), [#1049](https://github.com/holoviz/param/pull/1049), [#1052](https://github.com/holoviz/param/pull/1052), [#1054](https://github.com/holoviz/param/pull/1054))
+
+Breaking changes:
+
+- Direct removal of the undocumented and broken `print_all_param_defaults` function ([#1029](https://github.com/holoviz/param/pull/1029))
+- API removals that emitted a deprecation warning since 2.0.0, all included in the table below ([#1085](https://github.com/holoviz/param/pull/1085))
+
+| Warning | Description |
+|-|-|
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | Parameter slots / `List._class`: use instead `item_type` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | Parameter slots / `Number.set_hook`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.produce_value`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.as_unicode`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.is_ordered_dict`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.hashable`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.named_objs`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.normalize_path`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.__init__` module / `param.abbreviate_paths`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.parameterized` module / `param.parameterized.all_equal`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.parameterized` module / `param.parameterized.add_metaclass`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.parameterized` module / `param.parameterized.batch_watch`: use instead `batch_call_watchers` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.parameterized` module / `param.parameterized.recursive_repr`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0` | `param.parameterized` module / `param.parameterized.overridable_property`: no replacement |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.set_default`: use instead `for k,v in p.param.objects().items(): print(f"{p.__class__.name}.{k}={repr(v.default)}` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param._add_parameter`: use instead `.param.add_parameter` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.params`: use instead `.param.values()` or `.param['param']` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.set_param`: use instead `.param.update` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.get_param_values`: use instead `.param.values().items()` (or `.param.values()` for the common case of `dict(....param.get_param_values())`) |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.params_depended_on`: use instead `.param.method_dependencies` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.defaults`: use instead `{k:v.default for k,v in p.param.objects().items()}` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.print_param_defaults`: use instead `for k,v in p.param.objects().items(): print(f"{p.__class__.name}.{k}={repr(v.default)}")` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.print_param_values`: use instead `for k,v in p.param.objects().items(): print(f"{p.__class__.name}.{k}={repr(v.default)}")` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.message`: use instead `.param.log(param.MESSAGE, ...)` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.verbose`: use instead `.param.log(param.VERBOSE, ...)` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.0.0`, soft-deprecated since `1.12.0` | Parameterized `.param` namespace / `.param.debug`: use instead `.param.log(param.DEBUG, ...)` |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.1.0`, `ParamPendingDeprecationWarning` since `2.0.0` | Instantiating most parameters with positional arguments beyond `default` is deprecated |
+| `ParamFutureWarning` since `2.2.0`, `ParamDeprecationWarning` since `2.1.0`, `ParamPendingDeprecationWarning` since `2.0.0` | For `Selector` parameters that accept `objects` as first positional argument, and `ClassSelector` parameters that accept `class_` as first positional argument, passing any argument by position is deprecated. |
+
+Deprecations:
+
+- Deprecate setting a parameter value before full instance initialization ([#1025](https://github.com/holoviz/param/pull/1025))
+- Deprecate the keyword `what` of `.param.watch_values()` ([#1073](https://github.com/holoviz/param/pull/1073))
+- Deprecate the generic Parameter attribute `pickle_default_value` ([#1019](https://github.com/holoviz/param/pull/1019))
+- Deprecate the module `version.py` ([#1002](https://github.com/holoviz/param/pull/1002))
+- Deprecate Selector's `compute_default_fn` slot and `compute_default()` method ([#1012](https://github.com/holoviz/param/pull/1012))
+
+Compatibility:
+
+- Drop gmpy support in favor of gmpy2 ([#1026](https://github.com/holoviz/param/pull/1026))
+- Ensure support for Python 3.14 ([#1077](https://github.com/holoviz/param/pull/1077))
+- Bump the minimum Python version to 3.10 ([#1084](https://github.com/holoviz/param/pull/1084))
+- Ensure support for PyPy 3.11 and stop testing PyPy 3.10 ([#1080](https://github.com/holoviz/param/pull/1080))
+
+Internal:
+
+- Introduce `_find_stack_level()` utility to emit warnings with the right stack level ([#1083](https://github.com/holoviz/param/pull/1083))
+
+Infrastructure / Tests:
+
+- Add sysmon for coverage ([#1009](https://github.com/holoviz/param/pull/1009))
+- Small updates to the build infrastructure ([#1008](https://github.com/holoviz/param/pull/1008))
+- Modify workflow to exclude forks ([#1020](https://github.com/holoviz/param/pull/1020))
+- Update pre-commit ([#1078](https://github.com/holoviz/param/pull/1078))
+- Make the generator tests more robust ([#1080](https://github.com/holoviz/param/pull/1080), [#1088](https://github.com/holoviz/param/pull/1088))
+
+Governance:
+
+- Add [@maximlt](https://github.com/maximlt) ([#1075](https://github.com/holoviz/param/pull/1075))
+
+Contributor Experience:
+
+- Enhance developer experience with the `setup-dev` command ([#1081](https://github.com/holoviz/param/pull/1081))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.2.1...v2.3.0)
+
+## Version 2.2.1
+
+Date: 2025-06-11
+
+This patch release contains a bug fix for nested references. Thanks to @philippjfr for their contribution.
+
+Bug Fixes:
+
+- Do not remove nested_refs when updating another ref ([#1061](https://github.com/holoviz/param/pull/1061))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.2.0...v2.2.1)
+
+## Version 2.2.0
+
+Date: 2024-12-16
+
+This minor release brings a few enhancements and bugfixes. Importantly, it includes some breaking changes, removing deprecated APIs or raising errors during unsafe operations which would previously only emit warnings. Many thanks to @gandhis1 and @JRRudy1 for their first contributions, and to @hoxbro, @maximlt,and @MarcSkovMadsen for their continued maintenance and development efforts.
+
+Enhancements:
+
+- Annotate `depends` and `accept_arguments` decorators ([#962](https://github.com/holoviz/param/pull/962))
+- Stop directly importing numpy and add `gen_types` decorator ([#966](https://github.com/holoviz/param/pull/966))
+
+Bug Fixes:
+
+- Added missing `super().__init_subclass__` call in `_ParameterBase.__init_subclass__` ([#969](https://github.com/holoviz/param/pull/969))
+- Remove `_dict_update` ([#980](https://github.com/holoviz/param/pull/980))
+
+Documentation:
+
+- Improve some docstrings and set up `ruff` to validate them ([#977](https://github.com/holoviz/param/pull/977), [#982](https://github.com/holoviz/param/pull/982), and [#983](https://github.com/holoviz/param/pull/983))
+
+Breaking changes / Deprecations:
+
+- Remove `_param_watchers`, raise `RuntimeError` on unsafe ops during init, and failed validation of a parameter default after inheritance ([#973](https://github.com/holoviz/param/pull/973))
+- Promote many deprecation warnings to future warnings ([#974](https://github.com/holoviz/param/pull/974))
+
+Compatibility:
+
+- Test Python 3.13 ([#971](https://github.com/holoviz/param/pull/971))
+- Drop Python 3.8 support ([#986](https://github.com/holoviz/param/pull/986))
+
+Infrastructure / Tests:
+
+- Replace `hatch` with `pixi` ([#971](https://github.com/holoviz/param/pull/971))
+- Fix reactive tests failing intermittently on Windows ([#971](https://github.com/holoviz/param/pull/971), [#967](https://github.com/holoviz/param/pull/967))
+- Change linting to `ruff` ([#978](https://github.com/holoviz/param/pull/978))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.1.1...v2.2.0)
+
+## Version 2.1.1
+
+Date: 2024-06-25
+
+This minor release contains bug fixes for reactive expressions and a few minor documentation improvements. Thanks to @jrycw for their first contribution! And to @ahuang11, @maximlt, and @philippjfr for their continued maintenance and development efforts.
+
+Bug fixes:
+
+- Ensure `rx._callback` resolves accessors ([#949](https://github.com/holoviz/param/pull/949))
+- Ensure refs can be updated by watcher of the same parameter ([#929](https://github.com/holoviz/param/pull/929))
+- Recursively resolve references on args and kwargs passed to a reactive operation ([#944](https://github.com/holoviz/param/pull/944))
+- Only override the name of a Parameterized instance on Parameter instantiation when `instantiate=True` ([#938](https://github.com/holoviz/param/pull/938))
+
+Documentation:
+
+- Various minor documentation improvements ([#933](https://github.com/holoviz/param/pull/933), [#935](https://github.com/holoviz/param/pull/935), [#941](https://github.com/holoviz/param/pull/941), [#947](https://github.com/holoviz/param/pull/947))
+
+Maintenance:
+
+- Fix `test_reactive_logic_unary_ops` on Python 3.12 ([#946](https://github.com/holoviz/param/pull/946))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.1.0...v2.1.1)
+
+## Version 2.1.0
+
+Date: 2024-03-22
+
+This minor release focuses on improving reactive expressions and support for asynchronous (and synchronous) generators. Many thanks to @maximlt, @Hoxbro and @philippjfr for their continued maintenance and development efforts.
+
+Enhancements:
+
+- Improvements for synchronous and asynchronous generators ([#908](https://github.com/holoviz/param/pull/908))
+- Additions to the .rx namespace including `and_`, `bool`, `map`, `not_`, `or_` and `updating` ([#906](https://github.com/holoviz/param/pull/906))
+- Add support for adding asynchronous watcher to `rx` ([#917](https://github.com/holoviz/param/pull/917))
+- Make it possible to resolve reactive expressions recursively with `.rx.resolve` ([#918](https://github.com/holoviz/param/pull/918))
+- Add support for async and generator functions in `.rx.pipe` ([#924](https://github.com/holoviz/param/pull/924))
+
+Bug fixes:
+
+- Ensure that `.param.update` context manager restore refs ([#915](https://github.com/holoviz/param/pull/915))
+- Avoid overeager root invalidation on `rx` leading to unnecessary evaluation ([#919](https://github.com/holoviz/param/pull/919))
+
+Deprecations:
+
+- Passing positional arguments to `Parameter` now raises a `ParamDeprecationWarning` ([#921](https://github.com/holoviz/param/pull/921))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.0.2...v2.1.0)
+
+## Version 2.0.2
+
+Date: 2024-01-17
+
+This patch release fixes a few bugs and introduces a performance enhancement. Many thanks to @alfredocarella for their first contribution, and to the maintainers @maximlt and @philippjfr for contributing to this release.
+
+Optimization:
+
+- Minor optimizations in hot codepaths accessing class parameters ([#893](https://github.com/holoviz/param/pull/893))
+
+Bug fixes:
+
+- Unpack partial callables in `iscoroutinefunction` ([#894](https://github.com/holoviz/param/pull/894))
+- Fix building Param with `setuptools-scm<7` ([#903](https://github.com/holoviz/param/pull/903))
+
+Documentation:
+- Replace *Google Analytics* with *GoatCounter* ([#895](https://github.com/holoviz/param/pull/895))
+- Fix a typo in `Outputs.ipynb` ([#892](https://github.com/holoviz/param/pull/892))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.0.1...v2.0.2)
+
 ## Version 2.0.1
 
 Date: 2023-11-08
@@ -47,7 +516,7 @@ We would like to thank @minimav for their first contribution, and @droumis, @Hox
 - Parameter slot values that are set to mutable containers (e.g. `Selector(objects=a_list)`) will now be shallow-copied on instantiation, so that the container is no longer confusingly shared between the class and its subclasses and instances ([#826](https://github.com/holoviz/param/pull/826))
 - To further clean up the Parameterized namespace (first started in version 1.7.0), the remaining private attributes haven been collected under two private namespaces `_param__private` and `_param__parameters` ([#766](https://github.com/holoviz/param/pull/766), [#790](https://github.com/holoviz/param/pull/790))
 - You can now use `.param.update` as a context manager for applying temporary updates ([#779](https://github.com/holoviz/param/pull/779))
-- The `name` Parameter has always had special behavior dating to its use in labeling objects in a GUI context, but this behavior is now able to be overriden at the class and instance level ([#740](https://github.com/holoviz/param/pull/740))
+- The `name` Parameter has always had special behavior dating to its use in labeling objects in a GUI context, but this behavior is now able to be overridden at the class and instance level ([#740](https://github.com/holoviz/param/pull/740))
 - Improved Parameter signatures for static and dynamic code analysis ([#742](https://github.com/holoviz/param/pull/742))
 - Removed inferred Parameterized docstring signature and add basic `__signature__` support ([#802](https://github.com/holoviz/param/pull/802))
 - For speed, only generate the Parameter docstring in an IPython context ([#774](https://github.com/holoviz/param/pull/774))
@@ -136,12 +605,11 @@ We continue to clean up Param's API ([#734](https://github.com/holoviz/param/pul
     - `ClassSelector(class_=(str, int))`: OK
     - It's possible that in the future the signature of these two parameters will be aligned with the other parameters to accept `default` as first and only positional argument, but for now please use an explicit keyword so that your code will be compatible with all versions.
 - Parameter slots:
-  - `List._class`: use instead `item_type`.
+  - `List.class_`: use instead `item_type`.
   - `Number.set_hook`: no replacement
 - `param.__init__` module:
   - `param.produce_value`: no replacement
   - `param.as_unicode`: no replacement
-  - `param.is_ordered_dict`: no replacement
   - `param.is_ordered_dict`: no replacement
   - `param.hashable`: no replacement
   - `param.named_objs`: no replacement
@@ -328,7 +796,7 @@ Compatibility (see [#543](https://github.com/holoviz/param/pull/543) for the com
     * `.param.log()`: Subsumes .debug/verbose/message; all are logging calls. ([#556](https://github.com/holoviz/param/pull/556))
     * `.param.update()`: Dictionary-style updates to parameter values, as a drop-in replacement for `set_param` except for its optional legacy positional-arg syntax ([#558](https://github.com/holoviz/param/pull/558))
     * `.values()`: Dictionary of name:value pairs for parameter values, replacing `get_param_values` but now a dict since python3 preserves order ([#558](https://github.com/holoviz/param/pull/558))
-    * `.param.log()`: General-purpose interface to the logging module functionailty; replaces .debug, .verbose, .message ([#556](https://github.com/holoviz/param/pull/556))
+    * `.param.log()`: General-purpose interface to the logging module functionality; replaces .debug, .verbose, .message ([#556](https://github.com/holoviz/param/pull/556))
 
 ## Version 1.11.1
 

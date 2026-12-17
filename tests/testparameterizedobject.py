@@ -1,9 +1,15 @@
-"""
-Unit test for Parameterized.
-"""
+"""Unit test for Parameterized."""
+import abc
+import asyncio
+import contextvars
 import inspect
 import re
+import sys
+import threading
 import unittest
+import warnings
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import param
 import numbergen
@@ -17,11 +23,15 @@ import pytest
 import random
 
 from param import parameterized, Parameter
-from param._utils import _dict_update
 from param.parameterized import (
+    ParameterizedABC,
     ParamOverrides,
+    ParameterizedMetaclass,
     Undefined,
+    _ClassPrivate,
+    _InstancePrivate,
     default_label_formatter,
+    edit_constant,
     no_instance_params,
     shared_parameters,
 )
@@ -126,7 +136,7 @@ class TestParameterized(unittest.TestCase):
         with pytest.raises(AttributeError):
             testpo.param.const.name = 'notconst'
 
-    def test_name_overriden(self):
+    def test_name_overridden(self):
         class P(param.Parameterized):
             name = param.String(default='other')
 
@@ -136,7 +146,7 @@ class TestParameterized(unittest.TestCase):
 
         assert p.name == 'other'
 
-    def test_name_overriden_without_default(self):
+    def test_name_overridden_without_default(self):
         class A(param.Parameterized):
             pass
         class B(param.Parameterized):
@@ -150,7 +160,7 @@ class TestParameterized(unittest.TestCase):
         assert C.name == 'C'
         assert C.param.name.doc == 'some help'
 
-    def test_name_overriden_constructor(self):
+    def test_name_overridden_constructor(self):
         class P(param.Parameterized):
             name = param.String(default='other')
 
@@ -158,7 +168,7 @@ class TestParameterized(unittest.TestCase):
 
         assert p.name == 'another'
 
-    def test_name_overriden_subclasses(self):
+    def test_name_overridden_subclasses(self):
         class P(param.Parameterized):
             name = param.String(default='other')
 
@@ -189,7 +199,7 @@ class TestParameterized(unittest.TestCase):
         assert r2.name == 'last'
 
 
-    def test_name_overriden_subclasses_name_set(self):
+    def test_name_overridden_subclasses_name_set(self):
         class P(param.Parameterized):
             name = param.String(default='other')
 
@@ -208,7 +218,7 @@ class TestParameterized(unittest.TestCase):
 
         assert q.name == 'yetanother'
 
-    def test_name_overriden_error_not_String(self):
+    def test_name_overridden_error_not_String(self):
 
         msg = "Parameterized class 'P' cannot override the 'name' Parameter " \
               "with type <class 'str'>. Overriding 'name' is only allowed with " \
@@ -241,7 +251,7 @@ class TestParameterized(unittest.TestCase):
         assert C.name == 'C'
         assert D.name == 'D'
 
-    def test_name_overriden_complex_hierarchy(self):
+    def test_name_overridden_complex_hierarchy(self):
         class Mixin1: pass
         class Mixin2: pass
         class Mixin3(param.Parameterized): pass
@@ -260,7 +270,7 @@ class TestParameterized(unittest.TestCase):
         assert C.name == 'another'
         assert D.name == 'another'
 
-    def test_name_overriden_multiple(self):
+    def test_name_overridden_multiple(self):
         class A(param.Parameterized):
             name = param.String(default='AA')
         class B(param.Parameterized):
@@ -271,15 +281,19 @@ class TestParameterized(unittest.TestCase):
         assert C.name == 'AA'
 
     def test_constant_parameter_modify_class_before(self):
-        """Test you can set on class and the new default is picked up
-        by new instances"""
+        """
+        Test you can set on class and the new default is picked up
+        by new instances.
+        """
         TestPO.const=9
         testpo = TestPO()
         self.assertEqual(testpo.const,9)
 
     def test_constant_parameter_modify_class_after_init(self):
-        """Test that setting the value on the class doesn't update the instance value
-        even when the instance value hasn't yet been set"""
+        """
+        Test that setting the value on the class doesn't update the instance value
+        even when the instance value hasn't yet been set.
+        """
         oobj = []
         class P(param.Parameterized):
             x = param.Parameter(default=oobj, constant=True)
@@ -312,6 +326,149 @@ class TestParameterized(unittest.TestCase):
         testpo = TestPO()
         self.assertEqual(testpo.const,9)
 
+    def test_edit_constant(self):
+        testpo = TestPO(const=670)
+        # Checking no parameter was already instantiated
+        assert not testpo._param__private.params
+        with edit_constant(testpo):
+            testpo.const = 891
+        assert testpo.const == 891
+        assert testpo.param['const'].constant
+        assert TestPO.param['const'].constant
+        assert TestPO.param['const'].default not in (670, 891)
+
+    def test_edit_constant_does_not_modify_parameters(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            testpo.const = 2
+            assert testpo.param['const'].constant
+            assert TestPO.param['const'].constant
+            with pytest.raises(TypeError, match="Read-only parameter 'ro'"):
+                testpo.ro = 'changed'
+        assert testpo.const == 2
+
+    def test_edit_constant_does_not_leak_to_other_instance(self):
+        a, b = TestPO(), TestPO()
+        initial = b.const
+        with edit_constant(a):
+            with pytest.raises(TypeError, match="Constant parameter 'const'"):
+                b.const = 5
+        assert b.const == initial
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            b.const = 6
+
+    def test_edit_constant_does_not_leak_to_other_thread(self):
+        testpo = TestPO()
+        with edit_constant(testpo), ThreadPoolExecutor(max_workers=1) as pool:
+            # Free-threaded builds inherit the context by default.
+            ctx = contextvars.copy_context()
+            future = pool.submit(ctx.run, setattr, testpo, 'const', 5)
+            with pytest.raises(TypeError, match="Constant parameter 'const'"):
+                future.result()
+            testpo.const = 6
+        assert testpo.const == 6
+
+    def test_edit_constant_exit_out_of_order(self):
+        a, b = TestPO(), TestPO()
+        cm_a, cm_b = edit_constant(a), edit_constant(b)
+        cm_a.__enter__()
+        cm_b.__enter__()
+        cm_a.__exit__(None, None, None)
+        b.const = 7
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            a.const = 7
+        cm_b.__exit__(None, None, None)
+        assert b.const == 7
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            b.const = 8
+
+    def test_edit_constant_nested_same_object(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            with edit_constant(testpo):
+                testpo.const = 2
+            testpo.const = 3
+        assert testpo.const == 3
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            testpo.const = 4
+
+    def test_edit_constant_does_not_outlive_block_in_copied_context(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            ctx = contextvars.copy_context()
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            ctx.run(setattr, testpo, 'const', 2)
+
+    def test_edit_constant_does_not_invalidate_init_cache(self):
+        """Instances created during an edit must still capture their constant defaults."""
+        class P(param.Parameterized):
+            c = param.Integer(0, constant=True)
+
+        p = P()
+        cache = P._param__private.init_cache
+        with edit_constant(p):
+            p.c = 1
+            other = P()
+        assert P._param__private.init_cache is cache
+
+        P.c = 2
+        assert other.c == 0
+
+    def test_edit_constant_batched_ref_preserves_constant_metadata(self):
+        class P(param.Parameterized):
+            value = param.Integer(constant=True, allow_refs=True)
+
+        source = param.rx(1)
+        p = P(value=source + 1)
+        changes = []
+        p.param.watch(changes.append, 'value', what='constant')
+        with param.batch():
+            source.rx.value = 2
+        assert p.value == 3
+        assert changes == []
+
+    def test_edit_constant_does_not_mutate_cls_value_if_not_constant(self):
+        # Regression https://github.com/holoviz/param/issues/1100
+        class P(param.Parameterized):
+            a = param.Number()
+
+
+        p = P()
+
+        # Manually set p.param.a.constant to True
+        p.param.a.constant = True
+
+        assert p.param.a.constant is True
+        assert P.param.a.constant is False
+
+        with param.parameterized.edit_constant(p):
+            pass
+
+        assert p.param.a.constant is True
+        assert P.param.a.constant is False
+
+    def test_private_namespace_descriptor_class_access_returns_class_private(self):
+        class P(param.Parameterized):
+            a = param.Number()
+
+        assert isinstance(P._param__private, _ClassPrivate)
+
+    def test_private_namespace_descriptor_uninitialized_instance_returns_class_private(self):
+        class P(param.Parameterized):
+            a = param.Number()
+
+        # Bypass __init__ to verify descriptor behavior before instance setup.
+        p = P.__new__(P)
+        assert isinstance(p._param__private, _ClassPrivate)
+
+    def test_private_namespace_descriptor_initialized_instance_returns_instance_private(self):
+        class P(param.Parameterized):
+            a = param.Number()
+
+        p = P()
+        assert isinstance(p._param__private, _InstancePrivate)
+        assert p._param__private is p.__dict__['_param__private']
+
     def test_readonly_parameter(self):
         """Test that you can't set a read-only parameter on construction or as an attribute."""
         testpo = TestPO()
@@ -333,7 +490,6 @@ class TestParameterized(unittest.TestCase):
 
     def test_basic_instantiation(self):
         """Check that instantiated parameters are copied into objects."""
-
         testpo = TestPO()
 
         self.assertEqual(testpo.inst,TestPO.inst)
@@ -365,11 +521,28 @@ class TestParameterized(unittest.TestCase):
         assert t.param['instPO'].instantiate is True
         assert isinstance(t.instPO,AnotherTestPO)
 
-    def test_abstract_class(self):
+    def test_abstract_class_attribute(self):
         """Check that a class declared abstract actually shows up as abstract."""
         self.assertEqual(TestAbstractPO.abstract, True)
         self.assertEqual(_AnotherAbstractPO.abstract, True)
         self.assertEqual(TestPO.abstract, False)
+        # Test subclasses are not abstract
+        class A(param.Parameterized):
+            __abstract = True
+        class B(A): pass
+        class C(A): pass
+        self.assertEqual(A.abstract, True)
+        self.assertEqual(B.abstract, False)
+        self.assertEqual(C.abstract, False)
+
+    def test_abstract_class_abc(self):
+        """Check that an ABC class actually shows up as abstract."""
+        class A(ParameterizedABC): pass
+        class B(A): pass
+        class C(A): pass
+        self.assertEqual(A.abstract, True)
+        self.assertEqual(B.abstract, False)
+        self.assertEqual(C.abstract, False)
 
     def test_override_class_param_validation(self):
         test = TestPOValidation()
@@ -400,7 +573,9 @@ class TestParameterized(unittest.TestCase):
                 nonlocal count
                 count += 1
 
-        p = P()
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Setting the Parameter', category=param._utils.ParamPendingDeprecationWarning)
+            p = P()
 
         assert p.x == 1
         assert count == 0
@@ -417,7 +592,9 @@ class TestParameterized(unittest.TestCase):
                     self.sub = P(depth+1)
                 super().__init__()
 
-        p = P()
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Setting the Parameter', category=param._utils.ParamPendingDeprecationWarning)
+            p = P()
 
         assert p.value == 'B'
         assert p.sub.value == 'B'
@@ -442,7 +619,9 @@ class TestParameterized(unittest.TestCase):
 
         # When b is instantiated the `batched` Parameter of B is set before
         # Parameterized.__init__ is called.
-        b = B()
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Setting the Parameter', category=param._utils.ParamPendingDeprecationWarning)
+            b = B()
         assert b.batched is True
 
     def test_instantiation_param_objects_before_super_subclass(self):
@@ -523,7 +702,6 @@ class TestParameterized(unittest.TestCase):
 
     def test_values(self):
         """Basic tests of params() method."""
-
         # CB: test not so good because it requires changes if params
         # of PO are changed
         assert 'name' in param.Parameterized.param.values()
@@ -537,10 +715,18 @@ class TestParameterized(unittest.TestCase):
     def test_values_name_ignored_for_instances_and_onlychanged(self):
         default_inst = param.Parameterized()
         assert 'Parameterized' in default_inst.name
-        # name ignored when automatically computed (behavior inherited from all_equal)
+        # name ignored when automatically computed (behavior inherited from is_equal)
         assert 'name' not in default_inst.param.values(onlychanged=True)
         # name not ignored when set
         assert param.Parameterized(name='foo').param.values(onlychanged=True)['name'] == 'foo'
+
+    def test_values_dyn(self):
+        # See https://github.com/holoviz/param/issues/1057
+        t = TestPO()
+        orig_default = t.param.dyn.default
+        t.param.dyn.default = 3290432424
+        values = t.param.values()
+        assert values['dyn'] == orig_default
 
     def test_param_iterator(self):
         self.assertEqual(set(TestPO.param), {'name', 'inst', 'notinst', 'const', 'dyn',
@@ -587,6 +773,26 @@ class TestParameterized(unittest.TestCase):
                 assert obj is inst_param
             else:
                 assert obj is TestPO.param[p]
+
+    def test_param_error_unsafe_ops_before_initialized(self):
+        class P(param.Parameterized):
+
+            x = param.Parameter()
+
+            def __init__(self, **params):
+                with pytest.raises(
+                    RuntimeError,
+                    match=re.escape(
+                        'Looking up instance Parameter objects (`.param.objects()`) until '
+                        'the Parameterized instance has been fully initialized is not allowed. '
+                        'Ensure you have called `super().__init__(**params)` in your Parameterized '
+                        'constructor before trying to access instance Parameter objects, or '
+                        'looking up the class Parameter objects with `.param.objects(instance=False)` '
+                        'may be enough for your use case.',
+                    )
+                ):
+                    self.param.objects()
+        P()
 
     def test_instance_param_getitem(self):
         test = TestPO()
@@ -639,6 +845,14 @@ class TestParameterized(unittest.TestCase):
         assert t.param.inspect_value('dyn')!=orig
         t.param._state_pop()
         assert t.param.inspect_value('dyn')==orig
+
+    def test_get_value_generator_dyn(self):
+        # See https://github.com/holoviz/param/issues/1057
+        t = TestPO()
+        orig_default = t.param.dyn.default
+        t.param.dyn.default = 9594323423
+        vg = t.param.get_value_generator('dyn')
+        assert vg == orig_default
 
     def test_label(self):
         t = TestPO()
@@ -796,25 +1010,19 @@ class TestParameterized(unittest.TestCase):
 
         assert p.x == 0
 
-    def test_update_error_dict_and_kwargs_instance(self):
-        t = TestPO(inst='foo')
-        with pytest.raises(ValueError, match=re.escape("TestPO.param.update accepts *either* an iterable or key=value pairs, not both")):
-            t.param.update(dict(a=1), a=1)
+    def test_update_dict_and_kwargs_instance(self):
+        t = TestPO(inst='foo', notinst=0)
+        t.param.update(dict(notinst=1, inst='bar'), notinst=2)
+        assert t.notinst == 2
+        assert t.inst == 'bar'
 
-    def test_update_context_error_dict_and_kwargs_instance(self):
-        t = TestPO(inst='foo')
-        with pytest.raises(ValueError, match=re.escape("TestPO.param.update accepts *either* an iterable or key=value pairs, not both")):
-            with t.param.update(dict(a=1), a=1):
-                pass
-
-    def test_update_error_dict_and_kwargs_class(self):
-        with pytest.raises(ValueError, match=re.escape("TestPO.param.update accepts *either* an iterable or key=value pairs, not both")):
-            TestPO.param.update(dict(a=1), a=1)
-
-    def test_update_context_error_dict_and_kwargs_class(self):
-        with pytest.raises(ValueError, match=re.escape("TestPO.param.update accepts *either* an iterable or key=value pairs, not both")):
-            with TestPO.param.update(dict(a=1), a=1):
-                pass
+    def test_update_context_dict_and_kwargs_instance(self):
+        t = TestPO(inst='foo', notinst=0)
+        with t.param.update(dict(notinst=1, inst='bar'), notinst=2):
+            assert t.notinst == 2
+            assert t.inst == 'bar'
+        assert t.notinst == 0
+        assert t.inst == 'foo'
 
     def test_update_context_single_parameter(self):
         t = TestPO(inst='foo')
@@ -838,6 +1046,39 @@ class TestParameterized(unittest.TestCase):
             assert t.notinst == 2
         assert t.inst == 'foo'
         assert t.notinst == 1
+
+    def test_constant_readonly_parameterized(self):
+        class ParamClass(param.Parameterized):
+            x = param.Number()
+
+        pc1 = ParamClass(name="FOO1")
+        pc2 = ParamClass(name="FOO2")
+
+        class P(param.Parameterized):
+            ro = param.Parameter(pc1, constant=True)
+            const = param.Parameter(pc2, readonly=True)
+            ro_i = param.Parameter(pc1, constant=True, instantiate=True)
+            const_i = param.Parameter(pc2, readonly=True, instantiate=True)
+
+        p = P()
+
+        assert p.ro.name == 'FOO1'
+        assert p.const.name == 'FOO2'
+        assert p.ro_i.name.startswith('ParamClass0')
+        assert p.const_i.name == 'FOO2'
+
+
+async def test_edit_constant_does_not_leak_to_child_task():
+    p = TestPO()
+
+    async def set_const():
+        p.const = 5
+
+    with edit_constant(p):
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            await asyncio.create_task(set_const())
+        p.const = 6
+    assert p.const == 6
 
 
 class some_fn(param.ParameterizedFunction):
@@ -994,6 +1235,44 @@ class TestSharedParameters(unittest.TestCase):
         self.assertTrue(self.p1.inst is self.p2.inst)
         self.assertTrue(self.p1.param['inst'].default is not self.p2.inst)
 
+    def test_nested_blocks_share_until_outer_exit(self):
+        with shared_parameters():
+            outer = TestPO()
+            with shared_parameters():
+                self.assertIs(outer.inst, TestPO().inst)
+            self.assertIs(outer.inst, TestPO().inst)
+        self.assertIsNot(outer.inst, TestPO().inst)
+
+    def test_shared_parameters_does_not_leak_to_other_thread(self):
+        def make_pair():
+            return TestPO(), TestPO()
+
+        with shared_parameters(), ThreadPoolExecutor(1) as pool:
+            p1, p2 = pool.submit(contextvars.copy_context().run, make_pair).result(timeout=5)
+        self.assertIsNot(p1.inst, p2.inst)
+
+    def test_shared_parameters_kept_until_own_block_exits(self):
+        share = shared_parameters()
+
+        def make_shared():
+            with share:
+                return TestPO(), TestPO()
+
+        with share, ThreadPoolExecutor(1) as pool:
+            outer = TestPO()
+            p1, p2 = pool.submit(contextvars.copy_context().run, make_shared).result(timeout=5)
+            self.assertIs(p1.inst, p2.inst)
+            self.assertIsNot(outer.inst, p1.inst)
+            self.assertIs(outer.inst, TestPO().inst)
+
+    def test_copied_context_does_not_keep_shared_parameters_after_exit(self):
+        with shared_parameters():
+            original = TestPO()
+            ctx = contextvars.copy_context()
+        p1, p2 = ctx.run(TestPO), ctx.run(TestPO)
+        self.assertIsNot(original.inst, p1.inst)
+        self.assertIsNot(p1.inst, p2.inst)
+
 
 def test_inheritance_None_is_not_special_cased_default():
 
@@ -1100,8 +1379,37 @@ def test_inheritance_default_is_None_in_sub():
     assert b.p == (0, 1)
 
 
+def test_inheritance_class_default_set_after_param_lookup():
+    # https://github.com/holoviz/param/issues/1218
+    class A(param.Parameterized):
+        p = param.Dict(default={})
+
+    class B(A):
+        pass
+
+    class C(B):
+        pass
+
+    class D(B):
+        p = param.Dict(default={'own': 1})
+
+    # Looking up the parameters caches them on the classes.
+    B.param['p']
+    C.param['p']
+    D.param['p']
+    C()
+
+    B.p = {'x': 1}
+
+    assert B().p == {'x': 1}
+    assert C().p == {'x': 1}
+    assert D().p == {'own': 1}
+    assert A().p == {}
+
 def test_inheritance_diamond_not_supported():
     """
+    Test that Parameters don't respect diamond inheritance.
+
     In regular Python, the value of the class attribute p on D is resolved
     to 2:
 
@@ -1241,7 +1549,7 @@ def test_inheritance_instantiate_behavior():
     assert b.param.p.instantiate is True
 
 
-def test_inheritance_constant_behavior():
+def test_inheritance_readonly_behavior():
     class A(param.Parameterized):
         p = param.Parameter(readonly=True)
 
@@ -1249,16 +1557,31 @@ def test_inheritance_constant_behavior():
         p = param.Parameter()
 
 
-    # Normally, param.Parameter(readonly=True) ends up with constant being
-    # True.
-    assert B.param.p.constant is False
+    assert B.param.p.readonly is True
+    assert B.param.p.constant is True
 
     b = B()
 
-    assert b.param.p.constant is False
+    assert b.param.p.readonly is True
+    assert b.param.p.constant is True
 
 
-def test_inheritance_set_Parameter_instantiate_constant_before_instantation():
+def test_inheritance_constant_behavior():
+    class A(param.Parameterized):
+        p = param.Parameter(constant=True)
+
+    class B(A):
+        p = param.Parameter()
+
+
+    assert B.param.p.constant is True
+
+    b = B()
+
+    assert b.param.p.constant is True
+
+
+def test_inheritance_set_Parameter_instantiate_constant_before_instantiation():
     # https://github.com/holoviz/param/issues/760
     class A(param.Parameterized):
         p0 = param.Parameter()
@@ -1343,7 +1666,7 @@ class TestShallowCopyMutableAttributes:
 
             __slots__ = ['container']
 
-            _slot_defaults = _dict_update(Parameter._slot_defaults, container=None)
+            _slot_defaults = dict(Parameter._slot_defaults, container=None)
 
             def __init__(self, default=Undefined, *, container=Undefined, **kwargs):
                 super().__init__(default=default, **kwargs)
@@ -1486,7 +1809,6 @@ def test_namespace_class():
     assert _dir(P) == [
         '_param__parameters',
         '_param__private',
-        '_param_watchers',
         'foo',
         'name',
         'param',
@@ -1508,7 +1830,6 @@ def test_namespace_inst():
     assert _dir(p) == [
         '_param__parameters',
         '_param__private',
-        '_param_watchers',
         'foo',
         'name',
         'param',
@@ -1662,3 +1983,340 @@ def test_parameterized_signature_subclass_multiple_inheritance_init_different():
     check_signature(A, ['a1', 'a2', 'name'])
     assert B.__signature__ is None
     assert C.__signature__ is None
+
+
+def test_inheritance_with_incompatible_defaults():
+    class A(param.Parameterized):
+        p = param.String()
+
+    class B(A): pass
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(
+            "Number parameter 'C.p' failed to validate its "
+            "default value on class creation. "
+            "The Parameter type changed between class 'C' "
+            "and one of its parent classes (B, A) which made it invalid. "
+            "Please fix the Parameter type."
+            "\nValidation failed with:\nNumber parameter 'C.p' only takes numeric values, not <class 'str'>."
+        )
+    ):
+        class C(B):
+            p = param.Number()
+
+
+def test_inheritance_default_validation_with_more_specific_type():
+    class A(param.Parameterized):
+        p = param.Tuple(default=('a', 'b'))
+
+    class B(A): pass
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(
+            "NumericTuple parameter 'C.p' failed to validate its "
+            "default value on class creation. "
+            "The Parameter type changed between class 'C' "
+            "and one of its parent classes (B, A) which made it invalid. "
+            "Please fix the Parameter type."
+            "\nValidation failed with:\nNumericTuple parameter 'C.p' only takes numeric values, not <class 'str'>."
+        )
+    ):
+        class C(B):
+            p = param.NumericTuple()
+
+
+def test_inheritance_with_changing_bounds():
+    class A(param.Parameterized):
+        p = param.Number(default=5)
+
+    class B(A): pass
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(
+            "Number parameter 'C.p' failed to validate its "
+            "default value on class creation. "
+            "The Parameter is defined with attributes "
+            "which when combined with attributes inherited from its parent "
+            "classes (B, A) make it invalid. Please fix the Parameter attributes."
+            "\nValidation failed with:\nNumber parameter 'C.p' must be at most 3, not 5."
+        )
+    ):
+        class C(B):
+            p = param.Number(bounds=(-1, 3))
+
+
+def test_inheritance_with_changing_default():
+    class A(param.Parameterized):
+        p = param.Number(default=5, bounds=(3, 10))
+
+    class B(A): pass
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(
+            "Number parameter 'C.p' failed to validate its "
+            "default value on class creation. "
+            "The Parameter is defined with attributes "
+            "which when combined with attributes inherited from its parent "
+            "classes (B, A) make it invalid. Please fix the Parameter attributes."
+            "\nValidation failed with:\nNumber parameter 'C.p' must be at least 3, not 1."
+        )
+    ):
+        class C(B):
+            p = param.Number(default=1)
+
+
+def test_inheritance_with_changing_class_():
+    class A(param.Parameterized):
+        p = param.ClassSelector(class_=int, default=5)
+
+    class B(A): pass
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(
+            "ClassSelector parameter 'C.p' failed to validate its "
+            "default value on class creation. "
+            "The Parameter is defined with attributes "
+            "which when combined with attributes inherited from its parent "
+            "classes (B, A) make it invalid. Please fix the Parameter attributes."
+            "\nValidation failed with:\nClassSelector parameter 'C.p' value must be an instance of str, not 5."
+        )
+    ):
+        class C(B):
+            p = param.ClassSelector(class_=str)
+
+
+class MyABC(ParameterizedABC):
+
+    x = param.Number()
+
+    @abc.abstractmethod
+    def method(self): pass
+
+    @property
+    @abc.abstractmethod
+    def property(self): pass
+    # Other methods like abc.abstractproperty are deprecated and can be
+    # replaced by combining @abc.abstracmethod with other decorators, like
+    # @property, @classmethod, etc. No need to test them all.
+
+
+def test_abc_insintance_metaclass():
+    assert isinstance(MyABC, ParameterizedMetaclass)
+
+
+def test_abc_param_abstract():
+    assert MyABC.abstract
+
+
+def test_abc_error_when_interface_not_implemented():
+    class Bad(MyABC):
+        def wrong_method(self): pass
+
+    with pytest.raises(TypeError, match="Can't instantiate abstract class Bad"):
+        Bad()
+
+def test_abc_basic_checks():
+    # Some very basic tests to check the concrete class works as expected.
+    class GoodConcrete(MyABC):
+        l = param.List()
+
+        def method(self):
+            return 'foo'
+
+        @property
+        def property(self):
+            return 'bar'
+
+        @param.depends('x', watch=True, on_init=True)
+        def on_x(self):
+            self.l.append(self.x)
+
+    assert issubclass(GoodConcrete, param.Parameterized)
+    assert not GoodConcrete.abstract
+
+    assert GoodConcrete.name == 'GoodConcrete'
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape("Number parameter 'MyABC.x' only takes numeric values, not <class 'str'>."),
+    ):
+        GoodConcrete(x='bad')
+
+    gc = GoodConcrete(x=10)
+    assert isinstance(gc, param.Parameterized)
+    assert gc.method() == 'foo'
+    assert gc.property == 'bar'
+    assert gc.name.startswith('GoodConcrete0')
+    assert gc.l == [10]
+    gc.x += 1
+    assert gc.l == [10, 11]
+
+
+@pytest.mark.skipif(sys.implementation.name == "pypy", reason='Works differently on PyPy')
+def test_no_param_namespace_cycle():
+    # Accessing .param on an instance must not create a reference cycle.
+    # A cycle (obj -> obj.__dict__['_param__parameters'] -> Parameters.self -> obj)
+    # would prevent CPython's reference-counting from immediately freeing the
+    # object, breaking weakref-based cleanup used by libraries like HoloViews.
+    class P(param.Parameterized):
+        x = param.Number(1)
+
+    freed = []
+    obj = P()
+    ref = weakref.ref(obj, lambda _: freed.append(True))  # noqa: F841
+
+    _ = obj.param.values()  # access .param to trigger any caching
+
+    del obj
+    assert freed, "Parameterized instance not freed immediately — likely a reference cycle via .param"
+
+
+def test_no_op_slot_set_does_not_invalidate_init_cache():
+    class P(param.Parameterized):
+        x = param.Number(1)
+
+    P()
+    private = P._param__private
+    cache = private.init_cache
+
+    P.param.x.constant = P.param.x.constant
+    P.param.x.instantiate = P.param.x.instantiate
+    assert private.init_cache is cache
+
+    P.param.x.constant = not P.param.x.constant
+    assert private.init_cache is not cache
+
+
+def test_cls_parameters_rebuild_survives_concurrent_invalidation():
+    """An invalidation during a rebuild must also affect later constructors."""
+    change = False
+
+    class Invalidating(param.Parameter):
+        def __getattribute__(self, key):
+            nonlocal change
+            if key == 'instantiate' and change:
+                change = False
+                P.param.items.instantiate = True
+            return super().__getattribute__(key)
+
+    class P(param.Parameterized):
+        items = param.Parameter([], instantiate=False)
+        other = Invalidating()
+        fixed = param.String(constant=True)
+
+    assert P().items is P.items
+    P.param.other.constant = True
+    change = True
+    P()
+    assert P().items is not P.items
+
+
+def test_restore_class_with_legacy_init_caches():
+    """Older pickles stored each group of defaults in a separate slot."""
+    class P(param.Parameterized):
+        items = param.List()
+
+    private = P._param__private
+    P.param.objects()
+    state = private.__getstate__()
+    state.update(params_to_deepcopy=[], params_to_ref=[], params_with_default_factory=[])
+    private.__setstate__(state)
+    assert P().items is not P.items
+
+
+def test_cls_parameters_rebuild_is_thread_safe():
+    class P(param.Parameterized):
+        items = param.List()
+
+    for i in range(100):
+        P.param.add_parameter(f'p{i}', param.Integer(default=i, constant=bool(i % 2)))
+
+    p = P()
+    errors = []
+    stop = threading.Event()
+
+    def toggle_readonly():
+        # Mimics panel.util.parameters.edit_readonly
+        try:
+            for _ in range(500):
+                if stop.is_set():
+                    return
+                params = list(p.param.objects('existing').values())
+                assert P().items is not P.items
+                constants = [po.constant for po in params]
+                for po in params:
+                    po.constant = False
+                for po, constant in zip(params, constants):
+                    po.constant = constant
+        except Exception as e:
+            errors.append(e)
+            stop.set()
+
+    threads = [threading.Thread(target=toggle_readonly) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, errors[0]
+
+
+def test_param_namespace_getattr_does_not_mask_descriptor_errors():
+    class P(param.Parameterized):
+        x = param.Number(1)
+
+    original = parameterized.Parameters._cls_parameters
+
+    def broken(self_):
+        raise AttributeError('the real error')
+
+    try:
+        parameterized.Parameters._cls_parameters = property(broken)
+        with pytest.raises(AttributeError, match='the real error'):
+            P().param.objects('existing')
+    finally:
+        parameterized.Parameters._cls_parameters = original
+
+
+def test_init_cache_invalidation_does_not_skip_defaults():
+    """Invalidate the cache between copying defaults and running factories."""
+    class InvalidateOnCopy:
+        def __deepcopy__(self, memo):
+            P.param.fixed.constant = False
+            return type(self)()
+
+    class P(param.Parameterized):
+        trigger = param.Parameter(InvalidateOnCopy(), instantiate=True)
+        items = param.List()
+        fixed = param.Integer(1, constant=True)
+        token = param.Integer(default_factory=lambda: 42)
+
+    p = P()
+    P.fixed = 2
+    assert p.items is not P.items
+    assert p.fixed == 1
+    assert p.token == 42
+
+
+def test_concurrent_first_access_shares_instance_parameter():
+    """Both threads start copying before either can publish its copy."""
+    barrier = threading.Barrier(2, timeout=5)
+
+    class Number(param.Number):
+        def __copy__(self):
+            barrier.wait()
+            return super().__copy__()
+
+    class P(param.Parameterized):
+        x = Number(0)
+
+    p = P()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(lambda: p.param.x)
+        second = pool.submit(lambda: p.param.x)
+        assert first.result() is second.result() is p.param.x

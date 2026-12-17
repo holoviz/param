@@ -1,40 +1,19 @@
-"""
-Unit test for param.depends.
-"""
+"""Unit test for param.depends."""
 
 import asyncio
 
 import param
 import pytest
 
-from param.parameterized import _parse_dependency_spec
-
-
-def async_executor(func):
-    # Using nest_asyncio to simplify the async_executor implementation
-    nest_asyncio = pytest.importorskip("nest_asyncio")
-    nest_asyncio.apply()
-    asyncio.run(func())
-
-
-@pytest.fixture
-def use_async_executor():
-    param.parameterized.async_executor = async_executor
-    try:
-        yield
-    finally:
-        param.parameterized.async_executor = None
+from param.parameterized import _parse_dependency_spec, resolve_ref, resolve_value
 
 
 @pytest.fixture
 def class_name(request):
-    if request.param.startswith('AP'):
-        param.parameterized.async_executor = async_executor
     try:
         yield request.param
     finally:
-        if request.param.startswith('AP'):
-            param.parameterized.async_executor = None
+        pass
 
 
 class TestDependencyParser:
@@ -289,6 +268,25 @@ class TestParamDepends:
         a.a = True
         assert a.value == 2
 
+    async def test_param_depends_async_on_init(self):
+        class A(param.Parameterized):
+
+            a = param.Parameter()
+
+            value = param.Integer()
+
+            @param.depends('a', watch=True, on_init=True)
+            async def callback(self):
+                self.value += 1
+
+        a = A()
+        await asyncio.sleep(0.01)
+        assert a.value == 1
+
+        a.a = True
+        await asyncio.sleep(0.01)
+        assert a.value == 2
+
     def test_param_nested_depends_value_unchanged(self):
         class A(param.Parameterized):
 
@@ -310,8 +308,7 @@ class TestParamDepends:
         b.a = A(c=1)
         assert b.test_count == 0
 
-    @pytest.mark.usefixtures("use_async_executor")
-    def test_param_nested_depends_value_unchanged_async(self):
+    async def test_param_nested_depends_value_unchanged_async(self):
         class A(param.Parameterized):
 
             c = param.Parameter()
@@ -364,8 +361,7 @@ class TestParamDepends:
         B.a.c = 5
         assert b.test_count == 3
 
-    @pytest.mark.usefixtures("use_async_executor")
-    def test_param_nested_at_class_definition_async(self):
+    async def test_param_nested_at_class_definition_async(self):
 
         class A(param.Parameterized):
 
@@ -386,15 +382,27 @@ class TestParamDepends:
         b = B()
 
         b.a.c = 1
+
+        await asyncio.sleep(0.01)
+
         assert b.test_count == 1
 
         b.a.param.update(c=2, d=1)
+
+        await asyncio.sleep(0.01)
+
         assert b.test_count == 2
 
         b.a = A()
+
+        await asyncio.sleep(0.01)
+
         assert b.test_count == 3
 
         B.a.c = 5
+
+        await asyncio.sleep(0.01)
+
         assert b.test_count == 3
 
     def test_param_nested_depends_expands(self):
@@ -418,8 +426,7 @@ class TestParamDepends:
         b.a = A(c=1, name='A')
         assert b.test_count == 0
 
-    @pytest.mark.usefixtures("use_async_executor")
-    def test_param_nested_depends_expands_async(self):
+    async def test_param_nested_depends_expands_async(self):
         class A(param.Parameterized):
 
             c = param.Parameter()
@@ -438,6 +445,9 @@ class TestParamDepends:
 
         b = B(a=A(c=1, name='A'))
         b.a = A(c=1, name='A')
+
+        await asyncio.sleep(0.01)
+
         assert b.test_count == 0
 
     def test_param_depends_class_default_dynamic(self):
@@ -462,8 +472,7 @@ class TestParamDepends:
         b.a = A()
         assert b.nested_count == 2
 
-    @pytest.mark.usefixtures("use_async_executor")
-    def test_param_depends_class_default_dynamic_async(self):
+    async def test_param_depends_class_default_dynamic_async(self):
 
         class A(param.Parameterized):
             c = param.Parameter()
@@ -480,13 +489,19 @@ class TestParamDepends:
         b = B()
 
         b.a.c = 1
+
+        await asyncio.sleep(0.01)
+
         assert b.nested_count == 1
 
         b.a = A()
+
+        await asyncio.sleep(0.01)
+
         assert b.nested_count == 2
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_single_nested(self, class_name):
+    async def test_param_instance_depends_dynamic_single_nested(self, class_name):
         inst = getattr(self, class_name)()
         pinfos = inst.param.method_dependencies('single_nested', intermediate=True)
         assert len(pinfos) == 0
@@ -506,13 +521,20 @@ class TestParamDepends:
         assert pinfo2.name == 'a'
         assert pinfo2.what == 'value'
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
+
         assert inst.single_nested_count == 1
 
         inst.b.a = 1
+
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
+
         assert inst.single_nested_count == 2
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_single_nested_initialized_no_intermediates(self, class_name):
+    async def test_param_instance_depends_dynamic_single_nested_initialized_no_intermediates(self, class_name):
         init_b = getattr(self, class_name)()
         inst = getattr(self, class_name)(b=init_b)
         pinfos = inst.param.method_dependencies('single_nested', intermediate=False)
@@ -524,13 +546,16 @@ class TestParamDepends:
         new_b = getattr(self, class_name)()
         inst.b = new_b
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
+
         pinfos = inst.param.method_dependencies('single_nested', intermediate=False)
         assert len(pinfos) == 1
         assert pinfos[0].inst is new_b
         assert pinfos[0].name == 'a'
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_single_nested_initialized_only_intermediates(self, class_name):
+    async def test_param_instance_depends_dynamic_single_nested_initialized_only_intermediates(self, class_name):
         init_b = getattr(self, class_name)()
         inst = getattr(self, class_name)(b=init_b)
         pinfos = inst.param.method_dependencies('single_nested', intermediate='only')
@@ -540,7 +565,7 @@ class TestParamDepends:
         assert pinfos[0].name == 'b'
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_single_nested_initialized(self, class_name):
+    async def test_param_instance_depends_dynamic_single_nested_initialized(self, class_name):
         init_b = getattr(self, class_name)()
         inst = getattr(self, class_name)(b=init_b)
         pinfos = inst.param.method_dependencies('single_nested', intermediate=True)
@@ -561,17 +586,24 @@ class TestParamDepends:
         assert pinfo2.name == 'a'
         assert pinfo2.what == 'value'
 
+
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 0
 
         inst.b.a = 1
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 1
 
         # Ensure watcher on initial value does not trigger event
         init_b.a = 2
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 1
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_double_nested(self, class_name):
+    async def test_param_instance_depends_dynamic_double_nested(self, class_name):
         inst = getattr(self, class_name)()
         pinfos = inst.param.method_dependencies('double_nested', intermediate=True)
         assert len(pinfos) == 0
@@ -596,29 +628,44 @@ class TestParamDepends:
         assert pinfo3.name == 'a'
         assert pinfo3.what == 'value'
 
+
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 1
 
         inst.b.b.a = 1
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 2
 
         old_subobj = inst.b.b
         inst.b.b = getattr(self, class_name)(a=3)
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 3
 
         old_subobj.a = 4
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 3
 
         inst.b.b = getattr(self, class_name)(a=3)
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 3
 
         inst.b.b.a = 4
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 4
 
         inst.b.b = getattr(self, class_name)(a=3)
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 5
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_double_nested_partially_initialized(self, class_name):
+    async def test_param_instance_depends_dynamic_double_nested_partially_initialized(self, class_name):
         inst = getattr(self, class_name)(b=getattr(self, class_name)())
         pinfos = inst.param.method_dependencies('double_nested', intermediate=True)
         assert len(pinfos) == 2
@@ -636,13 +683,17 @@ class TestParamDepends:
         assert pinfo.what == 'value'
 
         inst.b.b = getattr(self, class_name)()
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 1
 
         inst.b.b.a = 1
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.double_nested_count == 2
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_nested_attribute(self, class_name):
+    async def test_param_instance_depends_dynamic_nested_attribute(self, class_name):
         inst = getattr(self, class_name)()
         pinfos = inst.param.method_dependencies('nested_attribute', intermediate=True)
         assert len(pinfos) == 0
@@ -662,18 +713,24 @@ class TestParamDepends:
         assert pinfo2.name == 'a'
         assert pinfo2.what == 'constant'
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_attr_count == 1
 
         inst.b.param.a.constant = True
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_attr_count == 2
 
         new_b = getattr(self, class_name)()
         new_b.param.a.constant = True
         inst.b = new_b
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_attr_count == 2
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_nested_attribute_initialized(self, class_name):
+    async def test_param_instance_depends_dynamic_nested_attribute_initialized(self, class_name):
         inst = getattr(self, class_name)(b=getattr(self, class_name)())
         pinfos = inst.param.method_dependencies('nested_attribute', intermediate=True)
         assert len(pinfos) == 2
@@ -693,13 +750,17 @@ class TestParamDepends:
         assert pinfo2.name == 'a'
         assert pinfo2.what == 'constant'
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_attr_count == 0
 
         inst.b.param.a.constant = True
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_attr_count == 1
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_nested(self, class_name):
+    async def test_param_instance_depends_dynamic_nested(self, class_name):
         inst = getattr(self, class_name)()
         pinfos = inst.param.method_dependencies('nested')
         assert len(pinfos) == 0
@@ -720,13 +781,17 @@ class TestParamDepends:
             assert pinfo2.name == p
             assert pinfo2.what == 'value'
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_count == 1
 
         inst.b.a = 1
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.nested_count == 3
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_nested_initialized(self, class_name):
+    async def test_param_instance_depends_dynamic_nested_initialized(self, class_name):
         init_b = getattr(self, class_name)()
         inst = getattr(self, class_name)(b=init_b)
         pinfos = inst.param.method_dependencies('nested')
@@ -748,17 +813,23 @@ class TestParamDepends:
             assert pinfo2.name == p
             assert pinfo2.what == 'value'
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 0
 
         inst.b.a = 1
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 1
 
         # Ensure watcher on initial value does not trigger event
         init_b.a = 2
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 1
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends_dynamic_nested_changed_value(self, class_name):
+    async def test_param_instance_depends_dynamic_nested_changed_value(self, class_name):
         init_b = getattr(self, class_name)(a=1)
         inst = getattr(self, class_name)(b=init_b)
         pinfos = inst.param.method_dependencies('nested')
@@ -780,17 +851,23 @@ class TestParamDepends:
             assert pinfo2.name == p
             assert pinfo2.what == 'value'
 
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 1
 
         inst.b.a = 1
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 2
 
         # Ensure watcher on initial value does not trigger event
         init_b.a = 2
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
         assert inst.single_nested_count == 2
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_instance_depends(self, class_name):
+    async def test_param_instance_depends(self, class_name):
         p = getattr(self, class_name)()
         pinfos = p.param.method_dependencies('single_parameter')
         assert len(pinfos) == 1
@@ -801,10 +878,14 @@ class TestParamDepends:
         assert pinfo.what == 'value'
 
         p.a = 1
+
+        if class_name == 'AP':
+            await asyncio.sleep(0.01)
+
         assert p.single_count == 1
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_class_depends(self, class_name):
+    async def test_param_class_depends(self, class_name):
         pinfos = getattr(self, class_name).param.method_dependencies('single_parameter')
         assert len(pinfos) == 1
         pinfo = pinfos[0]
@@ -814,7 +895,7 @@ class TestParamDepends:
         assert pinfo.what == 'value'
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_class_depends_constant(self, class_name):
+    async def test_param_class_depends_constant(self, class_name):
         pinfos = getattr(self, class_name).param.method_dependencies('constant')
         assert len(pinfos) == 1
         pinfo = pinfos[0]
@@ -824,7 +905,7 @@ class TestParamDepends:
         assert pinfo.what == 'constant'
 
     @pytest.mark.parametrize('class_name', ['P', 'AP'], indirect=True)
-    def test_param_inst_depends_nested(self, class_name):
+    async def test_param_inst_depends_nested(self, class_name):
         inst = getattr(self, class_name)(b=getattr(self, class_name)())
         pinfos = inst.param.method_dependencies('nested')
         assert len(pinfos) == 10
@@ -840,7 +921,7 @@ class TestParamDepends:
             assert info.inst is inst.b
 
     @pytest.mark.parametrize('class_name', ['P2', 'AP2'], indirect=True)
-    def test_param_external_param_instance(self, class_name):
+    async def test_param_external_param_instance(self, class_name):
         inst = getattr(self, class_name)()
         pinfos = inst.param.method_dependencies('external_param')
         pinfo = pinfos[0]
@@ -849,8 +930,7 @@ class TestParamDepends:
         assert pinfo.name == 'a'
         assert pinfo.what == 'value'
 
-    @pytest.mark.usefixtures('use_async_executor')
-    def test_async(self):
+    async def test_async(self):
         class P(param.Parameterized):
             a = param.Parameter()
             single_count = param.Integer()
@@ -861,6 +941,9 @@ class TestParamDepends:
 
         inst = P()
         inst.a = 'test'
+
+        await asyncio.sleep(0.01)
+
         assert inst.single_count == 1
 
     def test_param_depends_on_parameterized_attribute(self):
@@ -887,7 +970,6 @@ class TestParamDepends:
 
         assert not called
 
-    @pytest.mark.usefixtures('use_async_executor')
     def test_param_depends_on_parameterized_attribute_async(self):
         # Issue https://github.com/holoviz/param/issues/635
 
@@ -941,8 +1023,7 @@ class TestParamDepends:
         inst.a = 2
         assert method_count == 1
 
-    @pytest.mark.usefixtures('use_async_executor')
-    def test_param_depends_on_method_async(self):
+    async def test_param_depends_on_method_async(self):
 
         method_count = 0
 
@@ -969,6 +1050,9 @@ class TestParamDepends:
         assert pinfo.what == 'value'
 
         inst.a = 2
+
+        await asyncio.sleep(0.01)
+
         assert method_count == 1
 
     def test_param_depends_on_method_subparameter(self):
@@ -1007,8 +1091,7 @@ class TestParamDepends:
         assert method1_count == 0
         assert method2_count == 1
 
-    @pytest.mark.usefixtures('use_async_executor')
-    def test_param_depends_on_method_subparameter_async(self):
+    async def test_param_depends_on_method_subparameter_async(self):
 
         method1_count = 0
         method2_count = 0
@@ -1041,6 +1124,9 @@ class TestParamDepends:
         assert pinfo.what == 'value'
 
         sub.a = 2
+
+        await asyncio.sleep(0.01)
+
         assert method1_count == 0
         assert method2_count == 1
 
@@ -1091,8 +1177,7 @@ class TestParamDepends:
         assert method1_count == 0
         assert method2_count == 1
 
-    @pytest.mark.usefixtures('use_async_executor')
-    def test_param_depends_on_method_subparameter_after_init_async(self):
+    async def test_param_depends_on_method_subparameter_after_init_async(self):
         # Setup inspired from https://github.com/holoviz/param/issues/764
 
         method1_count = 0
@@ -1135,6 +1220,8 @@ class TestParamDepends:
         assert pinfo.what == 'value'
 
         explorer.x = 'b'
+
+        await asyncio.sleep(0.01)
 
         assert method1_count == 0
         assert method2_count == 1
@@ -1257,8 +1344,7 @@ class TestParamDependsFunction:
         p.b = 3
         assert d == [4, 5]
 
-    @pytest.mark.usefixtures('use_async_executor')
-    def test_async(self):
+    async def test_async(self):
         p = self.P(a=1)
 
         d = []
@@ -1268,6 +1354,8 @@ class TestParamDependsFunction:
             d.append(value)
 
         p.a = 2
+
+        await asyncio.sleep(0.01)
 
         assert d == [2]
 
@@ -1319,3 +1407,213 @@ def test_param_depends_on_undefined_attribute():
         P1()
 
     assert "Dependency 'p2' could not be resolved" in str(excinfo.value)
+
+
+class TestParamDependsReferences:
+    """``depends`` on an ``rx`` expression or a bound function."""
+
+    @pytest.fixture
+    def p(self):
+        class P(param.Parameterized):
+            a = param.Integer(1)
+            b = param.Integer(2)
+
+        return P()
+
+    def test_function_receives_reference_values(self, p):
+        expr = p.param.a.rx() + 1
+        double = param.bind(lambda b: 2 * b, p.param.b)
+
+        @param.depends(expr, y=double)
+        def add(x, y):
+            return x + y
+
+        assert resolve_value(add) == 6
+        assert list(add._dinfo['dependencies']) == resolve_ref(expr)
+        derived = param.rx(add)
+        assert derived.rx.value == 6
+        bound = param.bind(abs, add)
+        assert bound() == 6
+        p.a = 3
+        p.b = 4
+        assert resolve_value(bound) == derived.rx.value == 12
+        assert resolve_ref(bound) == [*resolve_ref(expr), p.param.b]
+        assert all(isinstance(dep, param.Parameter) for dep in add._dinfo['kw'].values())
+        assert list(bound._dinfo['kw'].values()) == resolve_ref(bound)
+
+    def test_reference_expansion_does_not_reuse_argument_names(self, p):
+        expr = p.param.a.rx() + 1
+
+        @param.depends(x=expr, y=p.param.b)
+        def add(x, y):
+            return x + y
+
+        kw = add._dinfo['kw']
+        assert kw['__kwarg_x'] is p.param.a
+        assert kw['y'] is p.param.b
+        assert 'x' not in kw
+        assert list(kw.values()) == resolve_ref(add)
+        assert resolve_value(add) == 4
+
+    def test_bound_dependency_uses_expanded_name(self, p):
+        @param.depends(x=param.bind(abs, p.param.a))
+        def f(x):
+            return x
+
+        assert list(f._dinfo['kw']) == ['__kwarg_x']
+
+    def test_string_specs_survive_next_to_references(self, p):
+        class Q(param.Parameterized):
+            a = param.Number(1)
+
+            @param.depends('a', p.param.b.rx() + 1)
+            def method(self):
+                return self.a
+
+        deps = list(Q.method._dinfo['dependencies'])
+        assert deps[0] == 'a'
+        assert p.param.b in deps
+
+    @pytest.mark.parametrize('method', ['value', 'outer'])
+    def test_dotted_method_reference_follows_subobject(self, p, method):
+        class Parent(param.Parameterized):
+            sub = param.ClassSelector(class_=type(p))
+
+            @param.depends('sub.a')
+            def value(self):
+                return self.sub.a
+
+            @param.depends('value')
+            def outer(self):
+                return self.value()
+
+        parent = Parent(sub=p)
+        ref = getattr(parent, method)
+        bound = param.bind(abs, ref)
+
+        @param.depends(x=ref)
+        def f(x):
+            return x
+
+        for fn in (f, bound):
+            assert list(fn._dinfo['kw'].values()) == [p.param.a]
+        parent.sub = type(p)(a=3)
+        for fn in (f, bound):
+            assert list(fn._dinfo['kw'].values()) == [parent.sub.param.a]
+            assert resolve_ref(fn) == [parent.sub.param.a]
+
+    @pytest.mark.parametrize('method', ['expression', 'mixed', 'keyword', 'positional'])
+    def test_method_reference_dependencies_are_not_arguments(self, p, method):
+        expr = p.param.a.rx() + 1
+        bound = param.bind(abs, p.param.b)
+
+        class Q(param.Parameterized):
+            c = param.Integer(3)
+
+            @param.depends(expr)
+            def expression(self):
+                return expr.rx.value
+
+            @param.depends('c', expr)
+            def mixed(self):
+                return self.c + expr.rx.value
+
+            @param.depends(x=bound)
+            def keyword(self):
+                return bound()
+
+            @param.depends('c', bound)
+            def positional(self):
+                return self.c + bound()
+
+        ref = getattr(Q(), method)
+        assert resolve_value(ref) == ref()
+        assert param.bind(abs, ref)() == ref()
+        assert param.rx(ref).rx.value == ref()
+
+    def test_method_still_receives_parameter_arguments(self, p):
+        class Q(param.Parameterized):
+            @param.depends(p.param.a, p.param.b.rx() + 1, b=p.param.b)
+            def method(self, a, b):
+                return a + b
+
+        assert resolve_value(Q().method) == 3
+
+    def test_copying_keyword_view_does_not_replace_raw_references(self, p):
+        @param.depends(x=p.param.a.rx() + 1)
+        def f(x):
+            return x
+
+        f._dinfo['kw'] = dict(f._dinfo['kw'])
+        assert resolve_value(f) == 2
+        assert p.param.a in resolve_ref(f)
+
+    def test_function_on_rx_positional(self, p):
+        expr = p.param.a.rx() + p.param.b
+        calls = []
+
+        @param.depends(expr, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        p.a = 4
+        assert calls == [6]
+
+    def test_function_on_rx_keyword(self, p):
+        expr = (p.param.a.rx() + 1) * 2
+        calls = []
+
+        @param.depends(x=expr, y=p.param.b, watch=True)
+        def fn(x, y):
+            calls.append((x, y))
+
+        p.a = 2
+        p.b = 5
+        assert calls == [(6, 2), (6, 5)]
+
+    def test_function_on_bind(self, p):
+        bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
+        calls = []
+
+        # Keyword, since a bound function passed first is taken as the
+        # function being decorated in `depends(func, *deps)`.
+        @param.depends(x=bound, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        p.a = 3
+        assert calls == [6]
+
+    def test_function_on_rx_batch_calls_once(self, p):
+        expr = p.param.a.rx() + p.param.b
+        calls = []
+
+        @param.depends(expr, watch=True)
+        def fn(x):
+            calls.append(x)
+
+        with param.batch():
+            p.a = 10
+            p.b = 20
+        assert calls == [30]
+
+    def test_method_on_rx(self, p):
+        expr = p.param.a.rx() + p.param.b
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(expr, watch=True)
+            def record(self):
+                # As for a Parameter dependency, `depends` also registers a
+                # function-level watcher that passes the value as `self`.
+                if isinstance(self, Q):
+                    self.calls.append(expr.rx.value)
+
+        q = Q()
+        p.a = 3
+        assert q.calls == [5]
+        with param.batch():
+            p.a = 1
+            p.b = 1
+        assert q.calls == [5, 2]

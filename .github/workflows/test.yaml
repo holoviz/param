@@ -5,73 +5,201 @@ on:
       - main
   pull_request:
     branches:
-    - '*'
+      - "*"
   workflow_dispatch:
-  schedule:
-    - cron: '0 13 * * SUN'
+    inputs:
+      target:
+        description: "How much of the test suite to run"
+        type: choice
+        default: default
+        options:
+          - default
+          - full
+          - downstream
+
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash -e {0}
+
+env:
+  DISPLAY: ":99.0"
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  COV: "--cov=./param --cov-report=xml"
+
 jobs:
   pre_commit:
-    name: Run pre-commit hooks
-    runs-on: 'ubuntu-latest'
+    name: pre-commit
+    runs-on: "ubuntu-latest"
     steps:
-      - uses: actions/checkout@v3
+      - uses: holoviz-dev/holoviz_tasks/pre-commit@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
+        env:
+          SKIP: pixi
+
+  setup:
+    name: setup:test
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ env.MATRIX }}
+    steps:
+      - name: Set matrix option
+        env:
+          GITHUB_EVENT_INPUTS_TARGET: ${{ github.event.inputs.target }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == 'workflow_dispatch' ]]; then
+            OPTION=${GITHUB_EVENT_INPUTS_TARGET}
+          elif [[ "${GITHUB_EVENT_NAME}" == 'pull_request' && "${GITHUB_HEAD_REF}" == 'renovate/lock-file-maintenance-pixi-lock' ]]; then
+            OPTION="full"
+          elif [[ "${GITHUB_EVENT_NAME}" == 'push' && "${GITHUB_REF_TYPE}" == 'tag' ]]; then
+            OPTION="full"
+          else
+            OPTION="default"
+          fi
+          echo "MATRIX_OPTION=$OPTION" >> $GITHUB_ENV
+      - name: Set test matrix with 'default' option
+        if: env.MATRIX_OPTION == 'default'
+        run: |
+          MATRIX=$(jq -nsc '{
+              "os": ["ubuntu-latest", "macos-latest", "windows-latest"],
+              "environment": ["test-311", "test-315"]
+          }')
+          echo "MATRIX=$MATRIX" >> $GITHUB_ENV
+      - name: Set test matrix with 'full' option
+        if: env.MATRIX_OPTION == 'full'
+        run: |
+          MATRIX=$(jq -nsc '{
+              "os": ["ubuntu-latest", "macos-latest", "windows-latest"],
+              "environment": ["test-311", "test-312", "test-313", "test-314", "test-315"]
+          }')
+          echo "MATRIX=$MATRIX" >> $GITHUB_ENV
+      - name: Set test matrix with 'downstream' option
+        if: env.MATRIX_OPTION == 'downstream'
+        run: |
+          MATRIX=$(jq -nsc '{
+              "os": ["ubuntu-latest"],
+              "environment": ["test-312"]
+          }')
+          echo "MATRIX=$MATRIX" >> $GITHUB_ENV
+
+  pixi_lock_diff:
+    name: pixi-diff
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: holoviz-dev/holoviz_tasks/pixi-diff@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
+
+  unit_test_suite:
+    name: unit:${{ matrix.environment }}:${{ matrix.os }}
+    needs: [pre_commit, setup]
+    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+    timeout-minutes: 30
+    env:
+      ENV: ${{ matrix.environment }}
+    steps:
+      - uses: holoviz-dev/holoviz_tasks/pixi-install@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
         with:
-          fetch-depth: "1"
-      - name: set PY
-        run: echo "PY=$(python -VV | sha256sum | cut -d' ' -f1)" >> $GITHUB_ENV
-      - uses: actions/cache@v3
+          environments: ${{ matrix.environment }}
+      - name: Test Unit
+        run: |
+          pixi run -e "${ENV}" test-unit $COV
+      - name: Test Examples
+        run: |
+          pixi run -e "${ENV}" test-example
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          path: ~/.cache/pre-commit
-          key: pre-commit|${{ env.PY }}|${{ hashFiles('.pre-commit-config.yaml') }}
-      - name: pre-commit
-        uses: pre-commit/action@v3.0.0
-  test_suite:
-    name: Test ${{ matrix.python-version }}, ${{ matrix.platform }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  core_test_suite:
+    name: core:${{ matrix.environment }}:${{ matrix.os }}
     needs: [pre_commit]
-    runs-on: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
-        platform: ['ubuntu-latest', 'windows-latest', 'macos-latest']
-        python-version: ${{ ( github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || ( github.event_name == 'push' && github.ref_type == 'tag' ) ) && fromJSON('["3.8", "3.9", "3.10", "3.11", "3.12", "pypy3.9"]') || fromJSON('["3.8", "3.10", "3.12"]') }}
+        os: ["ubuntu-latest"]
+        environment: ["test-core", "test-314t"]
+    timeout-minutes: 30
+    env:
+      ENV: ${{ matrix.environment }}
+    steps:
+      - uses: holoviz-dev/holoviz_tasks/pixi-install@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
+        with:
+          environments: ${{ matrix.environment }}
+      - name: Test Unit
+        run: |
+          pixi run -e "${ENV}" test-unit
+
+  type_suite:
+    name: type:ubuntu-latest
+    needs: [pre_commit]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v3
+      - uses: holoviz-dev/holoviz_tasks/pixi-install@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
+        with:
+          environments: type
+      - parallel:
+        - name: TY
+          run: pixi run -e type type-ty
+        - name: mypy
+          run: pixi run -e type type-mypy
+        - name: Pyrefly
+          run: pixi run -e type type-pyrefly
+        - name: Pyright
+          run: pixi run -e type type-pyright
+        - name: Asserts
+          run: pixi run -e type type-asserts
+
+  pypy_test_suite:
+    name: core:${{ matrix.python-version }}:${{ matrix.os }}
+    needs: [pre_commit]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["ubuntu-latest"]
+        python-version: ["pypy3.11"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: "100"
-      - name: Fetch unshallow
-        run: git fetch --prune --tags --unshallow -f
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v4
+          persist-credentials: false
+      - name: Fetch
+        run: git fetch --prune --tags -f
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-          allow-prereleases: true
-      - name: env setup
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Create virtual environment
+        run: uv venv --python ${{ matrix.python-version }}
+      - name: Install project dependencies
+        run: uv pip install -e ."[tests,tests-pypy]"
+      - name: List installed packages
+        run: uv pip list
+      - name: Run tests
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install hatch
-      - name: temp patch pip for blosc2
-        if: contains(matrix.platform, 'ubuntu') && matrix.python-version == '3.8'
-        run: echo "PIP_ONLY_BINARY=blosc2" >> $GITHUB_ENV
-      - name: run unit tests
-        if: matrix.python-version != '3.12'
-        run: hatch -v run +py=${{ matrix.python-version }} tests:with_coverage
-      - name: run unit tests (3.12 only)
-        if: matrix.python-version == '3.12'
-        run: |
-          pip install -e ".[tests]"
-          coverage run --source=numbergen,param -m pytest -v tests
-          coverage report
-          coverage xml
-      - name: run examples tests
-        # A notebook fails on Windows (UNIX path used in an example)
-        # No need to run these tests for PyPy really
-        if: contains(matrix.platform, 'ubuntu') && !startsWith(matrix.python-version, 'py') && matrix.python-version != '3.12'
-        run: hatch -v run +py=${{ matrix.python-version }} tests_examples:examples
-      - uses: codecov/codecov-action@v3
-        if: github.event_name == 'push'
+          source .venv/bin/activate
+          pytest tests
+
+  result_test_suite:
+    name: result:test
+    needs: [unit_test_suite, core_test_suite, pypy_test_suite, type_suite]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: check for failures
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: echo job failed && exit 1

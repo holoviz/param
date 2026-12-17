@@ -1793,7 +1793,11 @@ class TestBatch:
                 nodes.append(Node(value=upstream.param.value))
             else:
                 nodes.append(Node())
-                upstream.param.watch(lambda e, node=nodes[-1]: setattr(node, 'value', e.new), 'value')
+
+                def forward(event, node=nodes[-1]):
+                    node.value = event.new
+
+                upstream.param.watch(forward, 'value')
 
         nodes[0].value = 1
         assert all(node.value == 1 for node in nodes)

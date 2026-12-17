@@ -27,6 +27,8 @@ A write now marks downstream expressions stale immediately. Outside a batch, wat
 
 Inside `param.batch()`, reading `.rx.value` reflects writes so far, but notifications wait until the block exits. Param first updates parameters that follow references (`allow_refs=True`), then runs the other watchers in order of `precedence`.
 
+If you assign to the same parameter several times in `param.batch()`, `event.old` is now the value before the first assignment and `event.new` is the value after the last. For example, if `x` starts at `0` and you set it to `1` and then back to `0`, a watcher on `x` no longer runs by default. Use `obj.param.watch(callback, "x", onlychanged=False)` to receive one event with `old=0` and `new=0` in this case.
+
 Suppose a watcher on `x` sets `y` and a later watcher listens to both. The later watcher can now receive both changes in one call instead of two. Accept `*events` in that callback and use each event's `name` to tell the changes apart. If a watcher has already run, a further change can call it again in the next pass.
 
 Outside a batch, each step in a chain of watchers or references still adds to the call stack. If a long chain hits Python's recursion limit, wrap the assignment at the start of the chain in `with param.batch():`.

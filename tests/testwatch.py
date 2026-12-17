@@ -1943,6 +1943,30 @@ class TestBatch:
 
         assert calls == [['x'], ['y']]
 
+    @pytest.mark.parametrize('onlychanged', [True, False])
+    def test_batch_revert_after_watcher_ran(self, onlychanged):
+        """Only the deferred watcher should fold the change and its revert together."""
+        class P(param.Parameterized):
+            x = param.Integer()
+            y = param.Integer()
+
+        def revert(event):
+            if event.new == 1:
+                p.x = 0
+
+        p = P()
+        deferred, seen = [], []
+        p.param.watch(lambda e: deferred.append((e.old, e.new)), 'x', precedence=0)
+        p.param.watch(lambda e: setattr(p, 'x', 1), 'y', precedence=1)
+        p.param.watch(lambda e: seen.append((e.old, e.new)), 'x', precedence=2, onlychanged=onlychanged)
+        p.param.watch(revert, 'x', precedence=3)
+
+        with batch():
+            p.y = 1
+
+        assert seen == [(0, 1), (1, 0)]
+        assert deferred == []
+
     def test_batch_keeps_precedence_order_when_folding(self):
         class P(param.Parameterized):
             x = param.Number(default=0)
@@ -1982,6 +2006,36 @@ class TestBatch:
                 source.x = 5
 
         assert calls == [(0, 6)]
+
+    @pytest.mark.parametrize('chain_first', [True, False])
+    def test_batch_evaluates_bind_once_across_reference_chain(self, chain_first):
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        inputs = []
+
+        def total(*values):
+            inputs.append(values)
+            return sum(values)
+
+        chain = [P() for _ in range(11)]
+        bound = param.bind(total, *(node.param.x for node in chain))
+        target = P()
+        if not chain_first:
+            target.x = bound
+        for source, follower in zip(chain, chain[1:]):
+            follower.x = source.param.x
+        if chain_first:
+            target.x = bound
+        inputs.clear()
+        calls = []
+        target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
+
+        with batch():
+            chain[0].x = 1
+
+        assert inputs == [(1,) * len(chain)]
+        assert calls == [(0, len(chain))]
 
     def test_batch_reference_chain_dispatches_each_follower_once(self):
         class Node(param.Parameterized):

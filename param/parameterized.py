@@ -3620,9 +3620,9 @@ class Parameters:
             # Two names can refer to the same bound method.
             for callback in dict.fromkeys(getattr(obj, name) for name in names):
                 if iscoroutinefunction(callback):
-                    async_executor(callback)
+                    async_executor(partial(eval_function_with_deps, callback))
                 else:
-                    callback()
+                    eval_function_with_deps(callback)
 
     def _resolve_dynamic_deps(
         self, obj: Parameterized, dynamic_dep: Parameter, param_dep: PInfo, attribute: str | None = None
@@ -6870,12 +6870,12 @@ class Parameterized(metaclass=ParameterizedMetaclass):
                     setattr(self, pname, default_val)
 
         param_ns._setup_refs(deps)
-        param_ns._update_deps(init=True)
         self._param__private.refs = refs
         if refs:
             _bump_ref_epoch()
         for pname in scheduled:
             _notify_async_ref_settle_change(self, pname)
+        param_ns._update_deps(init=True)
 
     # 'Special' methods
 

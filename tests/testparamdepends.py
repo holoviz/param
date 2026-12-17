@@ -378,6 +378,84 @@ class TestParamDepends:
         d.a = 1
         assert calls == ['D.watched_init']
 
+    def test_param_depends_on_init_explicit_parameter_args(self):
+        class Source(param.Parameterized):
+            a = param.Integer(default=10)
+            b = param.Integer(default=20)
+
+        src = Source()
+        seen = []
+
+        class Target(param.Parameterized):
+            @param.depends(src.param.a, on_init=True)
+            def positional(self, a):
+                seen.append(('pos', a))
+
+            @param.depends(b=src.param.b, on_init=True)
+            def keyword(self, b):
+                seen.append(('kw', b))
+
+            @param.depends(src.param.a, b=src.param.b, on_init=True)
+            def mixed(self, a, b):
+                seen.append(('mixed', a, b))
+
+        Target()
+        assert seen == [('pos', 10), ('kw', 20), ('mixed', 10, 20)]
+
+        src.a = 11
+        src.b = 22
+        assert seen == [('pos', 10), ('kw', 20), ('mixed', 10, 20)]
+
+    async def test_param_depends_async_on_init_explicit_parameter_args(self):
+        class Source(param.Parameterized):
+            a = param.Integer(default=3)
+            b = param.Integer(default=4)
+
+        src = Source()
+        seen = []
+
+        class Target(param.Parameterized):
+            @param.depends(src.param.a, b=src.param.b, on_init=True)
+            async def setup(self, a, b):
+                seen.append((a, b))
+
+        Target()
+        await asyncio.sleep(0)
+        assert seen == [(3, 4)]
+
+        src.a = 5
+        src.b = 6
+        await asyncio.sleep(0)
+        assert seen == [(3, 4)]
+
+    @pytest.mark.parametrize('watch', [False, True])
+    def test_param_depends_on_init_preserves_constructor_and_hook_refs(self, watch):
+        class Source(param.Parameterized):
+            a = param.Integer(default=1)
+            b = param.Integer(default=2)
+
+        src = Source()
+
+        class Target(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+            y = param.Integer(allow_refs=True)
+
+            @param.depends(watch=watch, on_init=True)
+            def setup(self):
+                self.y = src.param.b
+
+        d = Target(x=src.param.a)
+        assert d.x == 1
+        assert d.y == 2
+
+        src.a = 10
+        assert d.x == 10
+        assert d.y == 2
+
+        src.b = 20
+        assert d.x == 10
+        assert d.y == 20
+
     def test_param_nested_depends_value_unchanged(self):
         class A(param.Parameterized):
 

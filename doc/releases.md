@@ -31,6 +31,7 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 - Make standalone functions decorated with `@param.depends(..., watch=True)` respond to changes in `rx` expressions and in bound functions passed by keyword. On methods, a bound function passed by keyword can raise a `TypeError` when its input changes ([#1281](https://github.com/holoviz/param/pull/1281))
 - Make `.rx.dispose(cascade=False)` detach the expression from its inputs so you can dispose of them later ([#1295](https://github.com/holoviz/param/pull/1295))
 - Keep dependency lookups current when a subobject is replaced, and pass the resolved values of expressions to functions decorated with `@param.depends` ([#1293](https://github.com/holoviz/param/pull/1293))
+- Update long chains of watchers and references without requiring an explicit `param.batch()` block to avoid `RecursionError` ([#1253](https://github.com/holoviz/param/pull/1253))
 - Keep concurrent watcher registrations and reference changes from dropping subscriptions ([#1268](https://github.com/holoviz/param/pull/1268))
 - Prevent concurrent changes to class defaults from skipping a `default_factory`, and give threads looking up `obj.param.x` the same `Parameter` instance ([#1267](https://github.com/holoviz/param/pull/1267))
 - Keep subclasses with the same name selectable in `ClassSelector.get_range()` by qualifying duplicate names ([#1275](https://github.com/holoviz/param/pull/1275))

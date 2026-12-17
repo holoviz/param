@@ -11,6 +11,9 @@ import unittest
 import warnings
 import weakref
 
+from contextlib import nullcontext
+from unittest.mock import patch
+
 import param
 import pytest
 
@@ -1672,6 +1675,19 @@ class TestBatch:
 
         assert log == [('a', 5), ('b', 2)]
 
+    def test_batch_delivers_queued_write_in_next_pass(self):
+        """A queued write must not replace an event from the block itself."""
+        p = SimpleWatchExample()
+        calls = []
+        p.param.watch(lambda e: setattr(p, 'b', 10), 'a', queued=True)
+        p.param.watch(lambda e: calls.append((e.old, e.new)), 'b', precedence=1)
+
+        with batch():
+            p.a = 1
+            p.b = 5
+
+        assert calls == [(0, 5), (5, 10)]
+
     def test_batch_delivers_a_cascading_sets_settled_value_not_a_mix(self):
         # A watcher on `a` sets an attribute on an unrelated `b` as a side
         # effect; a callback watching two of `b`'s parameters must see the
@@ -1782,8 +1798,7 @@ class TestBatch:
 
     @pytest.mark.parametrize('kind', ['ref', 'watch'])
     def test_batch_propagates_through_chain_deeper_than_recursion_limit(self, kind):
-        # Documented workaround for chains that raise RecursionError
-        # without batch() (#1236): the flush must stay iterative.
+        """An explicit batch drains the whole chain iteratively (#1236)."""
         class Node(param.Parameterized):
             value = param.Parameter(default=0, allow_refs=True)
 
@@ -2680,3 +2695,188 @@ class TestEventModeIsolation:
             p.param.update(e=True, x='not a number' if failure == 'setter' else 1)
         p.e = True
         assert p.e is False
+
+
+class TestDeepChains:
+    """Long chains must propagate without an explicit batch (#1236)."""
+
+    class Node(param.Parameterized):
+        """A node whose value can be a reference to another node's value."""
+
+        value = param.Parameter(default=0, allow_refs=True)
+
+    @pytest.fixture(autouse=True)
+    def isolate_object_count(self, monkeypatch):
+        # Together these chains create over 10,000 objects. Other tests expect zero-padded names.
+        monkeypatch.setattr(param.parameterized, 'object_count', 0)
+
+    def ref_chain(self, n):
+        src = prev = self.Node()
+        nodes = []
+        for _ in range(n):
+            prev = self.Node(value=prev.param.value)
+            nodes.append(prev)
+        return src, nodes
+
+    def test_deep_ref_chain(self):
+        src, nodes = self.ref_chain(2 * sys.getrecursionlimit())
+        src.value = 1
+        assert all(node.value == 1 for node in nodes)
+        src.value = 2
+        assert all(node.value == 2 for node in nodes)
+
+    def test_deep_watch_chain(self):
+        n = 2 * sys.getrecursionlimit()
+        nodes = [self.Node() for _ in range(n)]
+        calls = [0] * n
+
+        def link(i):
+            def forward(event):
+                calls[i] += 1
+                nodes[i + 1].value = event.new
+            return forward
+
+        for i in range(n - 1):
+            nodes[i].param.watch(link(i), 'value')
+        nodes[0].value = 1
+        assert all(node.value == 1 for node in nodes)
+        assert calls[:-1] == [1] * (n - 1)
+
+    def test_watch_chain_with_nested_helpers(self):
+        """A watcher can use many stack frames before it sets the next value (#1236)."""
+        nodes = [self.Node() for _ in range(1000)]
+
+        def forward(node, value, depth):
+            if depth:
+                return forward(node, value, depth - 1)
+            node.value = value
+
+        for src, dst in zip(nodes, nodes[1:]):
+            src.param.watch(lambda e, dst=dst: forward(dst, e.new, k), 'value')
+
+        for k in range(101):
+            nodes[0].value = k + 1
+            assert nodes[-1].value == k + 1
+
+    @pytest.mark.parametrize(('context', 'length'), [(batch, 1), (nullcontext, sys.getrecursionlimit())])
+    def test_queued_side_effect_waits_for_sibling_watchers(self, context, length):
+        """A queued write must wait for siblings in both automatic and explicit batches."""
+        nodes = [SimpleWatchExample() for _ in range(length)]
+        order = []
+
+        def queue_b(event):
+            order.append('first')
+            event.obj.b = event.new
+
+        for i, node in enumerate(nodes):
+            node.param.watch(lambda e: order.append('second'), 'a', precedence=1)
+            node.param.watch(queue_b, 'a', queued=True)
+            node.param.watch(lambda e: order.append('b'), 'b')
+            if i + 1 < len(nodes):
+                node.param.watch(lambda e, i=i: setattr(nodes[i + 1], 'a', e.new), 'b', precedence=2)
+
+        with context():
+            nodes[0].a = 1
+        assert order == ['first', 'second', 'b'] * len(nodes)
+
+    def test_deep_depends_chain(self):
+        class Stage(param.Parameterized):
+            value = param.Parameter(default=0)
+            upstream = param.Parameter(default=None)
+
+            @param.depends('upstream.value', watch=True)
+            def _forward(self):
+                self.value = self.upstream.value
+
+        src = prev = Stage()
+        stages = []
+        for _ in range(2 * sys.getrecursionlimit()):
+            prev = Stage(upstream=prev)
+            stages.append(prev)
+        src.value = 1
+        assert all(stage.value == 1 for stage in stages)
+
+    @pytest.mark.parametrize(('context', 'expected'), [
+        (discard_events, []),
+        (batch_call_watchers, [('a', 'b')]),
+    ])
+    def test_deep_chain_respects_outer_queue(self, context, expected):
+        """The enclosing block owns both pending writes and writes from the chain."""
+        src, nodes = self.ref_chain(sys.getrecursionlimit())
+        target = SimpleWatchExample()
+        calls = []
+        target.param.watch(lambda *events: calls.append(tuple(e.name for e in events)), ['a', 'b'])
+        nodes[-1].param.watch(lambda e: setattr(target, 'b', e.new), 'value')
+
+        with context(target):
+            target.a = 1
+            src.value = 2
+            assert target.b == 2
+            assert calls == []
+        assert calls == expected
+
+    def test_ref_chain_keeps_depth_first_order(self):
+        """A chain using about 60% of the stack should still unwind last node first."""
+        src, nodes = self.ref_chain(sys.getrecursionlimit() // 10)
+        seen = []
+        for node in nodes:
+            node.param.watch(lambda e: seen.append(e.obj), 'value', precedence=100)
+        src.value = 1
+        assert seen == nodes[::-1]
+
+    @pytest.mark.parametrize(('limit', 'length'), [(1000, 40), (5000, 600)])
+    def test_stack_probes_are_amortized(self, limit, length):
+        """Raising the recursion limit should not make Param probe every link past halfway."""
+        src, nodes = self.ref_chain(length)
+        original_limit = sys.getrecursionlimit()
+        try:
+            sys.setrecursionlimit(limit)
+            with patch.object(param._watcher, 'sys', wraps=sys) as system:
+                src.value = 1
+        finally:
+            sys.setrecursionlimit(original_limit)
+        assert nodes[-1].value == 1
+        assert 0 < system._getframe.call_count <= len(nodes) // 4
+
+    def test_deep_chain_from_deep_stack(self):
+        src, nodes = self.ref_chain(100)
+
+        def recurse(depth):
+            if depth:
+                return recurse(depth - 1)
+            src.value = 1
+
+        recurse(sys.getrecursionlimit() * 3 // 4)
+        assert all(node.value == 1 for node in nodes)
+
+    def test_deep_chain_in_thread_inheriting_batch(self):
+        """A child thread must drain its own chain, not join the parent's batch."""
+        src, nodes = self.ref_chain(sys.getrecursionlimit())
+        with batch():
+            _run_in_thread(lambda: setattr(src, 'value', 1), contextvars.copy_context())
+            assert all(node.value == 1 for node in nodes)
+
+    def test_shallow_chain_dispatches_depth_first(self):
+        """Reading downstream right after a set must see it already updated."""
+        src, nodes = self.ref_chain(10)
+        seen = []
+
+        def read_downstream(event):
+            src.value = event.new
+            seen.append(nodes[-1].value)
+
+        trigger = self.Node()
+        trigger.param.watch(read_downstream, 'value')
+        trigger.value = 1
+        assert seen == [1]
+
+    @pytest.mark.parametrize('length', [1, sys.getrecursionlimit()])
+    def test_depth_restored_after_watcher_error(self, length):
+        """The setter gets the error whether it occurred inline or in the drain."""
+        src, nodes = self.ref_chain(length)
+        nodes[-1].param.watch(lambda e: 1 / 0, 'value')
+        with pytest.raises(ZeroDivisionError):
+            src.value = 1
+        states = param._watcher._watch_states.get()
+        assert states.depth == 0
+        assert not states.probe_every_dispatch

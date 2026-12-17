@@ -102,9 +102,11 @@ from ._watcher import (
     _batch_queue,
     _flush_batch,
     _get_watch_state,
+    _get_watch_states,
     _is_triggering,
     _local_watch_state,
     _param_batch,
+    _should_batch_nested_watchers,
 )
 
 _IS_PYPY = sys.implementation.name == "pypy"
@@ -664,15 +666,14 @@ def batch() -> Generator[None, None, None]:
     Where ``batch_call_watchers`` batches one object the caller already
     knows about, ``batch`` covers a transaction spanning several objects,
     or one whose full set is only known once it runs (a sheet of
-    overrides, a dynamic graph rebuild). Every watcher fires once, after
-    everything inside the block has landed, including a cascading set
-    made by another watcher while flushing, rather than once per object
-    and possibly on a mix of old and new values. References
+    overrides, a dynamic graph rebuild). Each watcher fires once per
+    pass, after everything inside the block has landed. References
     (``allow_refs=True``) are brought up to date before any watcher runs,
     so a watcher on an object following another's parameter sees the
-    relayed value in the same call. Only a set that lands on a watcher
-    which already ran while flushing, e.g. made by a watcher of higher
-    precedence, calls it a second time. The same callback
+    relayed value in the same call. A write made while flushing joins
+    the current pass unless the affected watcher has already run or
+    the write came from a ``queued=True`` watcher. In either case,
+    the watcher can run again in the next pass. The same callback
     registered with the same settings on more than one touched object,
     as ``bind(fn, *refs, watch=True)`` does across every distinct owner
     among ``refs``, is called once rather than once per owner; one
@@ -687,12 +688,11 @@ def batch() -> Generator[None, None, None]:
     re-raised once the block has finished; if the block itself already
     raised, a later error while flushing is a warning instead.
 
-    Outside ``batch``, a watcher that sets another parameter notifies its
-    watchers inline, so every step of a chain of watchers or references
-    adds to the call stack and a chain of a few hundred objects raises
-    ``RecursionError``. While flushing, such sets are queued and drained
-    in a loop instead, so wrap the change at the root of a deep dataflow
-    graph in ``batch`` to update chains of any length.
+    Outside ``batch``, watchers normally run depth first. If the call stack
+    approaches the Python recursion limit during a chain of watchers or
+    references, Param batches the remaining notifications to avoid a
+    ``RecursionError``. Wrap the initial change in ``batch`` to batch the whole
+    chain instead.
 
     Examples
     --------
@@ -4280,30 +4280,53 @@ class Parameters:
             self_._run_watchers(calls, redefining=redefining)
 
     def _run_watchers(self_, calls, redefining=False):
-        error = None
-        self_or_cls = self_.self_or_cls
-        if len(calls) > 1 and any(w._is_ref_relay for w, _ in calls):
-            calls = _combine_relays(calls)
-        for watcher, events in calls:
-            if redefining and id(watcher) not in watcher.inst._subscribers:
-                # An earlier relay may have replaced this reference.
-                continue
-            try:
-                if watcher.queued:
-                    with _batch_call_watchers(self_or_cls, run=False):
+        states = _get_watch_states()
+        # Sample every eight hops while shallow. Check twice more early on:
+        # callbacks using 100 frames can exhaust the stack before the first
+        # batch drains, and 60-frame callbacks can slip between probes 8 and 16.
+        if (
+            states.depth and
+            (states.probe_every_dispatch or states.depth % 8 == 0 or states.depth in (6, 12)) and
+            _should_batch_nested_watchers(states)
+        ):
+            # Batch all siblings together, but leave any enclosing per-object
+            # queues for their context managers to flush or discard.
+            with batch():
+                current = _param_batch.get()
+                assert current is not None
+                current.outer_queues = {k: v for k, v in states.items() if v.batch_watch}
+                self_._run_watchers(calls, redefining)
+            return
+        states.depth += 1
+        try:
+            error = None
+            self_or_cls = self_.self_or_cls
+            if len(calls) > 1 and any(w._is_ref_relay for w, _ in calls):
+                calls = _combine_relays(calls)
+            for watcher, events in calls:
+                if redefining and id(watcher) not in watcher.inst._subscribers:
+                    # An earlier relay may have replaced this reference.
+                    continue
+                try:
+                    if watcher.queued:
+                        with _batch_call_watchers(self_or_cls, run=False):
+                            self_._execute_watcher(watcher, events)
+                    else:
                         self_._execute_watcher(watcher, events)
-                else:
-                    self_._execute_watcher(watcher, events)
-            except Exception as exc:
-                state = _local_watch_state(self_or_cls)
-                if state is not None and not state.batch_watch:
-                    state.clear_queue()
-                if not redefining:
-                    raise
-                if error is None:
-                    error = exc
-        if error is not None:
-            raise error
+                except Exception as exc:
+                    state = _local_watch_state(self_or_cls)
+                    if state is not None and not state.batch_watch:
+                        state.clear_queue()
+                    if not redefining:
+                        raise
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+        finally:
+            states.depth -= 1
+            if not states.depth:
+                states.probe_every_dispatch = False
 
     def _batch_call_watchers(self_):
         """

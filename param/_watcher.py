@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextvars
 import heapq
+import sys
 import threading
 import typing as t
 
@@ -95,12 +96,14 @@ class _WatchState:
 class _WatchStates(dict):
     """Index states by object id. Count active flags to skip lookups on ordinary writes."""
 
-    __slots__ = ('owner', 'active')
+    __slots__ = ('owner', 'active', 'depth', 'probe_every_dispatch')
 
     def __init__(self, owner: int | None):
         super().__init__()
         self.owner = owner
         self.active = 0
+        self.depth = 0
+        self.probe_every_dispatch = False
 
 
 # Reuse the mapping to avoid a ContextVar.set on every update. Threads
@@ -120,13 +123,18 @@ def _local_watch_state(obj) -> _WatchState | None:
     return None
 
 
-def _get_watch_state(obj) -> _WatchState:
-    """Return ``obj``'s state in this thread, creating it if needed."""
+def _get_watch_states() -> _WatchStates:
     states = _watch_states.get()
     ident = threading.get_ident()
     if states.owner != ident:
         states = _WatchStates(ident)
         _watch_states.set(states)
+    return states
+
+
+def _get_watch_state(obj) -> _WatchState:
+    """Return ``obj``'s state in this thread, creating it if needed."""
+    states = _get_watch_states()
     key = id(obj)
     state = states.get(key)
     if state is None:
@@ -152,12 +160,13 @@ class _Batch:
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure')
+    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure', 'outer_queues')
 
     def __init__(self):
         # Each touched object's queued events and watchers.
         self.touched: dict[t.Any, _WatchState] = {}
         self.closed = False
+        self.outer_queues: dict[int, _WatchState] | None = None
         self.owner = threading.get_ident()
         self.recent: list[t.Any] | None = None
         # Compare redefined nodes with their pre-batch values before grouping
@@ -178,15 +187,37 @@ _param_batch: contextvars.ContextVar[_Batch | None] = contextvars.ContextVar(
 )
 
 
+def _should_batch_nested_watchers(states: _WatchStates) -> bool:
+    current = _param_batch.get()
+    if current is not None and current.active:
+        return False
+    # Near the limit, a few expensive callbacks can exhaust the stack between
+    # samples. With a raised limit, restrict per-dispatch checks to the last
+    # 1000 frames because each probe walks the stack.
+    limit = sys.getrecursionlimit()
+    try:
+        if not states.probe_every_dispatch:
+            sys._getframe(max(limit // 2, limit - 1000))
+            states.probe_every_dispatch = True
+        sys._getframe(max(limit - 250, limit // 2))
+    except ValueError:
+        return False
+    return True
+
+
 def _batch_queue(obj) -> _WatchState | None:
     """Return the queue for this write, or None for immediate dispatch.
 
-    Register the object with an open transaction even if it is also
-    individually batched. During a flush, record each touch so the
+    An explicit batch takes over pending local writes. An automatic
+    batch leaves enclosing queues to their owners. Record touches so the
     current pass can fold it into watchers that have not yet run.
     """
     current = _param_batch.get()
     if current is not None and current.active:
+        if current.outer_queues:
+            local = current.outer_queues.get(id(obj))
+            if local is not None:
+                return local
         queue = current.touched.get(obj)
         if queue is None:
             queue = current.touched[obj] = _WatchState()
@@ -392,6 +423,10 @@ class _BatchPass:
                 if current is None or not current.recent:
                     continue
                 touched, current.recent = current.recent, []
+                if group.watcher.queued:
+                    # Keep queued side effects in the next pass even if their
+                    # precedence would put them ahead of a sibling in this one.
+                    continue
                 if not level[0]:
                     # A relay's set reaches followers not written in the
                     # block; pull them into this pass so their watchers see it.

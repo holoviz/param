@@ -844,6 +844,77 @@ def test_inflight_ref_does_not_overwrite_newer_write(replacement):
     assert target.string == {'manual': 'new', 'other_ref': 'second', 'newer_value': 'first'}[replacement]
 
 
+@pytest.mark.parametrize('parameter', [param.String, param.Parameter])
+@pytest.mark.parametrize('kind', ['parameter', 'rx', 'bind'])
+def test_relay_result_rebinds_to_reference(parameter, kind):
+    """A returned reference replaces the original binding, even on an untyped target."""
+    class Target(param.Parameterized):
+        value = parameter(allow_refs=True)
+
+    source, other = Parameters(), Parameters(string='other')
+    ref = other.param.string
+    if kind == 'rx':
+        ref = ref.rx()
+    elif kind == 'bind':
+        ref = bind(str, ref)
+    target = Target(value=bind(lambda v: ref if v == 'switch' else v, source.param.string))
+    source.string = 'switch'
+    assert target.value == 'other'
+    source.string = 'old'
+    assert target.value == 'other'
+    other.string = 'new'
+    assert target.value == 'new'
+
+
+@pytest.mark.parametrize('generator', [False, True])
+async def test_async_relay_result_rebinds_to_reference(generator):
+    other = Parameters(string='other')
+
+    async def compute():
+        return other.param.string
+
+    async def stream():
+        yield other.param.string
+
+    target = Parameters(string=stream if generator else compute)
+    await wait_for_value(target, 'string', 'other')
+    other.string = 'new'
+    assert target.string == 'new'
+
+
+def test_relay_superseded_while_resolving_returned_reference():
+    """The original source can change again before its replacement is ready."""
+    source, other = Parameters(), Parameters()
+
+    def replace(value):
+        source.string = 'newer'
+        return value
+
+    replacement = bind(replace, other.param.string)
+    target = Parameters(string=bind(lambda v: replacement if v == 'switch' else v, source.param.string))
+    source.string = 'switch'
+    other.string = 'stale'
+    assert target.string == 'newer'
+    source.string = 'next'
+    assert target.string == 'next'
+
+
+def test_relay_result_does_not_replace_pending_assignment():
+    """The old binding can still deliver a reference while a new one is resolving."""
+    source, other, new = Parameters(), Parameters(), Parameters(string='new')
+    target = Parameters(string=bind(lambda v: other.param.string if v == 'switch' else v, source.param.string))
+
+    def compute(value):
+        source.string = 'switch'
+        return value
+
+    target.string = bind(compute, new.param.string)
+    other.string = 'stale'
+    assert target.string == 'new'
+    new.string = 'next'
+    assert target.string == 'next'
+
+
 def test_stale_relay_result_cannot_install_a_reference():
     source, other, target = Parameters(), Parameters(), Parameters()
 
@@ -919,7 +990,7 @@ def test_rewiring_preserves_unrelated_reference():
     assert target.dictionary == {'x': 1}
 
 
-def test_ref_assignment_bounds_retries():
+def test_ref_assignment_does_not_retry_own_writes():
     """A function writing its own input must not keep the assignment spinning."""
     source, other = Parameters(), Parameters()
     target = Parameters(string=other.param.string)
@@ -929,12 +1000,33 @@ def test_ref_assignment_bounds_retries():
             source.string = value + '!'
         return value
 
-    with pytest.raises(RuntimeError, match='dependencies kept changing'):
-        target.string = bind(append, source.param.string)
-    assert source.string == 'string!!!'
-    assert not source.param.watchers.get('string', {}).get('value')
+    target.string = bind(append, source.param.string)
+    assert source.string == 'string!'
+    assert target.string == 'string'
+    source.string = 'a sufficiently long string'
     other.string = 'changed'
-    assert target.string == 'changed'
+    assert target.string == source.string
+
+
+def test_ref_assignment_under_contention():
+    """A writer that wins every initial read must not prevent binding or lose its last write."""
+    source, target = Parameters(), Parameters()
+    binder = threading.get_ident()
+    writes = iter(['first', 'second', 'third'])
+    seen = []
+    target.param.watch(lambda e: seen.append(e.new), 'string')
+
+    def slow(value):
+        if not seen and threading.get_ident() == binder and (new := next(writes, None)):
+            pool.submit(setattr, source, 'string', new).result(timeout=5)
+        return value
+
+    with ThreadPoolExecutor(1) as pool:
+        target.string = bind(slow, source.param.string)
+    assert seen == [source.string]
+    assert target.string == source.string
+    source.string = 'later'
+    assert target.string == 'later'
 
 
 def test_constant_rejects_ref_without_subscribing():

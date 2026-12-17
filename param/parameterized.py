@@ -1605,9 +1605,11 @@ class _RxWatcher(Watcher):
 
 
 class _PendingRef:
-    """Subscribe before reading, so writes during resolution can request a retry."""
+    """Track writes from other threads while the first value is being resolved."""
 
-    def __init__(self):
+    def __init__(self, generation):
+        self.generation = generation
+        self.thread = threading.get_ident()
         self.watchers: list[tuple[tuple[str, ...], Watcher]] = []
         self.dirty = False
 
@@ -2609,17 +2611,16 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         states = _context_value(_syncing_params)
         syncing = states.get(id(private)) if states else None
         token = syncing.get(name, Undefined) if syncing else Undefined
-        if syncing and token is not Undefined and token is not None:
-            # Only the relay delivers an already resolved value. Keep the name
-            # visible to watchers, which may adjust it or assign a new reference.
+        generation = None if token is Undefined else token
+        if syncing and generation is not None:
+            # Consume the relay's token but keep the name visible to watchers.
             syncing[name] = None
-            if private.ref_generations.get(name) != token:
+            if private.ref_generations.get(name) != generation:
                 return
-        else:
-            deps = resolve_ref(value, self.nested_refs, flat=False)
-            is_async = _is_async_fn(value)
-            if deps or is_async:
-                return obj.param._bind_ref(self, name, value, deps, is_async)
+        deps = resolve_ref(value, self.nested_refs, flat=False)
+        is_async = _is_async_fn(value)
+        if deps or is_async:
+            return obj.param._bind_ref(self, name, value, deps, is_async, generation)
         refs = private.refs
         if value is not Undefined:
             try:
@@ -2635,7 +2636,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 raise
         changed = False
         with _rewire_lock(obj):
-            if token is not Undefined and token is not None and private.ref_generations.get(name) != token:
+            if generation is not None and private.ref_generations.get(name) != generation:
                 return
             old = private.values.get(name, self.default)
             if self.readonly:
@@ -3406,9 +3407,16 @@ class Parameters:
         with _rewire_lock(obj):
             if private.pending_refs is None:
                 private.pending_refs = {}
+            if pending.generation is not None:
+                # A relay must not displace an explicit assignment in progress.
+                previous = private.pending_refs.get(name)
+                if previous is not None and previous.generation is None:
+                    return
+                if private.ref_generations.get(name) != pending.generation:
+                    return
             private.pending_refs[name] = pending
 
-    def _bind_ref(self_, pobj, name, ref, deps, is_async):
+    def _bind_ref(self_, pobj, name, ref, deps, is_async, generation):
         obj = t.cast("Parameterized", self_.self)
         private = obj._param__private
         if pobj.readonly:
@@ -3416,40 +3424,34 @@ class Parameters:
         if pobj.constant and not _can_edit_constant(obj):
             raise TypeError("Constant parameter '%s' cannot be modified" % name)
 
-        pending = _PendingRef()
+        pending = _PendingRef(generation)
         lock = _rewire_lock(obj)
         committed = False
         val = Undefined
         try:
             self_._rewatch_refs(name, deps, pending)
-            # A bound function may write to its own inputs on every call.
-            for _ in range(3):
-                pending.dirty = False
-                try:
-                    val = resolve_value(ref, pobj.nested_refs)
-                except Skip:
-                    val = Undefined
-                write = not is_async and val is not Undefined
-                if write:
-                    pobj._validate(val)
-                with lock:
-                    if not private.pending_refs or private.pending_refs.get(name) is not pending:
-                        return
-                    if not pending.dirty:
-                        del private.pending_refs[name]
-                        private.replace_ref(name, ref, pending)
-                        committed = True
-                        if write:
-                            old = private.values.get(name, pobj.default)
-                            private.values[name] = val
-                            return old, val, True
-                        generation = private.ref_generations[name]
-                        break
-                if inspect.iscoroutine(val):
-                    val.close()
-                    val = Undefined
-            else:
-                raise RuntimeError(f"Cannot bind parameter {name!r}: its dependencies kept changing")
+            if not private.pending_refs or private.pending_refs.get(name) is not pending:
+                return
+            try:
+                val = resolve_value(ref, pobj.nested_refs)
+            except Skip:
+                val = Undefined
+            write = not is_async and val is not Undefined
+            if write:
+                pobj._validate(val)
+            with lock:
+                if private.pending_refs.get(name) is not pending:
+                    return
+                if generation is not None and private.ref_generations.get(name) != generation:
+                    return
+                del private.pending_refs[name]
+                private.replace_ref(name, ref, pending)
+                committed = True
+                if write and not pending.dirty:
+                    old = private.values.get(name, pobj.default)
+                    private.values[name] = val
+                    return old, val, True
+                generation = private.ref_generations[name]
         finally:
             if not committed:
                 with lock:
@@ -3459,9 +3461,17 @@ class Parameters:
                     watcher.remove()
                 if inspect.iscoroutine(val):
                     val.close()
-        if is_async:
-            async_executor(partial(self_._async_ref, name, t.cast("t.Awaitable[t.Any]", val), generation))
-        _notify_ref_changes(obj, name)
+        try:
+            if pending.dirty:
+                # Catch up once with the binding live. Any further write starts
+                # its own relay and supersedes this generation.
+                if inspect.iscoroutine(val):
+                    val.close()
+                self_._sync_ref_values({name: ref}, {name: generation})
+            elif is_async:
+                async_executor(partial(self_._async_ref, name, t.cast("t.Awaitable[t.Any]", val), generation))
+        finally:
+            _notify_ref_changes(obj, name)
 
     def _sync_refs(self_, *events):
         if self_.self is None:
@@ -3470,7 +3480,8 @@ class Parameters:
         with _rewire_lock(self_.self):
             if private.pending_refs:
                 for pending in private.pending_refs.values():
-                    if any(_affected_refs(pending.watchers, events)):
+                    # A bound function may write its own inputs on every call.
+                    if pending.thread != threading.get_ident() and any(_affected_refs(pending.watchers, events)):
                         pending.dirty = True
             refs = private.refs
             generations = {}
@@ -3478,8 +3489,11 @@ class Parameters:
                 if name not in generations:
                     private.ref_generations[name] += 1
                     generations[name] = private.ref_generations[name]
-        if not generations:
-            return
+        if generations:
+            self_._sync_ref_values(refs, generations)
+
+    def _sync_ref_values(self_, refs, generations):
+        obj = t.cast("Parameterized", self_.self)
         scheduled = []
         updates = {}
         for pname in generations:
@@ -3505,12 +3519,12 @@ class Parameters:
         if len(updates) != len(generations):
             generations = {name: generations[name] for name in updates}
         try:
-            with edit_constant(self_.self):
-                with _syncing(self_.self, generations):
+            with edit_constant(obj):
+                with _syncing(obj, generations):
                     self_._update(updates)
         finally:
             for pname in scheduled:
-                _notify_async_ref_settle_change(self_.self, pname)
+                _notify_async_ref_settle_change(obj, pname)
 
     def _resolve_ref(self_, pobj: Parameter, value: t.Any):
         is_async = _is_async_fn(value)

@@ -4146,6 +4146,17 @@ class TestDisposeAndLifecycle:
         gc.collect()
         assert _watcher_count(owner) == baseline
 
+    def test_reactive_watch_preserves_bound_generator(self):
+        """A callback can iterate a bound generator synchronously."""
+        def generate(value):
+            yield value
+
+        a = rx(1)
+        values = []
+        bind(generate, a).rx.watch(values.extend)
+        a.rx.value = 2
+        assert values == [2]
+
     def test_reactive_watch_on_bind_function_returns_watchers(self):
         a = rx(1)
         bound = bind(lambda v: v + 1, a)

@@ -76,11 +76,13 @@ def depends(
     Annotates a function or :class:`Parameterized` method to express its dependencies.
 
     Dependencies can be :class:`Parameter` instances, reactive expressions or
-    functions returned by :func:`param.bind`, even in the first positional slot.
-    Free functions receive their resolved values as
-    positional or keyword arguments. Watched methods run on the instance
-    without additional arguments. Methods can also use strings to refer to
-    Parameters on the class or its subobjects, including Parameter metadata.
+    functions returned by :func:`param.bind`. A leading bound function is a
+    dependency when used alone or followed only by string specifications.
+    With other dependencies, ``depends(bound, *deps)`` wraps the bound function.
+    Free functions receive resolved values as positional or keyword arguments.
+    Watched methods run on the instance without additional arguments. Methods
+    can also use strings to refer to Parameters on the class or its subobjects,
+    including Parameter metadata.
 
     Parameters
     ----------
@@ -92,14 +94,16 @@ def depends(
         by default ``False``.
 
     """
+    dep0 = dependencies[0] if dependencies else None
     if (
-        dependencies and callable(dependencies[0])
-        and not isinstance(dependencies[0], (str, Parameter))
-        # Both rx expressions and bound functions are callable dependencies.
-        and transform_reference(dependencies[0]) is dependencies[0]
-        and not hasattr(dependencies[0], '__bound_function__')
+        callable(dep0) and not isinstance(dep0, (str, Parameter))
+        and transform_reference(dep0) is dep0
+        and not (
+            hasattr(dep0, '__bound_function__') and not kw
+            and all(isinstance(d, str) for d in dependencies[1:])
+        )
     ):
-        func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dependencies[0])
+        func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dep0)
         deps = t.cast("tuple[Dependency, ...]", dependencies[1:])
         return t.cast("DependsFunc[_P, _R]", _depends_impl(func, *deps, watch=watch, on_init=on_init, **kw))
 

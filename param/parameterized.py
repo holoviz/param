@@ -25,7 +25,7 @@ import types
 import typing as t
 import warnings
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
@@ -4182,17 +4182,18 @@ class Parameters:
                 # An earlier relay may have replaced this reference.
                 continue
             try:
-                if watcher.queued:
-                    with _batch_call_watchers(self_or_cls, run=False):
+                with _batch_call_watchers(self_or_cls, run=False) if watcher.queued else nullcontext():
+                    if watcher._is_coroutine:
                         self_._execute_watcher(watcher, events)
-                elif watcher.mode == 'args' and not watcher._is_coroutine:
+                        continue
                     # Avoid an extra Python frame per hop in a synchronous chain.
                     try:
-                        watcher.fn(*events)
+                        if watcher.mode == 'args':
+                            watcher.fn(*events)
+                        else:
+                            watcher.fn(**{event.name: event.new for event in events})
                     except Skip:
                         continue
-                else:
-                    self_._execute_watcher(watcher, events)
             except Exception as exc:
                 state = _local_watch_state(self_or_cls)
                 if state is not None and not state.batch_watch:

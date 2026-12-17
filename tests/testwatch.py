@@ -1355,6 +1355,27 @@ class TestBatch:
 
         assert calls == [[('a', 1), ('b', 2)]]
 
+    def test_deep_chain_coalesces_bound_inputs_in_batch_call_watchers(self):
+        """A shallow write and a deep write must share the owner's queue."""
+        # At seven frames per hop the rx input arrives near the default
+        # recursion limit, after the direct Parameter has been queued.
+        nodes = [SimpleWatchExample() for _ in range(121)]
+        for upstream, downstream in zip(nodes, nodes[1:]):
+            def forward(event, target=downstream):
+                target.a = event.new
+
+            upstream.param.watch(forward, 'a')
+
+        p = nodes[-1]
+        node = p.param.a.rx() + 1
+        calls = []
+        param.bind(lambda a, b: calls.append((a, b)), node, p.param.b, watch=True)
+        with batch_call_watchers(p):
+            p.b = 3
+            nodes[0].a = 1
+            assert not calls
+        assert calls == [(2, 3)]
+
     def test_batch_exception_still_notifies(self):
         class P(param.Parameterized):
             x = param.Number(default=1)
@@ -1780,9 +1801,16 @@ class TestBatch:
                     p.x = 2
                     raise ValueError('body boom')
 
-    @pytest.mark.parametrize(('kind', 'length'), [('ref', 180), ('watch', 102)])
+    @pytest.mark.parametrize(('kind', 'length'), [
+        ('ref', 180), ('watch', 102), ('watch_values', 102), ('queued', 102),
+    ])
     def test_unbatched_chain_reaches_tail(self, kind, length):
-        """Both chains fit the default recursion budget in Param 2.5."""
+        """These chains fit the default recursion budget in Param 2.5.
+
+        Under pytest without coverage the ceilings are about 190 reference
+        hops and 106 watcher hops. An extra frame per hop drops both below
+        these lengths.
+        """
         class Node(param.Parameterized):
             value = param.Integer(0, allow_refs=True)
 
@@ -1791,13 +1819,18 @@ class TestBatch:
             upstream = nodes[-1]
             if kind == 'ref':
                 nodes.append(Node(value=upstream.param.value))
-            else:
-                nodes.append(Node())
+                continue
+            nodes.append(Node())
+            if kind == 'watch_values':
+                def forward_value(value, node=nodes[-1]):
+                    node.value = value
 
+                upstream.param.watch_values(forward_value, 'value')
+            else:
                 def forward(event, node=nodes[-1]):
                     node.value = event.new
 
-                upstream.param.watch(forward, 'value')
+                upstream.param.watch(forward, 'value', queued=kind == 'queued')
 
         nodes[0].value = 1
         assert all(node.value == 1 for node in nodes)

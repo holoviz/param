@@ -1593,12 +1593,23 @@ class TestParamDependsReferences:
         p.a = -3
         assert calls == [3]
 
-    def test_method_on_keyword_bind(self, p):
+    def test_depends_wraps_bound_function_with_parameter(self, p):
+        """An explicit Parameter keeps the depends(func, *deps) calling convention."""
+        bound = param.bind(lambda a, b: a + b, p.param.a)
+        assert param.depends(bound, p.param.b)(10) == 11
+        assert param.depends(bound, b=p.param.b)(10) == 11
+
+    @pytest.mark.parametrize('decorate', [
+        lambda bound: param.depends(value=bound, watch=True),
+        lambda bound: param.depends(bound, watch=True),
+        lambda bound: param.depends(bound, 'name', watch=True),
+    ], ids=['keyword', 'positional', 'with_string'])
+    def test_method_on_bind(self, p, decorate):
         bound = param.bind(abs, p.param.a)
         calls = []
 
         class Observer(param.Parameterized):
-            @param.depends(value=bound, watch=True)
+            @decorate(bound)
             def record(self):
                 calls.append((self, bound()))
 

@@ -2350,10 +2350,12 @@ class reactive_ops:
     def _watch(self, fn=None, onlychanged=True, queued=False, precedence=0, process_failures=False):
         gate = _EqualityGate() if onlychanged else None
         reactive = self._reactive
+        # Like bind, pass a bound generator through without converting it to async.
+        resolve = eval_function_with_deps if hasattr(reactive, '__bound_function__') else resolve_value
 
         def notify(*events):
             from .parameterized import async_executor
-            value = resolve_value(reactive)
+            value = resolve(reactive)
             if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
             if gate is not None and not gate.changed(value):

@@ -221,6 +221,9 @@ def _watcher_group_key(watcher: Watcher):
     everything but `inst`/`cls`/`parameter_names`, which are expected
     to differ per owner for what is otherwise one shared registration.
     """
+    if watcher._is_ref_relay:
+        # Parameter and rx inputs of the same target share one update.
+        return ('relay', id(watcher.fn.__self__.self))
     try:
         hash(watcher.fn)
     except TypeError:

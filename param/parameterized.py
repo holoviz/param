@@ -5675,7 +5675,7 @@ class ParameterizedMetaclass(type):
             minfo = MInfo(inst=None, cls=mcs, name=dname, method=method)
             deps, dynamic_deps = _params_depended_on(minfo, dynamic=False, direct=True)
             if watch:
-                if any(dep.what == 'rx' for dep in deps):
+                if isinstance(dinfo, _LiveDependencyInfo):
                     # At decoration time depends cannot tell a method from a
                     # free function. Only the instance should call the method.
                     for watcher in method._watchers:

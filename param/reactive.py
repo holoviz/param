@@ -112,7 +112,7 @@ from functools import cached_property, partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
 from ._refs import _LiveDependencyInfo, _bump_ref_epoch, _resolve_dep
-from .depends import depends, _depends_impl
+from .depends import depends, _BoundFunction, _depends_impl
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
@@ -2440,28 +2440,28 @@ def _first_reactive_error(args, kwargs):
 def bind(
     function: Callable[_P, Generator[_Y, t.Any, t.Any]], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, Generator[_Y, t.Any, t.Any]]: ...
+) -> _BoundFunction[_P, Generator[_Y, t.Any, t.Any]]: ...
 
 
 @t.overload
 def bind(
     function: Callable[_P, AsyncGenerator[_Y, t.Any]], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, AsyncGenerator[_Y, t.Any]]: ...
+) -> _BoundFunction[_P, AsyncGenerator[_Y, t.Any]]: ...
 
 
 @t.overload
 def bind(
     function: Callable[_P, Coroutine[t.Any, t.Any, _R]], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, Coroutine[t.Any, t.Any, _R]]: ...
+) -> _BoundFunction[_P, Coroutine[t.Any, t.Any, _R]]: ...
 
 
 @t.overload
 def bind(
     function: Callable[_P, _R], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, _R]: ...
+) -> _BoundFunction[_P, _R]: ...
 
 
 def bind(

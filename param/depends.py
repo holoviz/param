@@ -14,6 +14,8 @@ from ._utils import iscoroutinefunction
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
 
+    from .reactive import reactive_ops
+
     _Y = t.TypeVar("_Y")
     _T = t.TypeVar("_T")
 
@@ -21,7 +23,16 @@ _P = t.ParamSpec("_P")
 _FullP = t.ParamSpec("_FullP")
 _R = t.TypeVar("_R", covariant=True)
 _S = t.TypeVar("_S")
-Dependency = Parameter | str
+
+class _Reactive(t.Protocol):
+    @property
+    def rx(self) -> reactive_ops: ...
+
+class _BoundFunction(_Reactive, t.Protocol[_P, _R]):
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R: ...
+
+Reference = Parameter | _Reactive
+Dependency = Reference | str
 
 class DependencyInfo(t.TypedDict):
     dependencies: Collection[Dependency]
@@ -42,6 +53,12 @@ class DependsFunc(t.Protocol[_P, _R]):
 
 @t.overload
 def depends(
+    *dependencies: Reference, watch: bool = False, on_init: bool = False, **kw: Reference
+) -> Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
+    ...
+
+@t.overload
+def depends(
     func: Callable[t.Concatenate[_S, _P], _R], /, *dependencies: Dependency, watch: bool = False, on_init: bool = False, **kw: Dependency
 ) -> DependsFunc[_P, _R]:
     ...
@@ -52,23 +69,18 @@ def depends(
 ) -> Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
     ...
 
-@t.overload
-def depends(
-    *dependencies: Parameter, watch: bool = False, on_init: bool = False, **kw: Parameter
-) -> Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
-    ...
-
 def depends(
     *dependencies: Dependency | Callable[t.Concatenate[_S, _P], _R], watch: bool = False, on_init: bool = False, **kw: Dependency
 ) -> DependsFunc[_P, _R] | Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
     """
     Annotates a function or :class:`Parameterized` method to express its dependencies.
 
-    The specified dependencies can be either be :class:`Parameter` instances or if a
-    method is supplied they can be defined as strings referring to Parameters
-    of the class, or Parameters of subobjects (Parameterized objects that are
-    values of this object's parameters). Dependencies can either be on
-    Parameter values, or on other metadata about the Parameter.
+    Dependencies can be :class:`Parameter` instances, reactive expressions or
+    functions returned by :func:`param.bind`, even in the first positional slot.
+    Free functions receive their resolved values as
+    positional or keyword arguments. Watched methods run on the instance
+    without additional arguments. Methods can also use strings to refer to
+    Parameters on the class or its subobjects, including Parameter metadata.
 
     Parameters
     ----------
@@ -83,8 +95,9 @@ def depends(
     if (
         dependencies and callable(dependencies[0])
         and not isinstance(dependencies[0], (str, Parameter))
-        # An rx expression is callable but is a dependency, not the function.
+        # Both rx expressions and bound functions are callable dependencies.
         and transform_reference(dependencies[0]) is dependencies[0]
+        and not hasattr(dependencies[0], '__bound_function__')
     ):
         func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dependencies[0])
         deps = t.cast("tuple[Dependency, ...]", dependencies[1:])

@@ -1575,14 +1575,38 @@ class TestParamDependsReferences:
         bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
         calls = []
 
-        # Keyword, since a bound function passed first is taken as the
-        # function being decorated in `depends(func, *deps)`.
         @param.depends(x=bound, watch=True)
         def fn(x):
             calls.append(x)
 
         p.a = 3
         assert calls == [6]
+
+    def test_function_on_positional_bind(self, p):
+        bound = param.bind(abs, p.param.a)
+        calls = []
+
+        @param.depends(bound, watch=True)
+        def record(value):
+            calls.append(value)
+
+        p.a = -3
+        assert calls == [3]
+
+    def test_method_on_keyword_bind(self, p):
+        bound = param.bind(abs, p.param.a)
+        calls = []
+
+        class Observer(param.Parameterized):
+            @param.depends(value=bound, watch=True)
+            def record(self):
+                calls.append((self, bound()))
+
+        p.a = -2
+        assert calls == []
+        observer = Observer()
+        p.a = -3
+        assert calls == [(observer, 3)]
 
     def test_function_on_rx_batch_calls_once(self, p):
         expr = p.param.a.rx() + p.param.b

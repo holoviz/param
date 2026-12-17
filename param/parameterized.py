@@ -802,26 +802,58 @@ def _syncing(parameterized, parameters):
             states[key] = old
 
 
+def _current_task():
+    # Don't import asyncio for synchronous reference updates.
+    current_task = getattr(sys.modules.get('asyncio'), 'current_task', None)
+    if current_task is None:
+        return None
+    try:
+        return current_task()
+    except RuntimeError:  # No running event loop in this thread.
+        return None
+
+
+class _ConstantEdit:
+    """One edit_constant block, shared with contexts copied while it is open."""
+
+    __slots__ = ('obj', 'task')
+
+    def __init__(self, obj: Parameterized):
+        self.obj: Parameterized | None = obj
+        self.task = _current_task()
+
+
+_constant_edits: contextvars.ContextVar[tuple[int, tuple[_ConstantEdit, ...]] | None] = contextvars.ContextVar(
+    'param_constant_edits', default=None
+)
+
+
+def _can_edit_constant(obj: Parameterized) -> bool:
+    for edit in _context_value(_constant_edits) or ():
+        if edit.obj is obj and edit.task is _current_task():
+            return True
+    return False
+
+
 @contextmanager
 def edit_constant(parameterized: Parameterized) -> Generator[None, None, None]:
     """
-    Context manager to temporarily set parameters on a Parameterized object
-    to ``constant=False`` to allow editing them.
+    Temporarily allow changes to the constant parameters of one instance.
 
-    The ``edit_constant`` context manager allows temporarily disabling the ``constant``
-    property of all parameters on the given :class:`Parameterized` object, enabling them
-    to be modified. Once the context exits, the original ``constant`` states are restored.
+    Only the thread and asyncio task that entered the block can make
+    these changes. The ``constant`` attribute stays unchanged, and
+    read-only parameters remain read-only.
 
     Parameters
     ----------
     parameterized : Parameterized
-        The :class:`Parameterized` object whose parameters will have their ``constant``
-        property temporarily disabled.
+        The :class:`Parameterized` object whose constant parameters may be
+        modified inside the block.
 
     Yields
     ------
     None
-        A context where all parameters of the :class:`Parameterized` object can be modified.
+        A context where constant parameters can be modified.
 
     Examples
     --------
@@ -837,24 +869,17 @@ def edit_constant(parameterized: Parameterized) -> Generator[None, None, None]:
     >>> p.constant_param
     20
     """
-    kls_params = parameterized.param.objects(instance=False)
-    inst_params = parameterized._param__private.params
-    init_inst_params = list(inst_params)
-    updated = []
-    for pname, pobj in (kls_params | inst_params).items():
-        if pobj.constant:
-            pobj.constant = False
-            updated.append(pname)
+    edit = _ConstantEdit(parameterized)
+    edits = _context_value(_constant_edits) or ()
+    _constant_edits.set((threading.get_ident(), (*edits, edit)))
     try:
         yield
     finally:
-        for pname in updated:
-            # Some operations trigger a parameter instantiation (copy),
-            # we ensure both the class and instance parameters are reset.
-            if pname in kls_params and pname not in init_inst_params:
-                type(parameterized).param[pname].constant = True
-            if pname in inst_params:
-                parameterized.param[pname].constant = True
+        # Revoke the edit in copied contexts too. Blocks can exit out of
+        # order, so resetting a ContextVar token could undo another edit.
+        edit.obj = edit.task = None
+        active = tuple(e for e in _context_value(_constant_edits) or () if e.obj is not None)
+        _constant_edits.set((threading.get_ident(), active) if active else None)
 
 
 @contextmanager
@@ -2450,8 +2475,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         under the parameter's name).
 
         If the Parameter's constant attribute is True, only allows
-        the value to be set for a Parameterized class or on
-        uninitialized Parameterized instances.
+        the value to be set for a Parameterized class, on an uninitialized
+        instance or inside ``edit_constant`` for that instance.
 
         If the Parameter's readonly attribute is True, only allows the
         value to be specified in the Parameter declaration inside the
@@ -2495,7 +2520,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 elif obj is None:
                     _old = self.default
                     self.default = val
-                elif not obj._param__private.initialized:
+                elif not obj._param__private.initialized or _can_edit_constant(obj):
                     _old = obj._param__private.values.get(name, self.default)
                     obj._param__private.values[name] = val
                 else:

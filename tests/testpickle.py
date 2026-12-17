@@ -120,6 +120,14 @@ def test_unpickle_grouped_ref_chain():
     src.b = 30
     assert (mid.a, mid.b) == (20, 30)
     assert (dst.a, dst.b) == (10, 30)
+    for source in (src, mid):
+        assert not source.param.watchers['a']['value']
+        assert len(source.param.watchers['b']['value']) == 1
+
+    dst.b = 40
+    mid.b = 50
+    assert not mid.param.watchers['b']['value']
+    assert not src.param.watchers['b']['value']
 
 
 def test_unpickle_grouped_nested_refs():

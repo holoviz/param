@@ -10,6 +10,7 @@ __init__.py (providing specialized Parameter types).
 from __future__ import annotations
 
 import abc
+import contextvars
 import copy
 import datetime as dt
 import enum
@@ -766,14 +767,39 @@ def batch() -> Generator[None, None, None]:
             error = flush_error = None
 
 
+def _context_value(var: contextvars.ContextVar[tuple[int, _T] | None]) -> _T | None:
+    # Free-threaded Python copies the parent's context into new threads by default.
+    entry = var.get()
+    if entry is not None and entry[0] == threading.get_ident():
+        return entry[1]
+    return None
+
+
+# Syncing names by _InstancePrivate id.
+_syncing_params: contextvars.ContextVar[tuple[int, dict[int, frozenset[str]]] | None] = contextvars.ContextVar(
+    'param_syncing', default=None
+)
+_NOT_SYNCING: frozenset[str] = frozenset()
+
+
 @contextmanager
 def _syncing(parameterized, parameters):
-    old = parameterized._param__private.syncing
-    parameterized._param__private.syncing = set(old) | set(parameters)
+    # Reuse the mapping to avoid a ContextVar.set on every reference update.
+    states = _context_value(_syncing_params)
+    if states is None:
+        states = {}
+        _syncing_params.set((threading.get_ident(), states))
+    key = id(parameterized._param__private)
+    old = states.get(key)
+    names = frozenset(parameters)
+    states[key] = names if old is None else old | names
     try:
         yield
     finally:
-        parameterized._param__private.syncing = old
+        if old is None:
+            del states[key]
+        else:
+            states[key] = old
 
 
 @contextmanager
@@ -2445,10 +2471,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         ref_changed = settle_changed = False
 
         if obj is not None and self.allow_refs and obj._param__private.initialized:
-            syncing = name in obj._param__private.syncing
             ref, deps, val, is_async, scheduled = obj.param._resolve_ref(self, val)
             if ref is not None or (
-                name in obj._param__private.refs and not syncing and not _is_triggering(obj)
+                name in obj._param__private.refs and name not in obj._param__private.syncing
+                and not _is_triggering(obj)
             ):
                 obj.param._rewatch_refs(name, ref)
                 ref_changed = settle_changed = True
@@ -2767,6 +2793,20 @@ class String(Parameter[_T]):
         self._validate_regex(val, self.regex)
 
 
+class _SharedDefaults:
+    token: contextvars.Token[tuple[int, _SharedDefaults] | None]
+
+    def __init__(self, outer: _SharedDefaults | None):
+        self.cache: dict[tuple[str, str], t.Any] | None = (
+            outer.cache if outer is not None and outer.cache is not None else {}
+        )
+
+
+_shared_defaults: contextvars.ContextVar[tuple[int, _SharedDefaults] | None] = contextvars.ContextVar(
+    'param_shared_parameters', default=None
+)
+
+
 class shared_parameters:
     """
     Context manager to share parameter instances when creating
@@ -2781,15 +2821,18 @@ class shared_parameters:
     See https://param.holoviz.org/user_guide/Parameters.html#instantiating-with-shared-parameters
     """
 
-    _share = False
-    _shared_cache: dict[tuple[str, str], t.Any] = {}
-
     def __enter__(self):
-        shared_parameters._share = True
+        # Keep the token with the block, since the manager itself may be shared.
+        defaults = _SharedDefaults(_context_value(_shared_defaults))
+        defaults.token = _shared_defaults.set((threading.get_ident(), defaults))
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        shared_parameters._share = False
-        shared_parameters._shared_cache = {}
+        defaults = _context_value(_shared_defaults)
+        assert defaults is not None
+        # A copied context may outlive the block.
+        defaults.cache = None
+        _shared_defaults.reset(defaults.token)
+        del defaults.token
 
 
 def as_uninitialized(fn):
@@ -3482,13 +3525,15 @@ class Parameters:
 
         dict_ = dict_ or self._param__private.values
         key = key or t.cast("str", param_obj.name)
-        if shared_parameters._share:
+        defaults = _context_value(_shared_defaults)
+        shared_cache = defaults.cache if defaults is not None else None
+        if shared_cache is not None:
             param_key = (str(type(self)), t.cast("str", param_obj.name))
-            if param_key in shared_parameters._shared_cache:
-                new_object = shared_parameters._shared_cache[param_key]
+            if param_key in shared_cache:
+                new_object = shared_cache[param_key]
             else:
                 new_object = instantiator(param_obj.default)
-                shared_parameters._shared_cache[param_key] = new_object
+                shared_cache[param_key] = new_object
         else:
             new_object = instantiator(param_obj.default)
 
@@ -3790,49 +3835,56 @@ class Parameters:
     ):
         self_or_cls = self_.self_or_cls
         state = _get_watch_state(self_or_cls)
-        batch_watch = state.set_batch_watch(True)
+        outer_modes = state.event_modes
         try:
-            base: dict[str, t.Any] = {}
-            if arg is not Undefined:
-                base.update(arg)
-            base.update(kwargs)
+            batch_watch = state.set_batch_watch(True)
+            try:
+                base: dict[str, t.Any] = {}
+                if arg is not Undefined:
+                    base.update(arg)
+                base.update(kwargs)
 
-            trigger_params = [
-                k for k in base
-                if k in self_ and hasattr(self_[k], '_autotrigger_value')
-            ]
+                trigger_params = [
+                    k for k in base
+                    if k in self_ and hasattr(self_[k], '_autotrigger_value')
+                ]
 
-            for tp in trigger_params:
-                self_[tp]._mode = 'set'
+                modes = None
+                if trigger_params:
+                    modes = outer_modes.copy() if outer_modes else {}
+                    for tp in trigger_params:
+                        modes[tp] = 'set'
+                    state.event_modes = modes
 
-            # Only the values being replaced are needed, so avoid computing
-            # values() for every parameter.
-            param_objs = self_.objects('existing')
-            restore = {
-                k: self_.get_value_generator(k, param_objs)
-                for k in base if k in param_objs
-            }
+                # Only the values being replaced are needed, so avoid computing
+                # values() for every parameter.
+                param_objs = self_.objects('existing')
+                restore = {
+                    k: self_.get_value_generator(k, param_objs)
+                    for k in base if k in param_objs
+                }
 
-            for (k, v) in base.items():
-                if k not in self_:
-                    raise ValueError(f"{k!r} is not a parameter of {self_.cls.__name__}")
-                setattr(self_or_cls, k, v)
-        except BaseException:
-            # Without an outer batch nothing will drain these events, and
-            # the thread's queue would keep the object alive indefinitely.
-            if not batch_watch:
-                state.clear_queue()
-            raise
+                for (k, v) in base.items():
+                    if k not in self_:
+                        raise ValueError(f"{k!r} is not a parameter of {self_.cls.__name__}")
+                    setattr(self_or_cls, k, v)
+            except BaseException:
+                # Without an outer batch nothing will drain these events, and
+                # the thread's queue would keep the object alive indefinitely.
+                if not batch_watch:
+                    state.clear_queue()
+                raise
+            finally:
+                state.set_batch_watch(batch_watch)
+            if _batch_queue(self_or_cls) is None:
+                self_._batch_call_watchers()
+
+            if modes is not None:
+                for tp in trigger_params:
+                    modes[tp] = 'reset'
+                    setattr(self_or_cls, tp, self_[tp]._autotrigger_reset_value)
         finally:
-            state.set_batch_watch(batch_watch)
-        if _batch_queue(self_or_cls) is None:
-            self_._batch_call_watchers()
-
-        for tp in trigger_params:
-            p = self_[tp]
-            p._mode = 'reset'
-            setattr(self_or_cls, tp, p._autotrigger_reset_value)
-            p._mode = 'set-reset'
+            state.event_modes = outer_modes
         return restore
 
     @property
@@ -6454,6 +6506,8 @@ class _InstancePrivate:
     async_ref_settle_watchers: dict[str, set[weakref.ReferenceType]] | None
         Dict of parameter name: weak refs notified by
         ``_watch_async_ref_settle_change``. Lazy; ``None`` until something registers.
+    syncing: frozenset[str]
+        Names of the parameters being synced in the current context.
     """
 
     __slots__ = [
@@ -6468,7 +6522,6 @@ class _InstancePrivate:
         'ref_watchers',
         'ref_change_watchers',
         'async_ref_settle_watchers',
-        'syncing',
         'watchers',
         'values',
         'explicit_no_refs',
@@ -6485,7 +6538,6 @@ class _InstancePrivate:
     ref_watchers: list[tuple[tuple[str, ...], Watcher]]
     ref_change_watchers: dict[str, set[weakref.ReferenceType]] | None
     async_ref_settle_watchers: dict[str, set[weakref.ReferenceType]] | None
-    syncing: set[str]
     watchers: dict[str, dict[str, list[Watcher]]]
     values: dict[str, t.Any]
     explicit_no_refs: list[str]
@@ -6503,7 +6555,6 @@ class _InstancePrivate:
     ):
         self.initialized = initialized
         self.explicit_no_refs = [] if explicit_no_refs is None else explicit_no_refs
-        self.syncing = set()
         if parameters_state is None:
             parameters_state = {
                 "BATCH_WATCH": False, # If true, Event and watcher objects are queued.
@@ -6524,10 +6575,20 @@ class _InstancePrivate:
         self.watchers = {} if watchers is None else watchers
         self.values = {} if values is None else values
 
+    @property
+    def syncing(self) -> frozenset[str]:
+        """Names of the parameters being synced in this thread (see `_syncing`)."""
+        states = _context_value(_syncing_params)
+        if states is not None:
+            return states.get(id(self), _NOT_SYNCING)
+        return _NOT_SYNCING
+
     def __getstate__(self):
         return {slot: getattr(self, slot) for slot in self.__slots__}
 
     def __setstate__(self, state):
+        # Pickles from before syncing became context-local carry it.
+        state.pop('syncing', None)
         for k, v in state.items():
             setattr(self, k, v)
 

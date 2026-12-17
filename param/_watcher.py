@@ -57,11 +57,12 @@ class _WatchState:
     touches. Only the thread-local states contribute to `_WatchStates.active`.
     """
 
-    __slots__ = ('batch_watch', 'trigger', 'events', 'watchers', 'states')
+    __slots__ = ('batch_watch', 'trigger', 'event_modes', 'events', 'watchers', 'states')
 
     def __init__(self, states: _WatchStates | None = None):
         self.batch_watch = False
         self.trigger = False
+        self.event_modes: dict[str, str] | None = None
         self.events: list[Event] = []
         self.watchers: list[Watcher] = []
         self.states = states
@@ -87,7 +88,7 @@ class _WatchState:
 
     @property
     def idle(self) -> bool:
-        return not (self.batch_watch or self.trigger or self.events or self.watchers)
+        return not (self.batch_watch or self.trigger or self.event_modes or self.events or self.watchers)
 
 
 class _WatchStates(dict):

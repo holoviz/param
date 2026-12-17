@@ -2496,3 +2496,66 @@ class TestWatchStateIsolation:
         with batch_call_watchers(self.p):
             _run_in_thread(lambda: setattr(self.p, 'x', 1), contextvars.copy_context())
             assert [c[:2] for c in self.calls] == [('x', 1)]
+
+
+class TestEventModeIsolation:
+
+    @pytest.mark.parametrize('where', ['same_thread', 'other_thread', 'nested_trigger'])
+    def test_update_does_not_stop_event_reset_on_another_instance(self, where):
+        class P(param.Parameterized):
+            e = param.Event(per_instance=False)
+            other = param.Event()
+
+        a, b = P(), P()
+
+        def fire(event):
+            b.e = True
+
+        def on_update(event):
+            if where == 'same_thread':
+                fire(event)
+            elif where == 'other_thread':
+                _run_in_thread(lambda: fire(event), contextvars.copy_context())
+            else:
+                _run_in_thread(lambda: b.param.trigger('other'), contextvars.copy_context())
+
+        fired = []
+        b.param.watch(fired.append, 'e')
+        b.param.watch(fire, 'other')
+        a.param.watch(on_update, 'e')
+        a.param.update(e=True)
+        assert [event.new for event in fired] == [True]
+        assert b.e is False
+
+    def test_update_does_not_stop_event_reset_in_other_thread(self):
+        class P(param.Parameterized):
+            e = param.Event()
+
+        p = P()
+
+        def fire():
+            p.e = True
+            return p.e
+
+        def on_update(event):
+            assert p.e is True
+            assert _run_in_thread(fire, contextvars.copy_context()) is False
+
+        p.param.watch(on_update, 'e')
+        p.param.update(e=True)
+
+    @pytest.mark.parametrize('failure', ['setter', 'watcher'])
+    def test_event_resets_after_update_raises(self, failure):
+        class P(param.Parameterized):
+            e = param.Event()
+            x = param.Number(default=0)
+
+        def fail(event):
+            raise ValueError('failed')
+
+        p = P()
+        p.param.watch(fail, 'x')
+        with pytest.raises(ValueError):
+            p.param.update(e=True, x='not a number' if failure == 'setter' else 1)
+        p.e = True
+        assert p.e is False

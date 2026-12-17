@@ -1,5 +1,6 @@
 """Unit test for Parameterized."""
 import abc
+import contextvars
 import inspect
 import re
 import sys
@@ -1129,6 +1130,44 @@ class TestSharedParameters(unittest.TestCase):
     def test_shared_list(self):
         self.assertTrue(self.p1.inst is self.p2.inst)
         self.assertTrue(self.p1.param['inst'].default is not self.p2.inst)
+
+    def test_nested_blocks_share_until_outer_exit(self):
+        with shared_parameters():
+            outer = TestPO()
+            with shared_parameters():
+                self.assertIs(outer.inst, TestPO().inst)
+            self.assertIs(outer.inst, TestPO().inst)
+        self.assertIsNot(outer.inst, TestPO().inst)
+
+    def test_shared_parameters_does_not_leak_to_other_thread(self):
+        def make_pair():
+            return TestPO(), TestPO()
+
+        with shared_parameters(), ThreadPoolExecutor(1) as pool:
+            p1, p2 = pool.submit(contextvars.copy_context().run, make_pair).result(timeout=5)
+        self.assertIsNot(p1.inst, p2.inst)
+
+    def test_shared_parameters_kept_until_own_block_exits(self):
+        share = shared_parameters()
+
+        def make_shared():
+            with share:
+                return TestPO(), TestPO()
+
+        with share, ThreadPoolExecutor(1) as pool:
+            outer = TestPO()
+            p1, p2 = pool.submit(contextvars.copy_context().run, make_shared).result(timeout=5)
+            self.assertIs(p1.inst, p2.inst)
+            self.assertIsNot(outer.inst, p1.inst)
+            self.assertIs(outer.inst, TestPO().inst)
+
+    def test_copied_context_does_not_keep_shared_parameters_after_exit(self):
+        with shared_parameters():
+            original = TestPO()
+            ctx = contextvars.copy_context()
+        p1, p2 = ctx.run(TestPO), ctx.run(TestPO)
+        self.assertIsNot(original.inst, p1.inst)
+        self.assertIsNot(p1.inst, p2.inst)
 
 
 def test_inheritance_None_is_not_special_cased_default():

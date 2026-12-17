@@ -3384,12 +3384,17 @@ class TestReaderGraph:
         else:
             assert log == [True, False, 'before', callback, 'after']
 
-    def test_reference_watch_queued_and_precedence(self):
+    @pytest.mark.parametrize('kind', ['expression', 'parameter', 'bind', 'watch_ref'])
+    def test_rx_watch_queued_and_precedence(self, kind):
         class Source(_Source):
             y = param.Number(0)
 
         source = Source()
-        cell = rx(source.param.x)
+        ref = source.param.x
+        if kind in ('expression', 'watch_ref'):
+            ref = rx(ref) + 1
+        elif kind == 'bind':
+            ref = bind(abs, ref)
         log = []
 
         def callback(*events):
@@ -3397,7 +3402,10 @@ class TestReaderGraph:
             source.y = 2
             log.append('end')
 
-        param.parameterized.watch_ref(cell, callback, queued=True, precedence=1)
+        if kind == 'watch_ref':
+            param.parameterized.watch_ref(ref, callback, queued=True, precedence=1)
+        else:
+            ref.rx.watch(callback, queued=True, precedence=9)
         source.param.watch(lambda e: log.append(e.name), ['x', 'y'])
         source.x = 3
         assert log == ['x', 'begin', 'end', 'y']

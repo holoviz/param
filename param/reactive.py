@@ -1920,8 +1920,8 @@ class reactive_ops:
         wrapper._rederive = rederive
         wrapper._mark_settling = mark_settling
 
-        self._watch(lambda e: wrapper.param.update(object=True), precedence=-999)
-        self._watch(lambda e: wrapper.param.update(object=False), precedence=999)
+        self._watch(lambda e: wrapper.param.update(object=True))
+        self._watch(lambda e: wrapper.param.update(object=False))
 
         rederive()
 
@@ -2291,6 +2291,11 @@ class reactive_ops:
             For function should accept a single argument, which is the new value
             of the reactive expression. If no function provided, the expression
             is simply evaluated eagerly.
+        queued : bool, optional
+            Defer callbacks triggered by writes to the same source until the
+            current event has been handled.
+        precedence : int, optional
+            Lower values run first. Defaults to 0.
         process_failures : bool, optional
             If True, pass propagated ReactiveError values to the callback.
             Otherwise, skip the callback when the output is a ReactiveError.
@@ -2344,9 +2349,12 @@ class reactive_ops:
 
     def _watch(self, fn=None, onlychanged=True, queued=False, precedence=0, process_failures=False):
         gate = _EqualityGate() if onlychanged else None
-        def cb(value):
+        reactive = self._reactive
+
+        def notify(*events):
             from .parameterized import async_executor
-            if fn is None:
+            value = resolve_value(reactive)
+            if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
             if gate is not None and not gate.changed(value):
                 return
@@ -2354,18 +2362,10 @@ class reactive_ops:
                 async_executor(partial(fn, value))
             else:
                 fn(value)
-        reactive = self._reactive
-        if not isinstance(reactive, rx):
-            bound = t.cast('t.Any', bind(cb, reactive, watch=True, process_failures=process_failures))
-            return list(bound._watchers)
 
-        def notify(*events):
-            value = resolve_value(reactive)
-            if process_failures or not isinstance(value, ReactiveError):
-                cb(value)
-
-        # Like bind(watch=True), register at ordinary source-watch priority.
-        return [reactive._subscribe(notify)]
+        if isinstance(reactive, rx):
+            return [reactive._subscribe(notify, precedence=precedence, queued=queued)]
+        return watch_ref(reactive, notify, precedence=precedence, queued=queued)
 
     def unwatch(self, watcher) -> None:
         """

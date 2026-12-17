@@ -2,11 +2,11 @@
 
 ## Version 2.5.0
 
-Date: 2026-11-XX
+Date: 2026-11-25
 
 Param 2.5.0 introduces `param.Model`, a `Parameterized` subclass that builds its parameters from plain type annotations, and a new `DataFrameLike` parameter that accepts pandas, Polars, PyArrow and any other dataframe supported by Narwhals. Reactive expressions (`rx`) get a large set of new capabilities for building and inspecting complex, asynchronous pipelines, including opt-in error propagation, input overrides, node-local metadata, graph traversal, explicit disposal and partial results across several async inputs, alongside many async bug fixes. `param.batch()` defers watcher notification across every object touched inside it. The release also speeds up the `Parameter` get/set hot paths, making `Number` reads about 2.4x faster and sets that trigger watchers about 2.2x faster. Python 3.10 is no longer supported.
 
-Many thanks to our new contributors @ghostiee-11, @binggao1230 and @syahra712, as well as to @Coderambling, @hoxbro and @philippjfr for their contributions to this release.
+Many thanks to our new contributors @ghostiee-11, @binggao1230, @syahra712 and @YashAnand69, as well as to @Coderambling, @hoxbro and @philippjfr for their contributions to this release.
 
 ### 🚀 Features
 
@@ -24,6 +24,7 @@ Many thanks to our new contributors @ghostiee-11, @binggao1230 and @syahra712, a
 - Add `.rx.distinct()` to skip propagation when a recompute leaves the value unchanged ([#1209](https://github.com/holoviz/param/pull/1209))
 - Add `param.reactive.lazy_default` to make `rx` expressions lazy unless `lazy=False` is passed ([#1244](https://github.com/holoviz/param/pull/1244))
 - Guard registered `rx` accessor names from reassignment and add a `memoize` opt-out ([#1194](https://github.com/holoviz/param/pull/1194))
+- Add `Comparator.register()` to add how two objects of a type are compared, ahead of the defaults ([#1252](https://github.com/holoviz/param/pull/1252))
 
 ### ⚡ Performance
 
@@ -54,7 +55,6 @@ Many thanks to our new contributors @ghostiee-11, @binggao1230 and @syahra712, a
 - Keep an async reference following its dependencies after one of its runs is superseded while still awaiting ([#1241](https://github.com/holoviz/param/pull/1241))
 - Skip an operation whose previous node, or a node it derives from, is still awaiting an async result instead of computing with the stale value ([#1243](https://github.com/holoviz/param/pull/1243), [#1247](https://github.com/holoviz/param/pull/1247))
 - Make lazy `rx` expressions call async and generator functions, answer `hasattr` and other attribute probes, and resolve inside callbacks ([#1245](https://github.com/holoviz/param/pull/1245))
-- Propagate through arbitrarily deep chains of references and watchers instead of raising `RecursionError` partway through, by switching to `param.batch()` ordering once the stack passes half the recursion limit ([#1253](https://github.com/holoviz/param/pull/1253))
 
 ### ⚠️ Deprecations
 
@@ -63,6 +63,7 @@ Many thanks to our new contributors @ghostiee-11, @binggao1230 and @syahra712, a
 ### 🔧 Compatibility
 
 - Drop support for Python 3.10 ([#1207](https://github.com/holoviz/param/pull/1207))
+- Compare `nan`, `NaT`, `timedelta`, `pd.Timedelta`, paths and UUIDs equal to an equal value, so setting a parameter to `nan` again, or to an equal path, no longer notifies `onlychanged` watchers ([#1252](https://github.com/holoviz/param/pull/1252))
 
 ### 📚 Documentation
 
@@ -71,6 +72,7 @@ Many thanks to our new contributors @ghostiee-11, @binggao1230 and @syahra712, a
 - Set `script_repr_suppress_defaults` to `False` in the serialization example ([#1159](https://github.com/holoviz/param/pull/1159))
 - Document what a parameter with an asynchronous reference holds while it is pending, how to check whether it is current and how to get partial results with `collect` ([#1249](https://github.com/holoviz/param/pull/1249))
 - Document that a parameter named like a `.param` method, e.g. `objects`, has to be looked up as `obj.param['objects']` ([#1242](https://github.com/holoviz/param/pull/1242))
+- Document that long chains of watchers or references can raise `RecursionError` and recommend `param.batch()` for deep dataflow graphs ([#1254](https://github.com/holoviz/param/pull/1254))
 
 ### 🧪 Tests & CI
 

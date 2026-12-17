@@ -1,0 +1,450 @@
+"""Thread-local watcher state and notification queues for batch transactions."""
+from __future__ import annotations
+
+import contextvars
+import heapq
+import sys
+import threading
+import typing as t
+
+from collections import OrderedDict
+from contextlib import contextmanager, ExitStack
+
+from . import parameterized as _pm
+
+if t.TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .parameterized import Event, Watcher
+
+
+@contextmanager
+def _batch_call_watchers(parameterized, enable=True, run=True):
+    """Manage batching of watcher calls with optional queueing and execution.
+
+    This internal version of `batch_call_watchers` allows control over whether
+    events are queued and whether accumulated watchers are executed upon exit.
+
+    Parameters
+    ----------
+    parameterized : object
+        The object whose watchers are being managed.
+    enable : bool, optional
+        If `True`, enable batching of events. Defaults to `True`.
+    run : bool, optional
+        If `True`, execute accumulated watchers on exit.
+        If `False`, they remain queued. Defaults to `True`.
+
+    Yields
+    ------
+    None:
+        This is a context manager that temporarily modifies watcher behavior.
+    """
+    state = _get_watch_state(parameterized) if enable else None
+    batch_watch = state.set_batch_watch(True) if state is not None else False
+    try:
+        yield
+    finally:
+        if state is not None:
+            state.set_batch_watch(batch_watch)
+        if run and _batch_queue(parameterized) is None:
+            parameterized.param._batch_call_watchers()
+
+
+class _WatchState:
+    """One object's notification queue and thread-local flags.
+
+    A `batch()` transaction owns a separate queue for each object it
+    touches. Only the thread-local states contribute to `_WatchStates.active`.
+    """
+
+    __slots__ = ('batch_watch', 'trigger', 'event_modes', 'events', 'watchers', 'states')
+
+    def __init__(self, states: _WatchStates | None = None):
+        self.batch_watch = False
+        self.trigger = False
+        self.event_modes: dict[str, str] | None = None
+        self.events: list[Event] = []
+        self.watchers: list[Watcher] = []
+        self.states = states
+
+    def set_batch_watch(self, value: bool) -> bool:
+        old = self.batch_watch
+        if old is not value:
+            self.batch_watch = value
+            if self.states is not None:
+                self.states.active += 1 if value else -1
+        return old
+
+    def set_trigger(self, value: bool) -> bool:
+        old = self.trigger
+        if old is not value:
+            self.trigger = value
+            if self.states is not None:
+                self.states.active += 1 if value else -1
+        return old
+
+    def clear_queue(self) -> None:
+        self.events, self.watchers = [], []
+
+    @property
+    def idle(self) -> bool:
+        return not (self.batch_watch or self.trigger or self.event_modes or self.events or self.watchers)
+
+
+class _WatchStates(dict):
+    """Index states by object id. Count active flags to skip lookups on ordinary writes."""
+
+    __slots__ = ('owner', 'active', 'depth')
+
+    def __init__(self, owner: int | None):
+        super().__init__()
+        self.owner = owner
+        self.active = 0
+        self.depth = 0
+
+
+# Reuse the mapping to avoid a ContextVar.set on every update. Threads
+# can inherit a context on free-threaded builds, so check the owner before
+# using its states. Tasks on the same thread can share this mapping.
+_watch_states: contextvars.ContextVar[_WatchStates] = contextvars.ContextVar(
+    'param_watch_states', default=_WatchStates(None)
+)
+
+_MAX_WATCH_STATES = 64
+
+
+def _local_watch_state(obj) -> _WatchState | None:
+    states = _watch_states.get()
+    if states and states.owner == threading.get_ident():
+        return states.get(id(obj))
+    return None
+
+
+def _get_watch_states() -> _WatchStates:
+    states = _watch_states.get()
+    ident = threading.get_ident()
+    if states.owner != ident:
+        states = _WatchStates(ident)
+        _watch_states.set(states)
+    return states
+
+
+def _get_watch_state(obj) -> _WatchState:
+    """Return ``obj``'s state in this thread, creating it if needed."""
+    states = _get_watch_states()
+    key = id(obj)
+    state = states.get(key)
+    if state is None:
+        # Idle states hold no object references and can be reused even
+        # if a new object gets the same id. Prune them in batches.
+        if len(states) >= _MAX_WATCH_STATES:
+            for k in [k for k, v in states.items() if v.idle]:
+                del states[k]
+        state = states[key] = _WatchState(states)
+    return state
+
+
+class _Batch:
+    """State for one `batch()` transaction: objects touched so far, in
+    touch order, and whether it has already been flushed (so a task
+    that outlives the block falls back to ordinary behavior instead of
+    queuing into a transaction that will never drain again), and the
+    thread that opened it: a thread started inside the block inherits
+    the context on builds where `sys.flags.thread_inherit_context` is
+    set (the default on free-threaded builds), but must not join the
+    transaction, which only the opening thread drains. While a
+    pass is flushing, ``recent`` also records each touch, so the pass can
+    fold what a watcher sets into watchers that have not run yet.
+    """
+
+    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure', 'fallback')
+
+    def __init__(self):
+        # Each touched object's queued events and watchers.
+        self.touched: dict[t.Any, _WatchState] = {}
+        self.closed = False
+        self.fallback = False
+        self.owner = threading.get_ident()
+        self.recent: list[t.Any] | None = None
+        # Compare redefined nodes with their pre-batch values before grouping
+        # their subscribers with ordinary writes. Structure listeners run last.
+        self.redefinitions: dict[int, Callable[[], None]] = {}
+        self.structure: OrderedDict[t.Any, Callable[[], None]] = OrderedDict()
+
+    @property
+    def active(self) -> bool:
+        return not self.closed and self.owner == threading.get_ident()
+
+
+# The transaction active in this context, or None. A ContextVar rather
+# than a module attribute so concurrent transactions on different
+# threads/tasks never share one; nested `batch()` calls reuse it.
+_param_batch: contextvars.ContextVar[_Batch | None] = contextvars.ContextVar(
+    'param_batch', default=None
+)
+
+
+def _should_batch_nested_watchers() -> bool:
+    current = _param_batch.get()
+    if current is not None and current.active:
+        return False
+    # Leave half the stack for the batch drain and the watchers' own work.
+    try:
+        sys._getframe(sys.getrecursionlimit() // 2)
+    except ValueError:
+        return False
+    return True
+
+
+def _dispatch_watchers(params: _pm.Parameters, calls, redefining: bool = False) -> None:
+    states = _get_watch_states()
+    # Avoid probing the stack for ordinary, shallow chains.
+    if states.depth >= 4 and _should_batch_nested_watchers():
+        # Batch the whole set of siblings so a queued watcher's side effects
+        # cannot flush before the other watchers of the same event run.
+        with _pm.batch():
+            current = _param_batch.get()
+            assert current is not None
+            current.fallback = True
+            params._run_watchers(calls, redefining)
+        return
+    states.depth += 1
+    try:
+        params._run_watchers(calls, redefining)
+    finally:
+        states.depth -= 1
+
+
+def _batch_queue(obj) -> _WatchState | None:
+    """Return the queue for this write, or None for immediate dispatch.
+
+    Register the object with an open transaction even if it is also
+    individually batched. During a flush, record each touch so the
+    current pass can fold it into watchers that have not yet run.
+    """
+    current = _param_batch.get()
+    if current is not None and current.active:
+        queue = current.touched.get(obj)
+        if queue is None:
+            queue = current.touched[obj] = _WatchState()
+            # Move pending writes before queuing the first new one so ordinary
+            # watchers and rx subscriptions coalesce across both batches.
+            local = _local_watch_state(obj)
+            if local is not None and local.events:
+                queue.events, queue.watchers = local.events, local.watchers
+                local.clear_queue()
+        if current.recent is not None:
+            current.recent.append(obj)
+        return queue
+    states = _watch_states.get()
+    if states.active and states.owner == threading.get_ident():
+        state = states.get(id(obj))
+        if state is not None and state.batch_watch:
+            return state
+    return None
+
+
+def _is_triggering(obj) -> bool:
+    """Return whether `Parameters.trigger` is active for this object."""
+    states = _watch_states.get()
+    if states.active and states.owner == threading.get_ident():
+        state = states.get(id(obj))
+        return state is not None and state.trigger
+    return False
+
+
+def _watcher_group_key(watcher: Watcher):
+    """Return a watcher's identity for coalescing across owners:
+    everything but `inst`/`cls`/`parameter_names`, which are expected
+    to differ per owner for what is otherwise one shared registration.
+    """
+    try:
+        hash(watcher.fn)
+    except TypeError:
+        fn_key = id(watcher.fn)
+    else:
+        fn_key = watcher.fn
+    return (fn_key, watcher.mode, watcher.onlychanged, watcher.what,
+            watcher.queued, watcher.precedence)
+
+
+class _WatcherGroup:
+    """One coalesced group inside `_flush_batch`: a watcher, the owners
+    merged into it, their combined events, and (outside 'args' mode)
+    the names contributed so far, to catch a keyword collision.
+    """
+
+    __slots__ = ('watcher', 'owners', 'events', 'names', 'index', 'merged')
+
+    def __init__(self, watcher: Watcher):
+        self.watcher = watcher
+        self.owners: dict[t.Any, None] = {}
+        self.events: list[Event] = []
+        # Event name -> the owner that contributed it.
+        self.names: dict[t.Any, t.Any] = {}
+        # (id(event.obj), name, what) -> position in `events`.
+        self.index: dict[tuple[int, str, str], int] = {}
+        # Positions in `events` that combine more than one set.
+        self.merged: set[int] = set()
+
+
+def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
+    """
+    Order a watcher runs in within a `batch()` pass: lowest precedence
+    first, except that the ``_sync_refs`` relays keeping references in
+    step come before every other watcher. Outside a batch a relay runs
+    at write time, before the user's watchers; inside a pass it also runs
+    before internal watchers with a precedence below its own.
+    """
+    return (not watcher._is_ref_relay, watcher.precedence)
+
+
+class _BatchPass:
+    """
+    One pass of a `batch()` drain: the watcher groups of the objects it
+    flushes, run lowest precedence first.
+
+    The ``_sync_refs`` relays keeping references in step run first (see
+    `_flush_rank`). A watcher running in the pass may set parameters on
+    an object of the same pass, a relay in particular. Those events are folded into that object's groups that
+    have not run yet, so its watchers are dispatched once with every
+    change rather than once now and again in the next pass. A change only
+    a watcher that already ran (or one of lower precedence than the
+    running group) listens to is left queued for the next pass.
+
+    A folded event keeps the ``old`` value from before the block, so a
+    watcher sees the whole change. If the parameter ends up back at that
+    value, the event is dropped for ``onlychanged`` watchers, which are
+    not called at all when nothing else they watch changed.
+    """
+
+    def __init__(self, objects):
+        self.objects = dict.fromkeys(objects)
+        self.groups: dict[t.Any, _WatcherGroup] = {}
+        self.heap: list[tuple[t.Any, int, t.Any]] = []
+        self.ran: set[t.Any] = set()
+
+    def gather(self, obj, queue: _WatchState, level=None) -> bool:
+        """
+        Move ``obj``'s queued events into groups that have not run yet,
+        returning whether any were left queued for the next pass. ``level``
+        is the rank of the running group, if any.
+        """
+        if not queue.events:
+            return False
+        self_ = obj.param
+        event_dict = {(event.name, event.what): event for event in queue.events}
+        watchers = queue.watchers
+        queue.clear_queue()
+        kept = []
+        for watcher in watchers:
+            events = [
+                self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
+                for name in watcher.parameter_names
+                if (name, watcher.what) in event_dict
+            ]
+            if not events:
+                continue
+            key = _watcher_group_key(watcher)
+            group = self.groups.get(key)
+            if group is not None and watcher.mode != 'args':
+                # A same-named kwarg would silently overwrite another
+                # owner's; keep this owner's call separate instead.
+                if any(group.names.get(event.name, obj) is not obj for event in events):
+                    key = (key, id(obj))
+                    group = self.groups.get(key)
+            if key in self.ran or (level is not None and _flush_rank(watcher) < level):
+                kept.append(watcher)
+                continue
+            if group is None:
+                group = self.groups[key] = _WatcherGroup(watcher)
+                heapq.heappush(self.heap, (_flush_rank(watcher), len(self.groups), key))
+            group.owners[obj] = None
+            for event in events:
+                self._merge(group, obj, event)
+        if kept:
+            # Only the last event per parameter, as `event_dict` already
+            # resolves them, so repeated sets do not grow the queue.
+            queue.events, queue.watchers = list(event_dict.values()), kept
+        return bool(kept)
+
+    @staticmethod
+    def _merge(group: _WatcherGroup, obj, event: Event) -> None:
+        """Add ``event``, replacing an earlier event of ``obj`` on the same
+        parameter while keeping its old value.
+        """
+        key = (id(event.obj), event.name, event.what)
+        i = group.index.get(key)
+        if i is not None:
+            group.events[i] = event._replace(old=group.events[i].old)
+            group.merged.add(i)
+            return
+        group.index[key] = len(group.events)
+        group.events.append(event)
+        if group.watcher.mode != 'args':
+            group.names[event.name] = obj
+
+    def run(self, current: _Batch | None) -> None:
+        errors = []
+        if current is not None:
+            current.recent = []
+        try:
+            while self.heap:
+                level, _, key = heapq.heappop(self.heap)
+                group = self.groups[key]
+                self.ran.add(key)
+                owners = list(group.owners)
+                try:
+                    events = group.events
+                    if group.merged and group.watcher.onlychanged:
+                        events = [
+                            event for i, event in enumerate(events)
+                            if i not in group.merged or _pm.Parameters._changed(event)
+                        ]
+                    with ExitStack() as stack:
+                        for owner in owners:
+                            stack.enter_context(_batch_call_watchers(owner, enable=group.watcher.queued, run=False))
+                        if events:
+                            owners[0].param._execute_watcher(group.watcher, events)
+                except Exception as e:
+                    errors.append(e)
+                if current is None or not current.recent:
+                    continue
+                touched, current.recent = current.recent, []
+                if current.fallback and group.watcher.queued:
+                    # Keep queued side effects in the next pass even if their
+                    # precedence would put them ahead of a sibling in this one.
+                    continue
+                if not level[0]:
+                    # A relay's set reaches followers not written in the
+                    # block; pull them into this pass so their watchers see it.
+                    self.objects.update(dict.fromkeys(touched))
+                for obj in dict.fromkeys(touched):
+                    if obj in self.objects and not self.gather(obj, current.touched[obj], level):
+                        current.touched.pop(obj, None)
+        finally:
+            if current is not None:
+                current.recent = None
+        if errors:
+            # Clear the list on the way out: the raised exception's traceback
+            # holds this frame, so a list still referencing it would form a
+            # cycle keeping the frame and the event values alive until the
+            # cyclic garbage collector runs.
+            try:
+                raise errors[0]
+            finally:
+                errors.clear()
+
+
+def _flush_batch(objects):
+    """Execute every watcher queued on ``objects``, coalescing the same
+    callback registered on more than one of them into a single call.
+    Every object's events are gathered before any watcher runs, so one
+    raising does not stop the rest; the first exception is re-raised
+    once every group has been attempted. See `_BatchPass`.
+    """
+    flush = _BatchPass(objects)
+    for obj, queue in objects.items():
+        flush.gather(obj, queue)
+    flush.run(_param_batch.get())

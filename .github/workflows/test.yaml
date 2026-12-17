@@ -16,12 +16,6 @@ on:
           - default
           - full
           - downstream
-      cache:
-        description: "Use cache"
-        type: boolean
-        default: true
-  schedule:
-    - cron: "0 13 * * SUN"
 
 permissions: {}
 
@@ -40,13 +34,15 @@ env:
 
 jobs:
   pre_commit:
-    name: Run pre-commit
+    name: pre-commit
     runs-on: "ubuntu-latest"
     steps:
-      - uses: holoviz-dev/holoviz_tasks/pre-commit@feab0228afeb2e7dd99782598a16c8bca4911c5a # v1.0.3
+      - uses: holoviz-dev/holoviz_tasks/pre-commit@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
+        env:
+          SKIP: pixi
 
   setup:
-    name: Setup workflow
+    name: setup:test
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ env.MATRIX }}
@@ -57,7 +53,7 @@ jobs:
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == 'workflow_dispatch' ]]; then
             OPTION=${GITHUB_EVENT_INPUTS_TARGET}
-          elif [[ "${GITHUB_EVENT_NAME}" == 'schedule' ]]; then
+          elif [[ "${GITHUB_EVENT_NAME}" == 'pull_request' && "${GITHUB_HEAD_REF}" == 'renovate/lock-file-maintenance-pixi-lock' ]]; then
             OPTION="full"
           elif [[ "${GITHUB_EVENT_NAME}" == 'push' && "${GITHUB_REF_TYPE}" == 'tag' ]]; then
             OPTION="full"
@@ -70,7 +66,7 @@ jobs:
         run: |
           MATRIX=$(jq -nsc '{
               "os": ["ubuntu-latest", "macos-latest", "windows-latest"],
-              "environment": ["test-311", "test-314"]
+              "environment": ["test-311", "test-315"]
           }')
           echo "MATRIX=$MATRIX" >> $GITHUB_ENV
       - name: Set test matrix with 'full' option
@@ -78,7 +74,7 @@ jobs:
         run: |
           MATRIX=$(jq -nsc '{
               "os": ["ubuntu-latest", "macos-latest", "windows-latest"],
-              "environment": ["test-311", "test-312", "test-313", "test-314"]
+              "environment": ["test-311", "test-312", "test-313", "test-314", "test-315"]
           }')
           echo "MATRIX=$MATRIX" >> $GITHUB_ENV
       - name: Set test matrix with 'downstream' option
@@ -90,18 +86,19 @@ jobs:
           }')
           echo "MATRIX=$MATRIX" >> $GITHUB_ENV
 
-  pixi_lock:
-    name: Pixi lock
+  pixi_lock_diff:
+    name: pixi-diff
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
     steps:
-      - uses: holoviz-dev/holoviz_tasks/pixi-lock@feab0228afeb2e7dd99782598a16c8bca4911c5a # v1.0.3
-        with:
-          cache: ${{ github.event.inputs.cache == 'true' || github.event.inputs.cache == '' }}
+      - uses: holoviz-dev/holoviz_tasks/pixi-diff@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
 
   unit_test_suite:
     name: unit:${{ matrix.environment }}:${{ matrix.os }}
-    needs: [pre_commit, setup, pixi_lock]
+    needs: [pre_commit, setup]
     runs-on: ${{ matrix.os }}
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
@@ -109,7 +106,7 @@ jobs:
     env:
       ENV: ${{ matrix.environment }}
     steps:
-      - uses: holoviz-dev/holoviz_tasks/pixi-install@feab0228afeb2e7dd99782598a16c8bca4911c5a # v1.0.3
+      - uses: holoviz-dev/holoviz_tasks/pixi-install@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
         with:
           environments: ${{ matrix.environment }}
       - name: Test Unit
@@ -118,24 +115,25 @@ jobs:
       - name: Test Examples
         run: |
           pixi run -e "${ENV}" test-example
-      - uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
   core_test_suite:
     name: core:${{ matrix.environment }}:${{ matrix.os }}
-    needs: [pre_commit, pixi_lock]
+    needs: [pre_commit]
     runs-on: ${{ matrix.os }}
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
         os: ["ubuntu-latest"]
-        environment: ["test-core", "test-314t", "test-315"]
+        environment: ["test-core", "test-314t"]
     timeout-minutes: 30
     env:
       ENV: ${{ matrix.environment }}
     steps:
-      - uses: holoviz-dev/holoviz_tasks/pixi-install@feab0228afeb2e7dd99782598a16c8bca4911c5a # v1.0.3
+      - uses: holoviz-dev/holoviz_tasks/pixi-install@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
         with:
           environments: ${{ matrix.environment }}
       - name: Test Unit
@@ -144,11 +142,11 @@ jobs:
 
   type_suite:
     name: type:ubuntu-latest
-    needs: [pre_commit, pixi_lock]
+    needs: [pre_commit]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: holoviz-dev/holoviz_tasks/pixi-install@feab0228afeb2e7dd99782598a16c8bca4911c5a # v1.0.3
+      - uses: holoviz-dev/holoviz_tasks/pixi-install@17107a157b32cc1bd2a09c71fbdbc74603efdb40 # v1.0.15
         with:
           environments: type
       - parallel:
@@ -180,11 +178,11 @@ jobs:
           persist-credentials: false
       - name: Fetch
         run: git fetch --prune --tags -f
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Create virtual environment
         run: uv venv --python ${{ matrix.python-version }}
       - name: Install project dependencies

@@ -2608,10 +2608,14 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         private = obj._param__private
         states = _context_value(_syncing_params)
         syncing = states.get(id(private)) if states else None
-        # Consume the token before calling user code. A reentrant assignment
-        # from a validator or watcher is a new write, not part of this relay.
-        token = syncing.pop(name, Undefined) if syncing else Undefined
-        if token is Undefined:
+        token = syncing.get(name, Undefined) if syncing else Undefined
+        if syncing and token is not Undefined and token is not None:
+            # Only the relay delivers an already resolved value. Keep the name
+            # visible to watchers, which may adjust it or assign a new reference.
+            syncing[name] = None
+            if private.ref_generations.get(name) != token:
+                return
+        else:
             deps = resolve_ref(value, self.nested_refs, flat=False)
             is_async = _is_async_fn(value)
             if deps or is_async:
@@ -3418,7 +3422,8 @@ class Parameters:
         val = Undefined
         try:
             self_._rewatch_refs(name, deps, pending)
-            while True:
+            # A bound function may write to its own inputs on every call.
+            for _ in range(3):
                 pending.dirty = False
                 try:
                     val = resolve_value(ref, pobj.nested_refs)
@@ -3442,6 +3447,9 @@ class Parameters:
                         break
                 if inspect.iscoroutine(val):
                     val.close()
+                    val = Undefined
+            else:
+                raise RuntimeError(f"Cannot bind parameter {name!r}: its dependencies kept changing")
         finally:
             if not committed:
                 with lock:
@@ -3493,6 +3501,9 @@ class Parameters:
 
             updates[pname] = new_val
 
+        # A watcher writing a skipped or scheduled name should unbind it.
+        if len(updates) != len(generations):
+            generations = {name: generations[name] for name in updates}
         try:
             with edit_constant(self_.self):
                 with _syncing(self_.self, generations):

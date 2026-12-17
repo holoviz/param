@@ -844,6 +844,21 @@ def test_inflight_ref_does_not_overwrite_newer_write(replacement):
     assert target.string == {'manual': 'new', 'other_ref': 'second', 'newer_value': 'first'}[replacement]
 
 
+def test_stale_relay_result_cannot_install_a_reference():
+    source, other, target = Parameters(), Parameters(), Parameters()
+
+    def compute(value):
+        if value == 'change':
+            target.string = 'manual'
+            return other.param.string
+        return value
+
+    target.string = bind(compute, source.param.string)
+    source.string = 'change'
+    other.string = 'stale'
+    assert target.string == 'manual'
+
+
 @pytest.mark.parametrize('rebind', [True, False])
 def test_ref_assignment_during_validation(rebind):
     started, resume = threading.Event(), threading.Event()
@@ -879,33 +894,58 @@ def test_ref_assignment_during_validation(rebind):
     assert target.string == ('second' if rebind else 'first')
 
 
-def test_rewiring_preserves_unrelated_reference(monkeypatch):
+def test_rewiring_preserves_unrelated_reference():
+    """Both sources can change while the new binding resolves its first value."""
     source = Parameters()
-    token = object()
+    target = Parameters(string=source.param.string)
     ready, resume = threading.Event(), threading.Event()
 
-    def transform(value):
-        if value is not token:
-            return value
-        if threading.current_thread() is not threading.main_thread():
+    def slow(value):
+        if not value:
             ready.set()
             assert resume.wait(5)
-        return source.param.string
+        return value
 
-    transforms = param.parameterized._reference_transforms
-    monkeypatch.setattr(param.parameterized, '_reference_transforms', [*transforms, transform])
-    target = Parameters(string=token)
     with ThreadPoolExecutor(1) as pool:
-        task = pool.submit(setattr, target, 'dictionary', source.param.dictionary)
-        # A rewire that leaves the string alone completes without calling transform.
-        task.add_done_callback(lambda _: ready.set())
+        task = pool.submit(setattr, target, 'dictionary', bind(slow, source.param.dictionary))
         try:
             assert ready.wait(5)
             source.string = 'changed'
+            source.dictionary = {'x': 1}
+            assert target.string == 'changed'
         finally:
             resume.set()
         task.result(timeout=5)
+    assert target.dictionary == {'x': 1}
+
+
+def test_ref_assignment_bounds_retries():
+    """A function writing its own input must not keep the assignment spinning."""
+    source, other = Parameters(), Parameters()
+    target = Parameters(string=other.param.string)
+
+    def append(value):
+        if len(value) < 20:
+            source.string = value + '!'
+        return value
+
+    with pytest.raises(RuntimeError, match='dependencies kept changing'):
+        target.string = bind(append, source.param.string)
+    assert source.string == 'string!!!'
+    assert not source.param.watchers.get('string', {}).get('value')
+    other.string = 'changed'
     assert target.string == 'changed'
+
+
+def test_constant_rejects_ref_without_subscribing():
+    """A reference cannot replace a constant even if their current values match."""
+    source, target = Parameters(), Parameters()
+    target.param.string.constant = True
+    with pytest.raises(TypeError, match='Constant parameter'):
+        target.string = source.param.string
+    source.string = 'changed'
+    assert target.string == 'string'
+    assert not source.param.watchers.get('string', {}).get('value')
 
 
 def test_rejected_ref_assignment_preserves_binding():
@@ -931,6 +971,78 @@ def test_batched_mixed_ref_evaluates_once():
         source.string = 'changed'
     assert calls == [('string', 'string!'), ('changed', 'changed!')]
     assert target.string == '2'
+
+
+def test_syncing_visible_to_watcher():
+    """Panel watchers identify frontend updates by the names being synced."""
+    target = Parameters()
+    seen = []
+    target.param.watch(lambda e: seen.append(target._param__private.syncing), 'string')
+    with _syncing(target, ['string']):
+        target.string = 'changed'
+    assert seen == [{'string'}]
+    assert not target._param__private.syncing
+
+
+def test_watcher_adjusting_synced_value_preserves_binding():
+    source = Parameters()
+    target = Parameters(string=source.param.string)
+
+    def trim(event):
+        target.string = event.new.strip()
+
+    target.param.watch(trim, 'string')
+    source.string = ' padded '
+    assert target.string == 'padded'
+    source.string = 'next'
+    assert target.string == 'next'
+
+
+def test_watcher_can_replace_synced_reference():
+    source, other = Parameters(), Parameters()
+    target = Parameters(string=source.param.string)
+
+    def rebind(event):
+        if event.new == 'switch':
+            target.string = other.param.string
+
+    target.param.watch(rebind, 'string')
+    source.string = 'switch'
+    source.string = 'old'
+    other.string = 'new'
+    assert target.string == 'new'
+
+
+@pytest.mark.parametrize('mode', ['skip', 'async'])
+async def test_watcher_write_unbinds_unwritten_ref(mode, monkeypatch):
+    """A skipped or queued result isn't part of the current synchronous update."""
+    queued = []
+    monkeypatch.setattr(param.parameterized, 'async_executor', queued.append)
+
+    def skip(value):
+        if value == 'skip':
+            raise Skip()
+        return value
+
+    async def echo(value):
+        return value
+
+    source = Parameters()
+    target = Parameters(
+        string=bind(skip if mode == 'skip' else echo, source.param.string),
+        string_list=[source.param.string],
+    )
+
+    def override(event):
+        if event.new == ['skip']:
+            target.string = 'manual'
+
+    target.param.watch(override, 'string_list')
+    source.string = 'skip'
+    source.string = 'next'
+    for run in queued:
+        await run()
+    assert target.string == 'manual'
 
 
 def test_syncing_does_not_leak_to_other_thread():

@@ -1598,7 +1598,7 @@ class _RxWatcher(Watcher):
 
     def remove(self) -> None:
         # Subscriber cleanup can itself unwatch, so never take the
-        # subscriber lock while holding the watcher swap lock.
+        # subscriber lock while holding the watcher lock.
         pending = getattr(_thread_state, 'watcher_swaps', None)
         if pending is not None:
             pending.append(partial(self.inst._update_subscribers, self, False))
@@ -2393,7 +2393,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 "An event cannot be triggered for an unbound parameter."
             )
         event = Event(what=attribute, name=self.name, obj=None, cls=self.owner, old=old, new=new, type=None)
-        self.owner.param._dispatch_event(self.watchers[attribute], event)
+        # Value dispatch snapshots with sorted(); metadata keeps registration order.
+        self.owner.param._dispatch_event(self.watchers[attribute].copy(), event)
         if _batch_queue(self.owner) is None:
             self.owner.param._batch_call_watchers()
 
@@ -4943,8 +4944,8 @@ class Parameters:
                 'Parameterized instance constructor before trying to set up a watcher.',
             )
 
-        # An rx finalizer can unwatch while this thread holds the swap lock.
-        # Apply its change after the swap rather than reentering the lock.
+        # An rx finalizer can unwatch while this thread holds the watcher lock.
+        # Defer its change rather than reentering the lock.
         pending = getattr(_thread_state, 'watcher_swaps', None)
         if pending is not None:
             pending.append(partial(self_._register_watcher, action, watcher, what))
@@ -4965,34 +4966,34 @@ class Parameters:
             else:
                 param_watchers = self_[parameter_name].watchers
 
-            # Comparing watchers can run user code. Build the replacement
-            # outside the lock and retry if another writer got there first.
+            # Teardown in registration order needs no lookup or snapshot.
+            index, target = 0, watcher
             while True:
-                old = param_watchers.get(what, ())
-                if action == 'append':
-                    watchers = [*old, watcher]
-                else:
-                    # Matches by value (Watcher is a namedtuple), which is
-                    # what lets unwatch keep working on a Watcher rebuilt
-                    # with the same fields, e.g. by Parameterized.__setstate__
-                    # after a copy or unpickle. Missing is a no-op.
-                    try:
-                        index = old.index(watcher)
-                    except ValueError:
-                        break
-                    watchers = [*old[:index], *old[index + 1:]]
+                snapshot = None
                 pending = _thread_state.watcher_swaps = []
                 try:
                     with _watcher_lock:
-                        swapped = param_watchers.get(what, ()) is old
-                        if swapped:
-                            param_watchers[what] = watchers
+                        if action == 'append':
+                            param_watchers.setdefault(what, []).append(watcher)
+                        elif watchers := param_watchers.get(what):
+                            if index < len(watchers) and watchers[index] is target:
+                                del watchers[index]
+                            else:
+                                snapshot = watchers.copy()
                 finally:
                     del _thread_state.watcher_swaps
                 for callback in pending:
                     callback()
-                if swapped:
+                if snapshot is None:
                     break
+
+                # Match the first equal watcher, including copies. Equality can
+                # run user code, so recheck the match by identity under the lock.
+                try:
+                    index = snapshot.index(watcher)
+                except ValueError:
+                    break
+                target = snapshot[index]
 
     def watch(
         self_,

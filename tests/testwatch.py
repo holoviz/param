@@ -2067,6 +2067,44 @@ class TestBatch:
             gc.enable()
 
 
+@pytest.mark.parametrize(('on_class', 'what'), [(False, 'value'), (False, 'precedence'), (True, 'value')])
+def test_bulk_watch_and_unwatch_keep_a_live_list(on_class, what):
+    """Replacing the list per operation copies a quadratic number of entries."""
+    class P(param.Parameterized):
+        x = param.Number()
+
+    params = P.param if on_class else P().param
+    first = params.watch(int, 'x', what=what)
+    registry = params.x.watchers if on_class or what != 'value' else params.watchers['x']
+    live = registry[what]
+    watchers = [first] + [params.watch(int, 'x', what=what) for _ in range(99)]
+    assert live == watchers
+    for watcher in watchers:
+        assert live[0] is watcher
+        params.unwatch(watcher)
+    assert live == []
+
+
+def test_unwatch_rechecks_position_after_reentrant_equality():
+    """A callback comparison can remove a watcher ahead of the match."""
+    class Callback:
+        def __call__(self, event):
+            pass
+
+        def __eq__(self, other):
+            assert not param.parameterized._watcher_lock.locked()
+            first.remove()
+            return False
+
+    obj = SimpleWatchExample()
+    first = obj.param.watch(Callback(), 'a')
+    match = obj.param.watch(int, 'a')
+    last = obj.param.watch(str, 'a')
+    live = obj.param.watchers['a']['value']
+    match.remove()
+    assert live == [last]
+
+
 def _run_concurrently(fn, n_threads=8):
     barrier = threading.Barrier(n_threads)
     errors = []
@@ -2178,6 +2216,42 @@ class TestConcurrentWatcherRegistration:
         assert _run_concurrently(register, 2) == []
         p.param.x.precedence = 1
         assert sorted(calls) == [0, 1]
+
+    @pytest.mark.parametrize('what', ['value', 'precedence'])
+    def test_watch_during_dispatch_starts_with_next_event(self, what, monkeypatch):
+        """Pause the first comparison while another thread registers a watcher."""
+        class P(param.Parameterized):
+            x = param.Number(0)
+
+        p = P()
+        calls = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def changed(event):
+            if event.new == 1:
+                barrier.wait()
+                barrier.wait()
+            return True
+
+        def write(value):
+            if what == 'value':
+                p.x = value
+            else:
+                p.param.x.precedence = value
+
+        def run(i):
+            if i == 0:
+                write(1)
+            else:
+                barrier.wait()
+                p.param.watch(lambda e: calls.append(('late', e.new)), 'x', what=what)
+                barrier.wait()
+
+        monkeypatch.setattr(param.parameterized.Parameters, '_changed', staticmethod(changed))
+        p.param.watch(lambda e: calls.append(('first', e.new)), 'x', what=what)
+        assert _run_concurrently(run, 2) == []
+        write(2)
+        assert calls == [('first', 1), ('first', 2), ('late', 2)]
 
     def test_unwatch_during_comparison_does_not_skip_the_next(self, monkeypatch):
         class P(param.Parameterized):

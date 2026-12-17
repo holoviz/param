@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import typing as t
 
-from collections.abc import Mapping, ValuesView
+from collections.abc import ItemsView, Mapping, ValuesView
 from itertools import count
 
 from . import parameterized as _pm
@@ -43,9 +43,16 @@ def _bump_ref_epoch() -> None:
     _ref_epoch[0] = next(_ref_counter)
 
 
-class _RefValues(ValuesView):
-    """Resolve once per iteration, even if a node is redefined mid-iteration."""
+# Resolve once per iterator so a redefinition cannot invalidate its keys.
+class _RefItems(ItemsView):
+    __slots__ = ()
+    _mapping: _FlatRefs
 
+    def __iter__(self):
+        return iter(self._mapping._flat().items())
+
+
+class _RefValues(ValuesView):
     __slots__ = ()
     _mapping: _FlatRefs
 
@@ -125,6 +132,9 @@ class _FlatRefs(Mapping[str, 'Parameter']):
         if cache is not None and cache[0] is None:
             return cache[1][key]
         return self._flat()[key]
+
+    def items(self):
+        return _RefItems(self)
 
     def values(self):
         cache = self._cache

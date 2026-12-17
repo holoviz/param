@@ -245,7 +245,12 @@ def test_bind_method_dependency_view_follows_subobject():
     kw = info['kw']
     snapshot = dict(kw)
     assert snapshot == {'__arg0_arg0': p.param.integer}
+    nested = bind(abs, bound)._dinfo['kw']
+    fixed = bind(abs, bind(abs, p.param.integer))._dinfo['kw']
+    assert list(nested.values()) == list(fixed.values()) == [p.param.integer]
     parent.sub = Parameters(integer=3)
+    assert list(nested.values()) == [parent.sub.param.integer]
+    assert list(fixed.values()) == [p.param.integer]
     assert bound() == 30
     assert resolve_ref(bound) == [parent.sub.param.integer]
     assert kw['__arg0_arg0'] is parent.sub.param.integer

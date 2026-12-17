@@ -95,6 +95,20 @@ def test_dependency_values_across_redefine(p, kind):
     assert p.param.a not in values
 
 
+def test_dependency_items_across_redefine(p):
+    """A nested binding's items iterator keeps the keys and values it started with."""
+    expr = p.param.a.rx() + p.param.b
+    kw = bind(abs, bind(abs, expr))._dinfo['kw']
+    items = kw.items()
+    before = list(items)
+    it = iter(items)
+    assert next(it) == before[0]
+    expr.rx.redefine(p.param.b.rx())
+    assert list(it) == before[1:]
+    assert dict(items) == dict(kw)
+    assert list(dict(items).values()) == resolve_ref(expr)
+
+
 def test_dependencies_method(p):
     assert (rx(p.total) * 2).rx.dependencies == (p.param.a, p.param.b)
 

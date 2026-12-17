@@ -15,6 +15,10 @@ Use `param.parameterized.watch_ref(ref, callback)` to receive source events with
 
 ### When watchers run
 
+If `expr` is an `rx` expression or a function returned by `param.bind`, `@param.depends(x=expr, watch=True)` now calls the decorated function when an input to `expr` changes. If you added `.rx.watch()` or `param.bind(..., watch=True)` to call the same function in Param 2.5, remove the extra watcher to avoid running it twice.
+
+This applies to standalone functions. On methods, passing a bound function by keyword can raise a `TypeError` about a missing `self` when an input changes.
+
 A write now marks downstream expressions stale immediately. Outside a batch, watchers on the source parameter and subscribers to its expressions run in order of `precedence` (lowest first), then in registration order for equal precedence.
 
 Inside `param.batch()`, reading `.rx.value` reflects writes so far, but notifications wait until the block exits. Param first updates parameters that follow references (`allow_refs=True`), then runs the other watchers in order of `precedence`.
@@ -35,7 +39,7 @@ Parameter values and watcher registrations are still shared. Use a lock if a seq
 
 ### Defining custom parameters
 
-If your `Parameter` subclass uses `object.__setattr__(self, 'step', step)` in its constructor, use `self.step = step` instead. When `step` is `param.Undefined`, ordinary assignment clears the slot so an unbound parameter reads its default from `_slot_defaults`. With `object.__setattr__`, reading the slot now gives `param.Undefined` even if the default is `None`, as it is for `Number.step`. Both forms still allow inheritance when the parameter is bound to a class.
+If your `Parameter` subclass uses `object.__setattr__(self, 'step', step)` in its constructor, use `self.step = step` instead. When `step` is `param.Undefined`, ordinary assignment clears the slot so an unbound parameter reads its default from `_slot_defaults`. With `object.__setattr__`, the slot now reads `param.Undefined` instead of its default (for example, `None` for `Number.step`) until the parameter is bound to a class. Both forms still allow the parameter to inherit the slot value.
 
 ## Version 2.0
 

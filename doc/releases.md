@@ -4,9 +4,10 @@
 
 Date: TODO
 
-<!-- TODO: Add the release date and check these branches for merged PRs before tagging:
-fix/ref-sync-stale-writes, fix/batch-watcher-old-values,
-fix/release-behaviour-regressions, fix/registration-quadratic. -->
+<!-- TODO: Before tagging, set the release date and add any merged fixes from
+fix/ref-sync-stale-writes (#1302), fix/registration-quadratic (#1304),
+fix/batch-watcher-old-values (#1305) and fix/release-behaviour-regressions.
+If fix-depends-ref-watch (#1289) merges, update the method caveat here and in the upgrade guide. -->
 
 Param 2.6.0 lets you change what a reactive expression computes without rebuilding the expressions and callbacks that use it. Use `.rx.dependencies` to see which parameters drive the expression and `.rx.on_redefine()` to find out when the definition changes. Large reactive graphs need fewer watchers, and reading a long chain of expressions now takes time proportional to its length. This release also changes [when watchers run and which updates a thread can defer](upgrade_guide.md#version-2-6).
 
@@ -26,8 +27,9 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 
 ### 🐛 Bug Fixes
 
-- Defer calling a lazy `param.bind` function until its value is needed, even when building several expressions from it ([#1272](https://github.com/holoviz/param/pull/1272))
-- Make `@param.depends(..., watch=True)` respond to changes in reactive expressions and in bound functions passed as keyword arguments ([#1281](https://github.com/holoviz/param/pull/1281))
+- When `param.reactive.lazy_default` is `True`, defer calling `f` in `param.bind(f, x).rx()` until the expression's value is read ([#1272](https://github.com/holoviz/param/pull/1272))
+- Make standalone functions decorated with `@param.depends(..., watch=True)` respond to changes in `rx` expressions and in bound functions passed by keyword. On methods, a bound function passed by keyword can raise a `TypeError` when its input changes ([#1281](https://github.com/holoviz/param/pull/1281))
+- Make `.rx.dispose(cascade=False)` detach the expression from its inputs so you can dispose of them later ([#1295](https://github.com/holoviz/param/pull/1295))
 - Keep dependency lookups current when a subobject is replaced, and pass the resolved values of expressions to functions decorated with `@param.depends` ([#1293](https://github.com/holoviz/param/pull/1293))
 - Keep concurrent watcher registrations and reference changes from dropping subscriptions ([#1268](https://github.com/holoviz/param/pull/1268))
 - Prevent concurrent changes to class defaults from skipping a `default_factory`, and give threads looking up `obj.param.x` the same `Parameter` instance ([#1267](https://github.com/holoviz/param/pull/1267))
@@ -37,7 +39,7 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 
 ### 🔧 Compatibility
 
-- Update references before running other watchers at the end of `param.batch()`. A write from one watcher can now reach a pending watcher in the same call as the original changes ([#1277](https://github.com/holoviz/param/pull/1277), [#1301](https://github.com/holoviz/param/pull/1301))
+- When a `param.batch()` block exits, Param now updates parameters that follow references (`allow_refs=True`) before running other watchers. A write from one watcher can reach a pending watcher in the same call as the original changes ([#1277](https://github.com/holoviz/param/pull/1277), [#1301](https://github.com/holoviz/param/pull/1301))
 - Keep batching, discarded events, triggers, reference synchronization and shared defaults local to the thread that entered the context ([#1269](https://github.com/holoviz/param/pull/1269), [#1270](https://github.com/holoviz/param/pull/1270), [#1271](https://github.com/holoviz/param/pull/1271))
 - Limit `param.edit_constant(obj)` to `obj` in the thread and asyncio task that entered the block. It no longer changes `constant` metadata or notifies watchers of that metadata ([#1266](https://github.com/holoviz/param/pull/1266))
 - Use ordinary assignment for custom `Parameter` slots. Writing `param.Undefined` with `object.__setattr__` now leaves it visible until the parameter is bound to a class ([#1287](https://github.com/holoviz/param/pull/1287))

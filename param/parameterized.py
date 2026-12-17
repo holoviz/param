@@ -108,6 +108,7 @@ from ._watcher import (
 )
 
 _IS_PYPY = sys.implementation.name == "pypy"
+_EMPTY_SLOT = object()
 
 CRITICAL = 50
 ERROR = 40
@@ -1698,8 +1699,9 @@ class ParameterMetaclass(type):
             all_slots.update(dict.fromkeys(classdict['__slots__']))
 
         classdict['_all_slots_'] = list(all_slots)
+        # Exclude bookkeeping slots that can be absent during construction.
+        classdict['_default_slots_'] = all_slots.keys() - {'name', 'owner', 'objtype', 'watchers'}
 
-        # No special handling for a __dict__ slot; should there be?
         return type.__new__(mcs, classname, bases, classdict)
 
     def __getattribute__(mcs, name: str) -> t.Any:
@@ -1718,7 +1720,8 @@ _PARAMETER_CACHE_ATTRS = ('instantiate', 'constant', 'default_factory')
 def _raw_slot(param: Parameter, slot: str, default: t.Any = Undefined) -> t.Any:
     """Read a slot without resolving an unbound Parameter's default."""
     try:
-        return object.__getattribute__(param, slot)
+        value = object.__getattribute__(param, param._raw_slots.get(slot, slot))
+        return default if value is _EMPTY_SLOT else value
     except AttributeError:
         return default
 
@@ -1938,6 +1941,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
     # set.
 
     _serializers = {'json': serializer.JSONSerialization}
+    _raw_slots: dict[str, str] = {}
 
     _slot_defaults: dict[str, t.Any] = dict(
         default=None, precedence=None, doc=None, _label=None, instantiate=False,
@@ -2431,17 +2435,18 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             private.init_cache = _InitCache()
 
     def __getattr__(self, key: str) -> t.Any:
-        # Binding sets name, owner and Composite.objtype. Like watchers,
-        # these slots have no default and may be absent during construction.
-        if (key in ('name', 'owner', 'objtype', 'watchers') or key not in self._all_slots_
-                or getattr(self, 'name', None) is not None):
+        if key not in self._default_slots_ or getattr(self, 'name', None) is not None:
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {key!r}")
-        if key not in self._slot_defaults:
+        return self._slot_default(key)
+
+    def _slot_default(self, key: str) -> t.Any:
+        try:
+            default = self._slot_defaults[key]
+        except KeyError as e:
             raise KeyError(
                 f'Slot {key!r} on unbound parameter {self.__class__.__name__!r} '
                 'has no default value defined in `_slot_defaults`'
-            )
-        default = self._slot_defaults[key]
+            ) from e
         if key != 'default_factory' and callable(default):
             return default(self)
         return default

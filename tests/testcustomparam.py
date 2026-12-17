@@ -121,6 +121,35 @@ def test_bound_parameter_reads_bypass_python_getattribute():
     assert param.Number.__getattribute__ is object.__getattribute__
 
 
+@pytest.mark.parametrize('parameter', [param.Number, param.Range])
+def test_omitted_constraints_bypass_getattr(parameter):
+    """Reading a default during validation must not turn it into an explicit override."""
+    misses = []
+
+    class Custom(parameter):
+        def __getattr__(self, key):
+            if key in parameter.__slots__:
+                misses.append(key)
+            return super().__getattr__(key)
+
+    original = Custom()
+    duplicate = copy.copy(original)
+    assert original.bounds is duplicate.bounds is None
+    assert not misses
+    object.__setattr__(duplicate, 'bounds', None)
+
+    class Parent(param.Parameterized):
+        a = parameter(bounds=(0, 10))
+        b = parameter(bounds=(0, 10))
+
+    class Child(Parent):
+        a = original
+        b = duplicate
+
+    assert Child.param.a.bounds == (0, 10)
+    assert Child.param.b.bounds is None
+
+
 def test_plain_slots_before_and_after_binding():
     """Validation in a subclass can read defaults before the Parameter has a name."""
     class Count(param.Number):

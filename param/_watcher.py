@@ -58,7 +58,7 @@ class _WatchState:
     touches. Only the thread-local states contribute to `_WatchStates.active`.
     """
 
-    __slots__ = ('batch_watch', 'trigger', 'event_modes', 'events', 'watchers', 'states')
+    __slots__ = ('batch_watch', 'trigger', 'event_modes', 'events', 'watchers', 'states', 'deferred')
 
     def __init__(self, states: _WatchStates | None = None):
         self.batch_watch = False
@@ -66,6 +66,7 @@ class _WatchState:
         self.event_modes: dict[str, str] | None = None
         self.events: list[Event] = []
         self.watchers: list[Watcher] = []
+        self.deferred: list[tuple[Watcher, list[Event]]] | None = None
         self.states = states
 
     def set_batch_watch(self, value: bool) -> bool:
@@ -230,7 +231,10 @@ def _watcher_group_key(watcher: Watcher):
         fn_key = id(watcher.fn)
     else:
         fn_key = watcher.fn
-    return (fn_key, watcher.mode, watcher.onlychanged, watcher.what,
+    # _sync_refs accepts both kinds of events in one call. A bind can
+    # depend on both a Parameter and an rx expression.
+    what = 'value' if watcher.what == 'rx' and watcher._is_ref_relay else watcher.what
+    return (fn_key, watcher.mode, watcher.onlychanged, what,
             watcher.queued, watcher.precedence)
 
 
@@ -265,6 +269,20 @@ def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
     return (not watcher._is_ref_relay, watcher.precedence)
 
 
+def _relay_sources(target):
+    """Follow only inputs that can themselves be updated by a relay."""
+    for _, watcher in target._param__private.ref_watchers:
+        if watcher.what == 'rx':
+            for dep in _pm.resolve_ref(watcher.inst):
+                owner = dep.owner
+                if isinstance(owner, _pm.Parameterized) and dep.name in owner._param__private.refs:
+                    yield owner
+        elif watcher.inst is not None:
+            refs = watcher.inst._param__private.refs
+            if refs and not refs.keys().isdisjoint(watcher.parameter_names):
+                yield watcher.inst
+
+
 class _BatchPass:
     """
     One pass of a `batch()` drain: the watcher groups of the objects it
@@ -279,8 +297,8 @@ class _BatchPass:
     a watcher that already ran (or one of lower precedence than the
     running group) listens to is left queued for the next pass.
 
-    A folded event keeps the ``old`` value from before the block, so a
-    watcher sees the whole change. If the parameter ends up back at that
+    A folded event keeps the ``old`` value from the first write pending
+    for that watcher. If the parameter ends up back at that
     value, the event is dropped for ``onlychanged`` watchers, which are
     not called at all when nothing else they watch changed.
     """
@@ -288,7 +306,8 @@ class _BatchPass:
     def __init__(self, objects):
         self.objects = dict.fromkeys(objects)
         self.groups: dict[t.Any, _WatcherGroup] = {}
-        self.heap: list[tuple[t.Any, int, t.Any]] = []
+        self.heap: list[tuple[t.Any, int, int, t.Any]] = []
+        self.depths: dict[int, int] = {}
         self.ran: set[t.Any] = set()
         self.order = count()
 
@@ -298,11 +317,15 @@ class _BatchPass:
         returning whether any were left queued for the next pass. ``level``
         is the rank of the running group, if any.
         """
+        if level is None and queue.deferred:
+            for watcher, events in queue.deferred:
+                self._add(obj, watcher, events)
+            queue.deferred = None
         if not queue.events:
-            return False
+            return bool(queue.deferred)
         self_ = obj.param
-        # _merge needs both ends of a change, even across passes. Several
-        # watchers can queue the same event for a single write.
+        # Keep both ends of a change, ignoring duplicate events queued
+        # by several watchers for the same write.
         event_dict: dict[tuple[str, str], tuple[Event, ...]] = {}
         for event in queue.events:
             key = (event.name, event.what)
@@ -313,7 +336,6 @@ class _BatchPass:
                 event_dict[key] = (previous[0], event)
         watchers = queue.watchers
         queue.clear_queue()
-        kept = []
         for watcher in watchers:
             events = [
                 self_._update_event_type(watcher, event, self_._TRIGGER)
@@ -322,27 +344,33 @@ class _BatchPass:
             ]
             if not events:
                 continue
-            key = _watcher_group_key(watcher)
-            group = self.groups.get(key)
-            if group is not None and watcher.mode != 'args':
-                # A same-named kwarg would silently overwrite another
-                # owner's; keep this owner's call separate instead.
-                if any(group.names.get(event.name, obj) is not obj for event in events):
-                    key = (key, id(obj))
-                    group = self.groups.get(key)
-            if key in self.ran or (level is not None and _flush_rank(watcher) < level):
-                kept.append(watcher)
-                continue
-            if group is None:
-                group = self.groups[key] = _WatcherGroup(watcher)
-                heapq.heappush(self.heap, (_flush_rank(watcher), next(self.order), key))
-            group.owners[obj] = None
-            for event in events:
-                self._merge(group, obj, event)
-        if kept:
-            queue.events = [event for pair in event_dict.values() for event in pair]
-            queue.watchers = kept
-        return bool(kept)
+            if not self._add(obj, watcher, events, level):
+                # A watcher that ran already must not inherit another's
+                # pending old value when the same parameter is set again.
+                if queue.deferred is None:
+                    queue.deferred = []
+                queue.deferred.append((watcher, events))
+        return bool(queue.deferred)
+
+    def _add(self, obj, watcher: Watcher, events: list[Event], level=None) -> bool:
+        key = _watcher_group_key(watcher)
+        group = self.groups.get(key)
+        if group is not None and watcher.mode != 'args':
+            # A same-named kwarg would silently overwrite another
+            # owner's; keep this owner's call separate instead.
+            if any(group.names.get(event.name, obj) is not obj for event in events):
+                key = (key, id(obj))
+                group = self.groups.get(key)
+        rank = _flush_rank(watcher)
+        if key in self.ran or (level is not None and rank < level):
+            return False
+        if group is None:
+            group = self.groups[key] = _WatcherGroup(watcher)
+            heapq.heappush(self.heap, (rank, 0, next(self.order), key))
+        group.owners[obj] = None
+        for event in events:
+            self._merge(group, obj, event)
+        return True
 
     @staticmethod
     def _merge(group: _WatcherGroup, obj, event: Event) -> None:
@@ -360,17 +388,38 @@ class _BatchPass:
         if group.watcher.mode != 'args':
             group.names[event.name] = obj
 
+    def _relay_depth(self, target) -> int:
+        """Rank competing relays upstream first, without recursing on long chains."""
+        stack: list[tuple[t.Any, list[t.Any] | None]] = [(target, None)]
+        while stack:
+            obj, sources = stack.pop()
+            key = id(obj)
+            if sources is not None:
+                self.depths[key] = 1 + max((self.depths[id(src)] for src in sources), default=0)
+            elif key not in self.depths:
+                # Mark in progress so a cycle between owners terminates.
+                self.depths[key] = 0
+                sources = list(_relay_sources(obj))
+                stack.append((obj, sources))
+                stack.extend((src, None) for src in sources if id(src) not in self.depths)
+        return self.depths[id(target)]
+
     def run(self, current: _Batch | None) -> None:
         errors = []
         if current is not None:
             current.recent = []
         try:
             while self.heap:
-                level, _, key = heapq.heappop(self.heap)
+                level, depth, order, key = heapq.heappop(self.heap)
                 group = self.groups[key]
                 if group.watcher._is_ref_relay:
-                    # Another relay may still update an input. Let it queue
-                    # a fresh group ahead of the pending observers.
+                    # Only walk dependencies when two relays compete. A bind
+                    # over a chain should run after its deepest input settles.
+                    if not depth and self.heap and self.heap[0][0] == level:
+                        depth = self._relay_depth(group.watcher.fn.__self__.self)
+                        heapq.heappush(self.heap, (level, depth, order, key))
+                        continue
+                    # Cycles or rewiring may still require a fresh group.
                     del self.groups[key]
                 else:
                     self.ran.add(key)

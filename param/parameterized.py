@@ -88,6 +88,7 @@ from ._utils import (
     _is_auto_name,
     _is_mutable_container,
     _recursive_repr,
+    _thread_state,
     _to_async_gen,
     _validate_error_prefix,
     accept_arguments,
@@ -223,6 +224,18 @@ def transform_reference(arg):
             break
         arg = transform(arg)
     return arg
+
+
+_watcher_lock = threading.Lock()
+
+# Rewiring also removes and installs watchers on other objects. Serialize
+# by target, using stripes to keep locks out of instance and pickle state.
+_rewire_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _rewire_lock(obj) -> threading.RLock:
+    return _rewire_locks[(id(obj) >> 4) % len(_rewire_locks)]
+
 
 def _register_weak_listener(store: set, callback: Callable[..., t.Any]) -> None:
     ref_type = weakref.WeakMethod if inspect.ismethod(callback) else weakref.ref
@@ -1258,10 +1271,12 @@ def _instantiated_parameter(parameterized: Parameterized, param: Parameter):
         if key is None:
             raise ValueError("Parameter name is not set")
 
-        if key not in parameterized._param__private.params:
-            parameterized._param__private.params[key] = _instantiate_param_obj(param, parameterized)
-
-        param = parameterized._param__private.params[key]
+        params = parameterized._param__private.params
+        instance_param = params.get(key)
+        if instance_param is None:
+            # Concurrent first accesses must return the same copy.
+            instance_param = params.setdefault(key, _instantiate_param_obj(param, parameterized))
+        return instance_param
 
     return param
 
@@ -1803,6 +1818,12 @@ class _RxWatcher(Watcher):
     """A node subscription, queued on the writing owner like a source watcher."""
 
     def remove(self) -> None:
+        # Subscriber cleanup can itself unwatch, so never take the
+        # subscriber lock while holding the watcher swap lock.
+        pending = getattr(_thread_state, 'watcher_swaps', None)
+        if pending is not None:
+            pending.append(partial(self.inst._update_subscribers, self, False))
+            return
         self.inst._update_subscribers(self, False)
 
 
@@ -2701,15 +2722,11 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         if obj is not None and self.allow_refs and obj._param__private.initialized:
             syncing = name in obj._param__private.syncing
             ref, deps, val, is_async, scheduled = obj.param._resolve_ref(self, val)
-            refs = obj._param__private.refs
-            if ref is not None:
-                obj.param._update_ref(name, ref)
-                ref_changed = True
-                settle_changed = True
-            elif name in refs and not syncing and not obj._param__private.parameters_state['TRIGGER']:
-                obj.param._remove_ref(name)
-                ref_changed = True
-                settle_changed = True
+            if ref is not None or (
+                name in obj._param__private.refs and not syncing and not obj._param__private.parameters_state['TRIGGER']
+            ):
+                obj.param._rewatch_refs(name, ref)
+                ref_changed = settle_changed = True
             settle_changed |= scheduled
             if is_async or val is Undefined:
                 _notify_ref_changes(obj, name, ref_changed, settle_changed)
@@ -2794,7 +2811,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
             event = Event('value', name, obj, owner, _old, val, None)
 
-            # Copy watchers here since they may be modified inplace during iteration
             if obj_param is None:
                 obj_param = obj.param
             obj_param._dispatch_event(sorted(watchers, key=_watcher_precedence), event)
@@ -3527,31 +3543,26 @@ class Parameters:
                 owner.param._watch(self_._sync_refs, list(set(watched_pnames)), precedence=-1)
             ))
 
-    def _update_ref(self_, name: str, ref: t.Any):
-        if self_.self is None:
-            return
-        refs = dict(self_.self._param__private.refs, **{name: ref})
-        self_._rewatch_refs(name, refs)
-
-    def _remove_ref(self_, name: str):
-        if self_.self is None:
-            return
-        refs = dict(self_.self._param__private.refs)
-        refs.pop(name, None)
-        self_._rewatch_refs(name, refs)
-
-    def _rewatch_refs(self_, name: str, refs: dict[str, t.Any]):
-        # must be called from `_update_ref` or `_remove_ref`
-        param_private = t.cast("Parameterized", self_.self)._param__private
-        if name in param_private.async_refs:
-            param_private.async_refs.pop(name).cancel()
-        for _, watcher in param_private.ref_watchers:
-            watcher.remove()
-        param_private.ref_watchers = []
-        deps = {pname: resolve_ref(ref, self_[pname].nested_refs, flat=False) for pname, ref in refs.items()}
-        self_._setup_refs(deps)
-        param_private.refs = refs
-        _bump_ref_epoch()
+    def _rewatch_refs(self_, name: str, ref: t.Any):
+        obj = t.cast("Parameterized", self_.self)
+        param_private = obj._param__private
+        with _rewire_lock(obj):
+            # Take the snapshot under the lock so updates to different names compose.
+            refs = param_private.refs.copy()
+            if ref is None:
+                refs.pop(name, None)
+            else:
+                refs[name] = ref
+            async_ref = param_private.async_refs.pop(name, None)
+            if async_ref is not None:
+                async_ref.cancel()
+            for _, watcher in param_private.ref_watchers:
+                watcher.remove()
+            param_private.ref_watchers = []
+            deps = {pname: resolve_ref(ref, self_[pname].nested_refs, flat=False) for pname, ref in refs.items()}
+            self_._setup_refs(deps)
+            param_private.refs = refs
+            _bump_ref_epoch()
 
     def _sync_refs(self_, *events):
         if self_.self is None:
@@ -3627,8 +3638,9 @@ class Parameters:
         if self_.self is None:
             return 0
         private = self_.self._param__private
-        private.async_ref_scheduled[pname] += 1
-        return private.async_ref_scheduled[pname]
+        with _rewire_lock(self_.self):
+            private.async_ref_scheduled[pname] += 1
+            return private.async_ref_scheduled[pname]
 
     def _settle_async_ref(self_, pname: str, generation: int):
         """
@@ -3644,7 +3656,8 @@ class Parameters:
         if self_.self is None or not generation:
             return
         settled = self_.self._param__private.async_ref_settled
-        settled[pname] = max(settled[pname], generation)
+        with _rewire_lock(self_.self):
+            settled[pname] = max(settled[pname], generation)
         _notify_async_ref_settle_change(self_.self, pname)
 
     def _awaiting_ref(self_, pname: str) -> bool:
@@ -3664,11 +3677,13 @@ class Parameters:
 
         import asyncio
         current_task = asyncio.current_task()
-        running_task = self_.self._param__private.async_refs.get(pname)
-        if running_task is not current_task:
-            if running_task is not None:
-                running_task.cancel()
-            self_.self._param__private.async_refs[pname] = current_task
+        async_refs = self_.self._param__private.async_refs
+        with _rewire_lock(self_.self):
+            running_task = async_refs.get(pname)
+            if running_task is not current_task:
+                if running_task is not None:
+                    running_task.cancel()
+                async_refs[pname] = current_task
         try:
             # Settle in the same batch as the value is written, so readers
             # are notified once the reference counts as settled rather than
@@ -3694,9 +3709,9 @@ class Parameters:
             try:
                 self_._settle_async_ref(pname, generation)
             finally:
-                async_refs = self_.self._param__private.async_refs
-                if pname in async_refs and async_refs[pname] is current_task:
-                    del async_refs[pname]
+                with _rewire_lock(self_.self):
+                    if async_refs.get(pname) is current_task:
+                        del async_refs[pname]
 
     @classmethod
     def _changed(cls, event):
@@ -3773,27 +3788,29 @@ class Parameters:
                 m = getattr(self_.self, method)
                 if on_init and m not in init_methods:
                     init_methods.append(m)
-            elif dynamic:
-                for w in obj._param__private.dynamic_watchers.pop(method, []):
-                    w.remove()
-            else:
+            elif not dynamic:
                 continue
 
-            # Resolve dynamic dependencies one-by-one to be able to trace their watchers
-            grouped = defaultdict(list)
-            for ddep in dynamic:
-                for dep in _resolve_mcs_deps(obj, [], [ddep], direct=True):
-                    if dep.what == 'rx':
-                        watcher, = _watch_inputs([dep.pobj], _m_caller(obj, method), queued, -1)
-                        obj._param__private.dynamic_watchers[method].append(watcher)
-                        continue
-                    grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
+            with _rewire_lock(obj):
+                if not init:
+                    for w in obj._param__private.dynamic_watchers.pop(method, []):
+                        w.remove()
 
-            for group in grouped.values():
-                watcher = self_._watch_group(
-                    obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
-                )
-                obj._param__private.dynamic_watchers[method].append(watcher)
+                # Resolve dynamic dependencies one-by-one to be able to trace their watchers
+                grouped = defaultdict(list)
+                for ddep in dynamic:
+                    for dep in _resolve_mcs_deps(obj, [], [ddep], direct=True):
+                        if dep.what == 'rx':
+                            watcher, = _watch_inputs([dep.pobj], _m_caller(obj, method), queued, -1)
+                            obj._param__private.dynamic_watchers[method].append(watcher)
+                            continue
+                        grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
+
+                for group in grouped.values():
+                    watcher = self_._watch_group(
+                        obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
+                    )
+                    obj._param__private.dynamic_watchers[method].append(watcher)
         for m in init_methods:
             if iscoroutinefunction(m):
                 async_executor(m)
@@ -4018,10 +4035,11 @@ class Parameters:
             for pname in base:
                 if pname in refs:
                     continue
-                elif pname in private.refs:
-                    refs[pname] = private.refs[pname]
-                elif pname in private.async_refs:
-                    refs[pname] = private.async_refs[pname]
+                ref = private.refs.get(pname)
+                if ref is None:
+                    ref = private.async_refs.get(pname)
+                if ref is not None:
+                    refs[pname] = ref
         restore = {**(self_._update(arg, **kwargs))}
         return _ParametersRestorer(parameters=self_, restore=restore, refs=refs)
 
@@ -5133,6 +5151,13 @@ class Parameters:
                 'Parameterized instance constructor before trying to set up a watcher.',
             )
 
+        # An rx finalizer can unwatch while this thread holds the swap lock.
+        # Apply its change after the swap rather than reentering the lock.
+        pending = getattr(_thread_state, 'watcher_swaps', None)
+        if pending is not None:
+            pending.append(partial(self_._register_watcher, action, watcher, what))
+            return
+
         parameter_names = watcher.parameter_names
         cls_param = self_.cls.param
         for parameter_name in parameter_names:
@@ -5142,28 +5167,40 @@ class Parameters:
 
             if self_.self is not None and what == "value":
                 instance_watchers = self_.self._param__private.watchers
-                if parameter_name not in instance_watchers:
-                    instance_watchers[parameter_name] = {}
-                if what not in instance_watchers[parameter_name]:
-                    instance_watchers[parameter_name][what] = []
-                watchers = instance_watchers[parameter_name][what]
+                param_watchers = instance_watchers.get(parameter_name)
+                if param_watchers is None:
+                    param_watchers = instance_watchers.setdefault(parameter_name, {})
             else:
                 param_watchers = self_[parameter_name].watchers
-                if what not in param_watchers:
-                    param_watchers[what] = []
-                watchers = param_watchers[what]
 
-            if action == 'append':
-                watchers.append(watcher)
-            else:
-                # Matches by value (Watcher is a namedtuple), which is
-                # what lets unwatch keep working on a Watcher rebuilt
-                # with the same fields, e.g. by Parameterized.__setstate__
-                # after a copy or unpickle. Missing is a no-op.
+            # Comparing watchers can run user code. Build the replacement
+            # outside the lock and retry if another writer got there first.
+            while True:
+                old = param_watchers.get(what, ())
+                if action == 'append':
+                    watchers = [*old, watcher]
+                else:
+                    # Matches by value (Watcher is a namedtuple), which is
+                    # what lets unwatch keep working on a Watcher rebuilt
+                    # with the same fields, e.g. by Parameterized.__setstate__
+                    # after a copy or unpickle. Missing is a no-op.
+                    try:
+                        index = old.index(watcher)
+                    except ValueError:
+                        break
+                    watchers = [*old[:index], *old[index + 1:]]
+                pending = _thread_state.watcher_swaps = []
                 try:
-                    watchers.remove(watcher)
-                except ValueError:
-                    pass
+                    with _watcher_lock:
+                        swapped = param_watchers.get(what, ()) is old
+                        if swapped:
+                            param_watchers[what] = watchers
+                finally:
+                    del _thread_state.watcher_swaps
+                for callback in pending:
+                    callback()
+                if swapped:
+                    break
 
     def watch(
         self_,

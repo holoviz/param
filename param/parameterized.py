@@ -3473,7 +3473,7 @@ class Parameters:
                     val.close()
                 self_._sync_ref_values({name: ref}, {name: generation})
             elif is_async:
-                async_executor(partial(self_._async_ref, name, t.cast("t.Awaitable[t.Any]", val), generation))
+                self_._schedule_async_ref(name, t.cast("t.Awaitable[t.Any]", val), generation)
         finally:
             _notify_ref_changes(obj, name)
 
@@ -3510,10 +3510,7 @@ class Parameters:
             if new_val is Skip or new_val is Undefined:
                 continue
             elif _is_async_fn(ref):
-                generation = generations[pname]
-                async_executor(partial(
-                    self_._async_ref, pname, t.cast("t.Awaitable[t.Any]", new_val), generation
-                ))
+                self_._schedule_async_ref(pname, t.cast("t.Awaitable[t.Any]", new_val), generations[pname])
                 scheduled.append(pname)
                 continue
 
@@ -3541,39 +3538,47 @@ class Parameters:
         except Skip:
             value = Undefined
         if is_async and pobj.name:
-            generation = self_._schedule_async_ref(pobj.name)
-            async_executor(partial(
-                self_._async_ref, pobj.name, t.cast("t.Awaitable[t.Any]", value), generation
-            ))
+            self_._schedule_async_ref(pobj.name, t.cast("t.Awaitable[t.Any]", value))
             value = None
         return ref, deps, value, is_async, bool(is_async and pobj.name)
 
-    def _schedule_async_ref(self_, pname: str) -> int:
-        # During initialization there is no previous binding to replace. Mark
-        # the reference unsettled before handing the task to the executor.
+    def _schedule_async_ref(self_, pname: str, awaitable: t.Awaitable[t.Any], generation: int | None = None):
         if self_.self is None:
-            return 0
+            return
         private = self_.self._param__private
         with _rewire_lock(self_.self):
-            private.ref_generations[pname] += 1
-            return private.ref_generations[pname]
+            if generation is None:  # Initial binding
+                private.ref_generations[pname] += 1
+                generation = private.ref_generations[pname]
+            # Relays invalidate stale writes before resolving any siblings, but
+            # only a resolution handed to the executor counts as pending.
+            if generation == private.ref_generations[pname]:
+                private.async_ref_pending[pname] = generation
+        try:
+            async_executor(partial(self_._async_ref, pname, awaitable, generation))
+        except BaseException:
+            with _rewire_lock(self_.self):
+                if private.async_ref_pending.get(pname) == generation:
+                    del private.async_ref_pending[pname]
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise
 
     def _settle_async_ref(self_, pname: str, generation: int):
         """
         Record that the resolution identified by ``generation`` produced a
         value, or gave up on producing one.
 
-        A superseded task settling late must not mark the reference settled for
-        the generation that superseded it, so the generation is recorded rather
-        than cleared. Generators settle on every value they yield, so a
-        reference is unsettled only until its next value arrives, not until the
-        generator is exhausted.
+        A superseded task must not clear a newer task's pending state.
+        Generators settle on their first yield, not on exhaustion.
         """
         if self_.self is None or not generation:
             return
-        settled = self_.self._param__private.async_ref_settled
+        pending = self_.self._param__private.async_ref_pending
         with _rewire_lock(self_.self):
-            settled[pname] = max(settled[pname], generation)
+            if pending.get(pname) != generation:
+                return
+            del pending[pname]
         _notify_async_ref_settle_change(self_.self, pname)
 
     def _awaiting_ref(self_, pname: str) -> bool:
@@ -3582,7 +3587,7 @@ class Parameters:
             return False
         private = self_.self._param__private
         ref = private.refs.get(pname)
-        return _is_async_fn(ref) and private.ref_generations[pname] != private.async_ref_settled[pname]
+        return _is_async_fn(ref) and private.async_ref_pending.get(pname) == private.ref_generations[pname]
 
     async def _async_ref(self_, pname: str, awaitable: t.Awaitable[t.Any], generation: int = 0):
         if self_.self is None:
@@ -6674,7 +6679,7 @@ class _InstancePrivate:
         'dynamic_watchers',
         'params',
         'async_refs',
-        'async_ref_settled',
+        'async_ref_pending',
         'refs',
         'ref_watchers',
         'pending_refs',
@@ -6691,7 +6696,7 @@ class _InstancePrivate:
     dynamic_watchers: defaultdict[str, list[Watcher]]
     params: dict[str, Parameter]
     async_refs: dict[str, t.Any]
-    async_ref_settled: defaultdict[str, int]
+    async_ref_pending: dict[str, int]
     refs: dict[str, t.Any]
     ref_watchers: list[tuple[tuple[str, ...], Watcher]]
     pending_refs: dict[str, _PendingRef] | None
@@ -6728,7 +6733,7 @@ class _InstancePrivate:
         self.ref_change_watchers = None
         self.async_ref_settle_watchers = None
         self.async_refs = {}
-        self.async_ref_settled = defaultdict(int)
+        self.async_ref_pending = {}
         self.parameters_state = parameters_state
         self.dynamic_watchers = defaultdict(list, dynamic_watchers or ())
         self.params = {} if params is None else params
@@ -6772,6 +6777,8 @@ class _InstancePrivate:
     def __setstate__(self, state):
         self.pending_refs = None
         self.ref_generations = state.pop('async_ref_scheduled', defaultdict(int))
+        state.pop('async_ref_settled', None)
+        self.async_ref_pending = {}
         # Pickles from before syncing became context-local carry it.
         state.pop('syncing', None)
         for k, v in state.items():

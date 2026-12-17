@@ -502,6 +502,49 @@ async def test_async_bind_ref():
     await asyncio.sleep(0.1)
     assert p2.string == 'new string!'
 
+@pytest.mark.parametrize('queued', [False, True])
+async def test_async_ref_not_awaiting_when_sibling_raises(queued):
+    """A failed relay must invalidate older writes without promising a new result."""
+    def check(value):
+        if value == 'bad':
+            raise ValueError('bad input')
+        return [value]
+
+    source = Parameters(string='initial')
+    target = Parameters(
+        string_list=bind(check, source.param.string),
+        string=bind(_coroutine_echo, source.param.string),
+    )
+    await wait_for_value(target, 'string', 'initial')
+    expr = target.param.string.rx()
+    if queued:
+        source.string = 'stale'
+        assert expr.rx.awaiting
+
+    with pytest.raises(ValueError, match='bad input'):
+        source.string = 'bad'
+    await asyncio.sleep(0)
+    assert target.string == 'initial'
+    assert not expr.rx.awaiting
+
+    source.string = 'next'
+    assert expr.rx.awaiting
+    await wait_for_value(target, 'string', 'next')
+    assert not expr.rx.awaiting
+
+async def test_async_ref_not_awaiting_when_executor_rejects_task(monkeypatch):
+    def reject(task):
+        raise RuntimeError('executor closed')
+
+    source = Parameters(string='initial')
+    target = Parameters(string=bind(_coroutine_echo, source.param.string))
+    await wait_for_value(target, 'string', 'initial')
+    expr = target.param.string.rx()
+    monkeypatch.setattr(param.parameterized, 'async_executor', reject)
+    with pytest.raises(RuntimeError, match='executor closed'):
+        source.string = 'bad'
+    assert not expr.rx.awaiting
+
 async def test_async_generator_ref():
     async def gen_strings():
         yield 'string?'

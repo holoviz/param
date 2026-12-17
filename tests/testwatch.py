@@ -1,5 +1,6 @@
 """Unit test for watch mechanism."""
 import asyncio
+import contextvars
 import copy
 import gc
 import pickle
@@ -1320,6 +1321,40 @@ class TestBatch:
 
         assert calls == [[2, 20]]
 
+    def test_batch_inside_queued_watcher_delivers_only_latest_value(self):
+        p = SimpleWatchExample()
+        calls = []
+        p.param.watch(lambda event: calls.append(event.new), 'a')
+
+        def update(event):
+            p.a = 1
+            with batch():
+                p.a = 2
+
+        p.param.watch(update, 'e', queued=True)
+        p.e = True
+        assert calls == [2]
+
+    @pytest.mark.parametrize('via_ref', [False, True])
+    def test_batch_inside_batch_call_watchers_combines_events(self, via_ref):
+        p = SimpleWatchExample()
+        calls = []
+
+        def record(*events):
+            calls.append([(event.name, event.new) for event in events])
+
+        if via_ref:
+            param.parameterized.watch_ref(p.param.a.rx() + p.param.b, record)
+        else:
+            p.param.watch(record, ['a', 'b'])
+
+        with batch_call_watchers(p):
+            p.a = 1
+            with batch():
+                p.b = 2
+
+        assert calls == [[('a', 1), ('b', 2)]]
+
     def test_batch_exception_still_notifies(self):
         class P(param.Parameterized):
             x = param.Number(default=1)
@@ -1366,6 +1401,45 @@ class TestBatch:
 
         assert p_calls == [99]
         assert q_calls == [88]
+
+    def test_batch_not_joined_by_thread_inheriting_its_context(self):
+        # Threads inherit the context of the thread that starts them when
+        # sys.flags.thread_inherit_context is set (the default on
+        # free-threaded builds); copy_context reproduces that anywhere.
+        class P(param.Parameterized):
+            x = param.Number(default=1)
+
+        p = P()
+        calls = []
+        p.param.watch(lambda e: calls.append((e.new, threading.get_ident())), 'x')
+
+        with batch():
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(setattr, p, 'x', 2)
+            )
+            thread.start()
+            thread.join(timeout=5)
+            assert calls == [(2, thread.ident)]
+
+    def test_batch_in_thread_inheriting_context_flushes_itself(self):
+        class P(param.Parameterized):
+            x = param.Number(default=1)
+            y = param.Number(default=1)
+
+        p = P()
+        calls = []
+        p.param.watch(lambda *events: calls.append(sorted(e.name for e in events)), ['x', 'y'])
+
+        def worker():
+            with batch():
+                p.x = 2
+                p.y = 2
+
+        with batch():
+            thread = threading.Thread(target=contextvars.copy_context().run, args=(worker,))
+            thread.start()
+            thread.join(timeout=5)
+            assert calls == [['x', 'y']]
 
     def test_batch_does_not_change_ordinary_unbatched_watch_behavior(self):
         class P(param.Parameterized):
@@ -1572,7 +1646,7 @@ class TestBatch:
         with batch():
             use(p)
 
-        assert p._param__private.parameters_state['BATCH_WATCH'] is False
+        assert p.param._BATCH_WATCH is False
 
         calls = []
         p.param.watch(lambda e: calls.append(e.new), 'x')
@@ -1729,6 +1803,183 @@ class TestBatch:
             nodes[0].value = 1
         assert all(node.value == 1 for node in nodes)
 
+    @pytest.mark.parametrize('ref_first', [True, False])
+    def test_batch_folds_reference_relay_into_follower_dispatch(self, ref_first):
+        class Source(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=())
+
+        class Follower(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=(), allow_refs=True)
+            name_ = param.String(default='')
+
+        source = Source()
+        follower = Follower(rows=source.param.rows)
+        calls = []
+        follower.param.watch(
+            lambda *events: calls.append({e.name: (e.old, e.new) for e in events}),
+            ['rows', 'name_'],
+        )
+
+        with batch():
+            if ref_first:
+                source.rows = (1, 2)
+                follower.name_ = 'a'
+            else:
+                follower.name_ = 'a'
+                source.rows = (1, 2)
+
+        assert calls == [{'rows': ((), (1, 2)), 'name_': ('', 'a')}]
+
+    def test_batch_folds_reference_relay_into_depends_watch(self):
+        class Source(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=())
+
+        class Follower(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=(), allow_refs=True)
+            name_ = param.String(default='')
+
+            @param.depends('rows', 'name_', watch=True)
+            def _parse(self):
+                self.parses.append((self.rows, self.name_))
+
+        source = Source()
+        follower = Follower(rows=source.param.rows)
+        follower.parses = []
+
+        with batch():
+            follower.name_ = 'a'
+            source.rows = (1,)
+
+        assert follower.parses == [((1,), 'a')]
+
+    def test_batch_folds_watcher_set_into_pending_watcher(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        a, b = P(), P()
+        a.param.watch(lambda e: setattr(b, 'y', e.new * 10), 'x', precedence=0)
+        calls = []
+        b.param.watch(
+            lambda *events: calls.append({e.name: (e.old, e.new) for e in events}),
+            ['x', 'y'], precedence=1,
+        )
+
+        with batch():
+            b.x = 1
+            b.y = 5
+            a.x = 2
+
+        # The earlier write to y keeps its old value in the folded event.
+        assert calls == [{'x': (0, 1), 'y': (0, 20)}]
+
+    def test_batch_folded_set_restoring_value_skips_onlychanged_watcher(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+            trigger = param.Number(default=0)
+
+        p = P()
+        p.param.watch(lambda e: setattr(p, 'y', 0), 'trigger', precedence=0)
+        only_y, with_x, every_set = [], [], []
+        p.param.watch(lambda *es: only_y.append(es), 'y', precedence=1)
+        p.param.watch(
+            lambda *es: with_x.append({e.name: (e.old, e.new) for e in es}),
+            ['x', 'y'], precedence=1,
+        )
+        p.param.watch(
+            lambda *es: every_set.append({e.name: (e.old, e.new) for e in es}),
+            'y', onlychanged=False, precedence=1,
+        )
+
+        with batch():
+            p.y = 5
+            p.x = 1
+            p.trigger = 1
+
+        # y went 0 -> 5 -> 0, so onlychanged watchers only hear about x.
+        assert only_y == []
+        assert with_x == [{'x': (0, 1)}]
+        assert every_set == [{'y': (0, 0)}]
+
+    def test_batch_set_after_watcher_ran_dispatches_again(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        a, b = P(), P()
+        a.param.watch(lambda e: setattr(b, 'y', e.new * 10), 'x', precedence=1)
+        calls = []
+        b.param.watch(lambda *events: calls.append([e.name for e in events]), ['x', 'y'], precedence=0)
+
+        with batch():
+            b.x = 1
+            a.x = 2
+
+        assert calls == [['x'], ['y']]
+
+    def test_batch_keeps_precedence_order_when_folding(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        a, b = P(), P()
+        order = []
+        a.param.watch(lambda e: (order.append('a'), setattr(b, 'y', 1)), 'x', precedence=2)
+        b.param.watch(lambda *e: order.append('b-low'), ['x', 'y'], precedence=0)
+        b.param.watch(lambda *e: order.append('b-high'), ['x', 'y'], precedence=5)
+
+        with batch():
+            a.x = 1
+            b.x = 1
+
+        # b-low ran before the write to y, so it hears about it in the next pass.
+        assert order == ['b-low', 'a', 'b-high', 'b-low']
+
+    def test_batch_reference_chain_dispatches_each_follower_once(self):
+        class Node(param.Parameterized):
+            value = param.Parameter(default=0, allow_refs=True)
+            other = param.Parameter(default=0)
+
+        nodes = [Node()]
+        for _ in range(5):
+            nodes.append(Node(value=nodes[-1].param.value))
+        calls = {i: 0 for i in range(len(nodes))}
+        for i, node in enumerate(nodes):
+            node.param.watch(lambda *e, i=i: calls.__setitem__(i, calls[i] + 1), ['value', 'other'])
+
+        with batch():
+            for node in nodes:
+                node.other = 1
+            nodes[0].value = 1
+
+        assert all(node.value == 1 for node in nodes)
+        assert calls == dict.fromkeys(calls, 1)
+
+    def test_batch_follower_reached_only_through_follower_dispatches_once(self):
+        class Table(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=())
+
+        class Editor(param.Parameterized):
+            rows = param.ClassSelector(class_=tuple, default=(), allow_refs=True)
+            analyst = param.String(default='')
+
+            @param.depends('rows', 'analyst', watch=True)
+            def _reparse(self):
+                self.parses.append((self.rows, self.analyst))
+
+        table = Table()
+        first = Editor(rows=table.param.rows)
+        second = Editor(rows=first.param.rows)
+        first.parses, second.parses = [], []
+
+        with batch():
+            second.analyst = 'a'
+            table.rows = (1,)
+
+        assert first.parses == [((1,), '')]
+        assert second.parses == [((1,), 'a')]
+
     @pytest.mark.skipif(sys.implementation.name == 'pypy', reason='Relies on reference counting')
     @pytest.mark.parametrize('where', ['watcher', 'block', 'both'])
     def test_batch_error_freed_without_gc(self, where):
@@ -1767,6 +2018,220 @@ class TestBatch:
             assert ref() is None
         finally:
             gc.enable()
+
+
+def _run_concurrently(fn, n_threads=8):
+    barrier = threading.Barrier(n_threads)
+    errors = []
+
+    def target(i):
+        try:
+            barrier.wait(timeout=5)
+            fn(i)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=target, args=(i,)) for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    return errors
+
+
+class TestConcurrentWatcherRegistration:
+
+    def test_unwatch_from_finalizer_during_swap_does_not_deadlock(self, monkeypatch):
+        """Finalizers can remove both parameter and rx watchers during a swap."""
+        class P(param.Parameterized):
+            x = param.Number(0)
+
+        p = P()
+        dead = p.param.watch(lambda event: None, 'x')
+        source = param.rx(0)
+        subscription = source._subscribe(lambda event: None)
+        lock = param.parameterized._watcher_lock
+        subscriber_lock = param.reactive._subscriber_lock
+        finalized = []
+
+        class CheckedSubscriberLock:
+            def __enter__(self):
+                assert not lock.locked()
+                subscriber_lock.acquire()
+
+            def __exit__(self, *exc_info):
+                subscriber_lock.release()
+
+        class FinalizerOnAcquire:
+            def __enter__(self):
+                if not lock.acquire(timeout=2):
+                    raise RuntimeError('deadlock')
+                if not finalized:
+                    finalized.append(True)
+                    try:
+                        subscription.remove()
+                        p.param.unwatch(dead)
+                    except BaseException:
+                        lock.release()
+                        raise
+
+            def __exit__(self, *exc_info):
+                lock.release()
+
+        monkeypatch.setattr(param.parameterized, '_watcher_lock', FinalizerOnAcquire())
+        monkeypatch.setattr(param.reactive, '_subscriber_lock', CheckedSubscriberLock())
+        live = p.param.watch(lambda event: None, 'x')
+        assert p.param.watchers['x']['value'] == [live]
+        assert not source._subscribers
+
+    def test_concurrent_watch_keeps_every_watcher(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        n_threads = 8
+        for _ in range(150):
+            p = P()
+            errors = _run_concurrently(lambda i: p.param.watch(lambda e: None, 'x'), n_threads)
+            assert errors == []
+            assert len(p.param.watchers['x']['value']) == n_threads
+
+    def test_concurrent_watch_and_unwatch(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        p = P()
+        keep = [p.param.watch(lambda e: None, 'x') for _ in range(8)]
+
+        def churn(i):
+            for _ in range(50):
+                p.param.unwatch(p.param.watch(lambda e: None, 'x'))
+
+        assert _run_concurrently(churn) == []
+        assert p.param.watchers['x']['value'] == keep
+
+    def test_concurrent_metadata_watch_uses_one_parameter(self, monkeypatch):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        p = P()
+        calls = []
+        barrier = threading.Barrier(2)
+        instantiate = param.parameterized._instantiate_param_obj
+
+        def copy_parameter(*args):
+            parameter = instantiate(*args)
+            barrier.wait(timeout=5)
+            return parameter
+
+        def register(i):
+            p.param.watch(lambda e: calls.append(i), 'x', what='precedence')
+
+        monkeypatch.setattr(param.parameterized, '_instantiate_param_obj', copy_parameter)
+        assert _run_concurrently(register, 2) == []
+        p.param.x.precedence = 1
+        assert sorted(calls) == [0, 1]
+
+    def test_unwatch_during_comparison_does_not_skip_the_next(self, monkeypatch):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+
+        calls = []
+
+        def changed(event):
+            P.param.unwatch(watcher)
+            return True
+
+        monkeypatch.setattr(param.parameterized.Parameters, '_changed', staticmethod(changed))
+        watcher = P.param.watch(lambda e: calls.append('first'), 'x', what='precedence')
+        P.param.watch(lambda e: calls.append('second'), 'x', what='precedence')
+        P.param.x.precedence = 1
+        assert calls == ['first', 'second']
+
+
+class TestConcurrentRefRewiring:
+
+    def test_concurrent_updates_keep_both_references(self, monkeypatch):
+        class P(param.Parameterized):
+            x = param.Number(default=0, allow_refs=True)
+            y = param.Number(default=0, allow_refs=True)
+
+        source, target = P(), P()
+        barrier = threading.Barrier(2)
+        rewatch = param.parameterized.Parameters._rewatch_refs
+
+        def together(*args):
+            barrier.wait(timeout=5)
+            rewatch(*args)
+
+        monkeypatch.setattr(param.parameterized.Parameters, '_rewatch_refs', together)
+        refs = [('x', source.param.x), ('y', source.param.y.rx() + 1)]
+        assert _run_concurrently(lambda i: setattr(target, *refs[i]), 2) == []
+        source.x = 2
+        source.y = 3
+        assert (target.x, target.y) == (2, 4)
+
+    def test_rx_unsubscribe_during_invalidation(self):
+        """An inline invalidator can drop a subscription while dispatch collects readers."""
+        source = param.rx(0)
+        calls = []
+
+        class Reader:
+            def invalidate(self, event, invalidation):
+                watcher.remove()
+
+        reader = Reader()
+        invalidate = param.parameterized._WeakInvalidator(reader.invalidate, unbatched=True)
+        watcher = source._subscribe(invalidate)
+        source.rx.watch(calls.append)
+        source.rx.value = 1
+        assert calls == [1]
+
+    def test_concurrent_dynamic_dependencies_follow_only_current_source(self):
+        class Source(param.Parameterized):
+            x = param.Number(default=0)
+
+        calls = []
+
+        class Target(param.Parameterized):
+            source = param.Parameter()
+
+            @param.depends('source.x', watch=True)
+            def record(self):
+                calls.append(self.source.x)
+
+        for _ in range(30):
+            sources = [Source() for _ in range(8)]
+            target = Target(source=sources[0])
+            assert _run_concurrently(lambda i: setattr(target, 'source', sources[i])) == []
+            calls.clear()
+            for source in sources:
+                source.x = 1
+            assert calls == [1]
+
+    def test_concurrent_ref_updates_leave_one_ref_watcher(self):
+        class Source(param.Parameterized):
+            x = param.Number(default=0)
+
+        class Target(param.Parameterized):
+            x = param.Number(default=0, allow_refs=True)
+
+        sources = [Source() for _ in range(8)]
+        target = Target()
+
+        def repoint(i):
+            for _ in range(30):
+                target.x = sources[i].param.x
+
+        assert _run_concurrently(repoint) == []
+        assert len(target._param__private.ref_watchers) == 1
+        current = target._param__private.refs['x'].owner
+        registered = [
+            s for s in sources
+            if any(getattr(w.fn, '__self__', None) is not None and w.fn.__self__.self is target
+                   for w in s.param.watchers.get('x', {}).get('value', []))
+        ]
+        assert registered == [current]
 
 
 @pytest.fixture
@@ -1814,3 +2279,283 @@ def test_changed_comparison_runs_once_per_event(count_changed, what):
     set_x([{'a': 1}] if what == 'value' else 3)
     assert len(count_changed) == 1
     assert acc.call_count() == 1
+
+
+def _run_in_thread(fn, context=None):
+    """Run ``fn`` to completion in a new thread, in ``context`` or a fresh
+    one, and return what it returned or raise what it raised.
+    """
+    result = {}
+
+    def target():
+        try:
+            result['value'] = (context or contextvars.Context()).run(fn)
+        except BaseException as e:
+            result['error'] = e
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    if 'error' in result:
+        raise result['error']
+    return result.get('value')
+
+
+class TestWatchStateIsolation:
+
+    def setup_method(self):
+        class P(param.Parameterized):
+            x = param.Number(default=0)
+            y = param.Number(default=0)
+
+        self.p = P()
+        self.calls = []
+        self.p.param.watch(
+            lambda *events: self.calls.extend(
+                (e.name, e.new, threading.get_ident()) for e in events
+            ), ['x', 'y']
+        )
+
+    @pytest.mark.parametrize('use', [
+        lambda obj: batch_call_watchers(obj),
+        lambda obj: discard_events(obj),
+    ], ids=['batch_call_watchers', 'discard_events'])
+    def test_other_thread_is_not_batched(self, use):
+        with use(self.p):
+            ident = _run_in_thread(lambda: (setattr(self.p, 'y', 1), threading.get_ident())[1])
+            assert self.calls == [('y', 1, ident)]
+
+    def test_discard_events_keeps_events_of_other_thread(self):
+        with discard_events(self.p):
+            self.p.x = 1
+            _run_in_thread(lambda: setattr(self.p, 'y', 1))
+        assert [c[:2] for c in self.calls] == [('y', 1)]
+
+    @pytest.mark.parametrize('outer', [
+        lambda obj: batch(), batch_call_watchers,
+    ], ids=['batch', 'batch_call_watchers'])
+    def test_batch_relay_does_not_drain_another_threads_queue(self, outer):
+        class Follower(param.Parameterized):
+            value = param.Number(allow_refs=True)
+
+        follower = Follower(value=self.p.param.y.rx() + 1)
+
+        def update():
+            with batch():
+                self.p.y = 2
+            return threading.get_ident()
+
+        with outer(self.p):
+            self.p.x = 1
+            ident = _run_in_thread(update, contextvars.copy_context())
+            assert follower.value == 3
+            assert self.calls == [('y', 2, ident)]
+        assert self.calls == [('y', 2, ident), ('x', 1, threading.get_ident())]
+
+    def test_queued_watcher_does_not_defer_another_threads_write(self):
+        def write_y(event):
+            _run_in_thread(lambda: setattr(self.p, 'y', 2), contextvars.copy_context())
+            assert [c[:2] for c in self.calls] == [('x', 1), ('y', 2)]
+
+        self.p.param.watch(write_y, 'x', queued=True)
+        self.p.x = 1
+
+    def test_pickle_does_not_copy_active_batch(self):
+        obj = SimpleWatchExample()
+        obj.param.watch(obj.method, 'a')
+        with batch_call_watchers(obj):
+            obj.a = 1
+            restored = pickle.loads(pickle.dumps(obj))
+            restored.a = 2
+            assert restored.b == 4
+            assert obj.b == 0
+        assert obj.b == 2
+
+    def test_batch_flag_not_left_set_by_overlapping_threads(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def other():
+            with batch_call_watchers(self.p):
+                entered.set()
+                release.wait(timeout=5)
+                self.p.y = 2
+
+        thread = threading.Thread(target=contextvars.Context().run, args=(other,))
+        try:
+            with batch_call_watchers(self.p):
+                thread.start()
+                assert entered.wait(timeout=5)
+                self.p.x = 1
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+
+        assert not self.p.param._BATCH_WATCH
+        assert sorted(c[:2] for c in self.calls) == [('x', 1), ('y', 2)]
+        self.p.x = 3
+        assert self.calls[-1][:2] == ('x', 3)
+
+    def test_concurrent_updates_deliver_every_event(self):
+        n_threads, n_updates = 4, 20
+        barrier = threading.Barrier(n_threads)
+
+        def update(i):
+            barrier.wait(timeout=5)
+            for k in range(n_updates):
+                self.p.param.update(x=i * 1000 + k + 1)
+
+        threads = [threading.Thread(target=update, args=(i,)) for i in range(n_threads)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert len(self.calls) == n_threads * n_updates
+        assert not self.p.param._BATCH_WATCH
+        self.p.x = -1
+        assert self.calls[-1][:2] == ('x', -1)
+
+    def test_trigger_in_other_thread_does_not_mark_sets_as_triggered(self):
+        events = []
+        self.p.param.watch(events.append, 'y')
+        started, release = threading.Event(), threading.Event()
+
+        def block(event):
+            started.set()
+            release.wait(timeout=5)
+
+        self.p.param.watch(block, 'x')
+        thread = threading.Thread(
+            target=contextvars.Context().run, args=(self.p.param.trigger, 'x')
+        )
+        thread.start()
+        try:
+            assert started.wait(timeout=5)
+            self.p.y = 0
+        finally:
+            release.set()
+            thread.join(timeout=5)
+        assert not thread.is_alive()
+
+        assert events == []
+
+    def test_trigger_flag_reset_when_watcher_raises(self):
+        def fail(event):
+            raise RuntimeError('fail')
+
+        self.p.param.watch(fail, 'x')
+        with pytest.raises(RuntimeError):
+            self.p.param.trigger('x')
+        assert not self.p.param._TRIGGER
+        self.p.y = 0
+        assert self.calls == [('x', 0, threading.get_ident())]
+
+    def test_update_error_restores_outer_batch_flag(self):
+        with batch_call_watchers(self.p):
+            with pytest.raises(ValueError):
+                self.p.param.update(z=1)
+            assert self.p.param._BATCH_WATCH
+            self.p.x = 1
+            assert self.calls == []
+        assert self.calls[0][:2] == ('x', 1)
+
+    @pytest.mark.parametrize('operation', ['update', 'queued_watcher'])
+    def test_aborted_dispatch_does_not_replay_pending_events(self, operation):
+        def fail(event):
+            self.p.y = 1
+            raise ValueError('failed')
+
+        if operation == 'update':
+            with pytest.raises(ValueError):
+                self.p.param.update(y=1, unknown=2)
+        else:
+            self.p.param.watch(fail, 'x', queued=True)
+            with pytest.raises(ValueError, match='failed'):
+                self.p.x = 1
+
+        self.calls.clear()
+        self.p.y = 2
+        assert [c[:2] for c in self.calls] == [('y', 2)]
+
+    def test_invalid_trigger_keeps_outer_events(self):
+        with batch_call_watchers(self.p):
+            self.p.x = 1
+            with pytest.raises(KeyError):
+                self.p.param.trigger('unknown')
+        assert [c[:2] for c in self.calls] == [('x', 1)]
+
+    def test_copied_context_does_not_outlive_batch(self):
+        with batch_call_watchers(self.p):
+            context = contextvars.copy_context()
+        context.run(setattr, self.p, 'x', 1)
+        assert [c[:2] for c in self.calls] == [('x', 1)]
+
+    def test_inherited_context_in_other_thread_is_not_batched(self):
+        with batch_call_watchers(self.p):
+            _run_in_thread(lambda: setattr(self.p, 'x', 1), contextvars.copy_context())
+            assert [c[:2] for c in self.calls] == [('x', 1)]
+
+
+class TestEventModeIsolation:
+
+    @pytest.mark.parametrize('where', ['same_thread', 'other_thread', 'nested_trigger'])
+    def test_update_does_not_stop_event_reset_on_another_instance(self, where):
+        class P(param.Parameterized):
+            e = param.Event(per_instance=False)
+            other = param.Event()
+
+        a, b = P(), P()
+
+        def fire(event):
+            b.e = True
+
+        def on_update(event):
+            if where == 'same_thread':
+                fire(event)
+            elif where == 'other_thread':
+                _run_in_thread(lambda: fire(event), contextvars.copy_context())
+            else:
+                _run_in_thread(lambda: b.param.trigger('other'), contextvars.copy_context())
+
+        fired = []
+        b.param.watch(fired.append, 'e')
+        b.param.watch(fire, 'other')
+        a.param.watch(on_update, 'e')
+        a.param.update(e=True)
+        assert [event.new for event in fired] == [True]
+        assert b.e is False
+
+    def test_update_does_not_stop_event_reset_in_other_thread(self):
+        class P(param.Parameterized):
+            e = param.Event()
+
+        p = P()
+
+        def fire():
+            p.e = True
+            return p.e
+
+        def on_update(event):
+            assert p.e is True
+            assert _run_in_thread(fire, contextvars.copy_context()) is False
+
+        p.param.watch(on_update, 'e')
+        p.param.update(e=True)
+
+    @pytest.mark.parametrize('failure', ['setter', 'watcher'])
+    def test_event_resets_after_update_raises(self, failure):
+        class P(param.Parameterized):
+            e = param.Event()
+            x = param.Number(default=0)
+
+        def fail(event):
+            raise ValueError('failed')
+
+        p = P()
+        p.param.watch(fail, 'x')
+        with pytest.raises(ValueError):
+            p.param.update(e=True, x='not a number' if failure == 'setter' else 1)
+        p.e = True
+        assert p.e is False

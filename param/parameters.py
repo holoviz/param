@@ -2750,11 +2750,11 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
     def _validate_value(self, value, allow_None=None):
         if allow_None is None:
             allow_None = self.allow_None
-        if self.check_on_set and not (allow_None and value is None) and value not in self.objects:
+        if self.check_on_set and not (allow_None and value is None) and not self._in_objects(value):
             items = []
             limiter = ']'
             length = 0
-            for item in self.objects:
+            for item in self._objects:
                 string = str(item)
                 length += len(string)
                 if length < 200:
@@ -2768,13 +2768,49 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
                 f"valid options include: {items!r}"
             )
 
+    def _in_objects(self, value) -> bool:
+        """Like ``in``, but skip comparisons that raise TypeError or ValueError."""
+        # Match the values exposed by ListProxy, not e.g. a Series index.
+        objects = self._objects
+        if type(objects) is not list:
+            objects = list(objects)
+        ndarray = getattr(sys.modules.get('numpy'), 'ndarray', None)
+        skip_types: tuple[type, ...] = ()
+        if ndarray is not None:
+            if isinstance(value, ndarray) and value.size > 1:
+                skip_types = (ndarray, list, tuple)
+            elif isinstance(value, (list, tuple)) and len(value) > 1 and any(
+                isinstance(obj, ndarray) for obj in objects
+            ):
+                skip_types = (ndarray,)
+        if not skip_types:
+            try:
+                return value in objects
+            except (TypeError, ValueError):
+                # Retry each choice separately if one comparison failed.
+                pass
+        if any(obj is value for obj in objects):
+            return True
+
+        for obj in objects:
+            # Elementwise equality cannot give a scalar truth value here,
+            # and broadcasting (n, 1) against (n,) would allocate n² booleans.
+            if isinstance(obj, skip_types):
+                continue
+            try:
+                if obj == value:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
     def _ensure_value_is_in_objects(self, val):
         """
         Make sure that the provided value is present on the objects list.
         Subclasses can override if they support multiple items on a list,
         to check each item instead.
         """
-        if val not in self.objects:
+        if not self._in_objects(val):
             self._objects.append(val)
 
     def get_range(self) -> dict[str, t.Any]:
@@ -2918,7 +2954,7 @@ class ListSelector(Selector):
         if self.default is None and callable(self.compute_default_fn):
             self.default = self.compute_default_fn()
             for o in self.default:
-                if o not in self.objects:
+                if not self._in_objects(o):
                     self.objects.append(o)
 
     def _validate(self, val):

@@ -1744,14 +1744,49 @@ class TestParamDependsReferences:
         bound = param.bind(lambda a, b: a * b, p.param.a, p.param.b)
         calls = []
 
-        # Keyword, since a bound function passed first is taken as the
-        # function being decorated in `depends(func, *deps)`.
         @param.depends(x=bound, watch=True)
         def fn(x):
             calls.append(x)
 
         p.a = 3
         assert calls == [6]
+
+    def test_function_on_positional_bind(self, p):
+        bound = param.bind(abs, p.param.a)
+        calls = []
+
+        @param.depends(bound, watch=True)
+        def record(value):
+            calls.append(value)
+
+        p.a = -3
+        assert calls == [3]
+
+    def test_depends_wraps_bound_function_with_parameter(self, p):
+        """An explicit Parameter keeps the depends(func, *deps) calling convention."""
+        bound = param.bind(lambda a, b: a + b, p.param.a)
+        assert param.depends(bound, p.param.b)(10) == 11
+        assert param.depends(bound, b=p.param.b)(10) == 11
+
+    @pytest.mark.parametrize('decorate', [
+        lambda bound: param.depends(value=bound, watch=True),
+        lambda bound: param.depends(bound, watch=True),
+        lambda bound: param.depends(bound, 'name', watch=True),
+    ], ids=['keyword', 'positional', 'with_string'])
+    def test_method_on_bind(self, p, decorate):
+        bound = param.bind(abs, p.param.a)
+        calls = []
+
+        class Observer(param.Parameterized):
+            @decorate(bound)
+            def record(self):
+                calls.append((self, bound()))
+
+        p.a = -2
+        assert calls == []
+        observer = Observer()
+        p.a = -3
+        assert calls == [(observer, 3)]
 
     def test_function_on_rx_batch_calls_once(self, p):
         expr = p.param.a.rx() + p.param.b

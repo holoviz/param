@@ -2,6 +2,49 @@
 
 Welcome to the Upgrade Guide for Param! When we make backward-incompatible changes, we will provide a detailed guide here on how you can update your code to be compatible with the latest changes.
 
+(version-2-6)=
+## Version 2.6
+
+### Following a reactive expression
+
+If you use `resolve_ref()` to find the parameters to watch, the list you get can now go out of date. Calling `expr.rx.redefine(new)` replaces the definition of `expr` in place. Existing expressions and bindings follow the new definition, but a watcher you attached directly to an old source still watches that source.
+
+Use `param.parameterized.watch_ref(ref, callback)` to receive source events without expanding every expression into its parameters. If you need the parameters themselves, read `expr.rx.dependencies` again from an `.rx.on_redefine()` callback, even when the value hasn't changed. The [Reactive API](reference/param/reactive.md) shows how to switch inputs and remove the callback.
+
+`param.parameterized.resolve_ref(ref)` still returns a list of parameters. Pass `flat=False` to keep expressions among the direct inputs. For example, if `label = param.bind(str, expr)`, `resolve_ref(label, flat=False)` returns `[expr]`.
+
+### When watchers run
+
+If `expr` is an `rx` expression or a function returned by `param.bind`, `@param.depends(x=expr, watch=True)` now calls the decorated function when an input to `expr` changes. If you added `.rx.watch()` or `param.bind(..., watch=True)` to call the same function in Param 2.5, remove the extra watcher to avoid running it twice.
+
+Standalone functions receive the resolved value of `expr`. Param calls watched methods on each instance without passing the value.
+
+You can now write `@param.depends(bound, watch=True)` for a single bound function or `@param.depends(bound, "x", watch=True)` on a method. To watch a bound function alongside a `Parameter`, use `@param.depends(obj.param.x, y=bound, watch=True)`. The call `param.depends(bound, obj.param.x)` still wraps `bound`.
+
+`.rx.watch()` now honors `precedence` and `queued`. Lower precedence values run first. With `queued=True`, if your callback writes another parameter on the same object, its watchers wait until the current event has been handled.
+
+A write now marks downstream expressions stale immediately. Outside a batch, watchers on the source parameter and subscribers to its expressions run in order of `precedence` (lowest first), then in registration order for equal precedence.
+
+Inside `param.batch()`, reading `.rx.value` reflects writes so far, but notifications wait until the block exits. Param first updates parameters that follow references (`allow_refs=True`), then runs the other watchers in order of `precedence`.
+
+Suppose a watcher on `x` sets `y` and a later watcher listens to both. The later watcher can now receive both changes in one call instead of two. Accept `*events` in that callback and use each event's `name` to tell the changes apart. If a watcher has already run, a further change can call it again in the next pass.
+
+Outside a batch, each step in a chain of watchers or references still adds to the call stack. If a long chain hits Python's recursion limit, wrap the assignment at the start of the chain in `with param.batch():`.
+
+### Sharing objects across threads
+
+`param.batch()`, `param.parameterized.batch_call_watchers(obj)` and `param.discard_events(obj)` no longer defer or discard another thread's notifications, even if the thread inherits the caller's context. A worker also gets its own defaults inside `param.parameterized.shared_parameters()`.
+
+Parameter values and watcher registrations are still shared. Use a lock if a sequence of writes must be atomic. Tasks on the same thread can still share a batch or per-object notification state across an `await`.
+
+### Editing constants
+
+`with param.edit_constant(obj):` now permits writes only to `obj` in the thread and asyncio task that entered the block. The parameter's `constant` attribute stays `True`, so a watcher on `what='constant'` no longer fires on entry or exit. Watch the parameter's value instead if you need to know when it changes. Read-only parameters remain read-only.
+
+### Defining custom parameters
+
+If your `Parameter` subclass uses `object.__setattr__(self, 'step', step)` in its constructor, use `self.step = step` instead. When `step` is `param.Undefined`, ordinary assignment clears the slot so an unbound parameter reads its default from `_slot_defaults`. With `object.__setattr__`, the slot now reads `param.Undefined` instead of its default (for example, `None` for `Number.step`) until the parameter is bound to a class. Both forms still allow the parameter to inherit the slot value.
+
 ## Version 2.0
 
 ### Breaking changes

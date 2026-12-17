@@ -1355,6 +1355,27 @@ class TestBatch:
 
         assert calls == [[('a', 1), ('b', 2)]]
 
+    def test_deep_chain_coalesces_bound_inputs_in_batch_call_watchers(self):
+        """A shallow write and a deep write must share the owner's queue."""
+        # At seven frames per hop the rx input arrives near the default
+        # recursion limit, after the direct Parameter has been queued.
+        nodes = [SimpleWatchExample() for _ in range(121)]
+        for upstream, downstream in zip(nodes, nodes[1:]):
+            def forward(event, target=downstream):
+                target.a = event.new
+
+            upstream.param.watch(forward, 'a')
+
+        p = nodes[-1]
+        node = p.param.a.rx() + 1
+        calls = []
+        param.bind(lambda a, b: calls.append((a, b)), node, p.param.b, watch=True)
+        with batch_call_watchers(p):
+            p.b = 3
+            nodes[0].a = 1
+            assert not calls
+        assert calls == [(2, 3)]
+
     def test_batch_exception_still_notifies(self):
         class P(param.Parameterized):
             x = param.Number(default=1)
@@ -1780,6 +1801,40 @@ class TestBatch:
                     p.x = 2
                     raise ValueError('body boom')
 
+    @pytest.mark.parametrize(('kind', 'length'), [
+        ('ref', 180), ('watch', 102), ('watch_values', 102), ('queued', 102),
+    ])
+    def test_unbatched_chain_reaches_tail(self, kind, length):
+        """These chains fit the default recursion budget in Param 2.5.
+
+        Under pytest without coverage the ceilings are about 190 reference
+        hops and 106 watcher hops. An extra frame per hop drops both below
+        these lengths.
+        """
+        class Node(param.Parameterized):
+            value = param.Integer(0, allow_refs=True)
+
+        nodes = [Node()]
+        for _ in range(length):
+            upstream = nodes[-1]
+            if kind == 'ref':
+                nodes.append(Node(value=upstream.param.value))
+                continue
+            nodes.append(Node())
+            if kind == 'watch_values':
+                def forward_value(value, node=nodes[-1]):
+                    node.value = value
+
+                upstream.param.watch_values(forward_value, 'value')
+            else:
+                def forward(event, node=nodes[-1]):
+                    node.value = event.new
+
+                upstream.param.watch(forward, 'value', queued=kind == 'queued')
+
+        nodes[0].value = 1
+        assert all(node.value == 1 for node in nodes)
+
     @pytest.mark.parametrize('kind', ['ref', 'watch'])
     def test_batch_propagates_through_chain_deeper_than_recursion_limit(self, kind):
         # Documented workaround for chains that raise RecursionError
@@ -1873,16 +1928,18 @@ class TestBatch:
         # The earlier write to y keeps its old value in the folded event.
         assert calls == [{'x': (0, 1), 'y': (0, 20)}]
 
-    def test_batch_folded_set_restoring_value_skips_onlychanged_watcher(self):
+    @pytest.mark.parametrize('final', [0, 5])
+    @pytest.mark.parametrize('via_watcher', [True, False])
+    def test_batch_folds_from_first_write_to_final_value(self, final, via_watcher):
         class P(param.Parameterized):
             x = param.Number(default=0)
             y = param.Number(default=0)
             trigger = param.Number(default=0)
 
         p = P()
-        p.param.watch(lambda e: setattr(p, 'y', 0), 'trigger', precedence=0)
+        p.param.watch(lambda e: setattr(p, 'y', final), 'trigger', precedence=0)
         only_y, with_x, every_set = [], [], []
-        p.param.watch(lambda *es: only_y.append(es), 'y', precedence=1)
+        p.param.watch(lambda e: only_y.append((e.old, e.new)), 'y', precedence=1)
         p.param.watch(
             lambda *es: with_x.append({e.name: (e.old, e.new) for e in es}),
             ['x', 'y'], precedence=1,
@@ -1894,13 +1951,36 @@ class TestBatch:
 
         with batch():
             p.y = 5
+            p.y = 10
             p.x = 1
-            p.trigger = 1
+            if via_watcher:
+                p.trigger = 1
+            else:
+                p.y = final
 
-        # y went 0 -> 5 -> 0, so onlychanged watchers only hear about x.
-        assert only_y == []
-        assert with_x == [{'x': (0, 1)}]
-        assert every_set == [{'y': (0, 0)}]
+        assert only_y == ([(0, final)] if final else [])
+        assert with_x == ([{'x': (0, 1), 'y': (0, final)}] if final else [{'x': (0, 1)}])
+        assert every_set == [{'y': (0, final)}]
+
+    @pytest.mark.parametrize('second', [1, 2])
+    def test_batch_keeps_metadata_events_from_distinct_owners(self, second):
+        class P(param.Parameterized):
+            x = param.Number()
+
+        a, b = P(), P()
+        b.param.x.precedence = 0
+        calls = []
+
+        def record(*events):
+            calls.append([(e.cls, e.old, e.new) for e in events])
+
+        for obj in (a, b):
+            obj.param.watch(record, 'x', what='precedence')
+        with batch():
+            a.param.x.precedence = 1
+            b.param.x.precedence = second
+
+        assert calls == [[(a, None, 1), (b, 0, second)]]
 
     def test_batch_set_after_watcher_ran_dispatches_again(self):
         class P(param.Parameterized):
@@ -1917,6 +1997,30 @@ class TestBatch:
             a.x = 2
 
         assert calls == [['x'], ['y']]
+
+    @pytest.mark.parametrize('onlychanged', [True, False])
+    def test_batch_revert_after_watcher_ran(self, onlychanged):
+        """Only the deferred watcher should fold the change and its revert together."""
+        class P(param.Parameterized):
+            x = param.Integer()
+            y = param.Integer()
+
+        def revert(event):
+            if event.new == 1:
+                p.x = 0
+
+        p = P()
+        deferred, seen = [], []
+        p.param.watch(lambda e: deferred.append((e.old, e.new)), 'x', precedence=0)
+        p.param.watch(lambda e: setattr(p, 'x', 1), 'y', precedence=1)
+        p.param.watch(lambda e: seen.append((e.old, e.new)), 'x', precedence=2, onlychanged=onlychanged)
+        p.param.watch(revert, 'x', precedence=3)
+
+        with batch():
+            p.y = 1
+
+        assert seen == [(0, 1), (1, 0)]
+        assert deferred == []
 
     def test_batch_keeps_precedence_order_when_folding(self):
         class P(param.Parameterized):
@@ -1935,6 +2039,105 @@ class TestBatch:
 
         # b-low ran before the write to y, so it hears about it in the next pass.
         assert order == ['b-low', 'a', 'b-high', 'b-low']
+
+    @pytest.mark.parametrize('source_first', [True, False])
+    def test_batch_settles_converging_relays_before_notifying(self, source_first):
+        class P(param.Parameterized):
+            x = param.Integer(0, allow_refs=True)
+            y = param.Integer(0)
+
+        source = P()
+        mid = P(x=source.param.x)
+        target = P(x=param.bind(lambda x, y: x + y, mid.param.x, mid.param.y))
+        calls = []
+        target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
+
+        with batch():
+            if source_first:
+                source.x = 5
+                mid.y = 1
+            else:
+                mid.y = 1
+                source.x = 5
+
+        assert calls == [(0, 6)]
+
+    @pytest.mark.parametrize('chain_first', [True, False])
+    @pytest.mark.parametrize('kind', ['parameter', 'rx', 'mixed'])
+    def test_batch_evaluates_bind_once_across_reference_chain(self, chain_first, kind):
+        """The bind should see only the final inputs, regardless of registration order."""
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        inputs = []
+
+        def total(*values):
+            inputs.append(values)
+            return sum(values)
+
+        chain = [P() for _ in range(11)]
+        refs = [node.param.x for node in chain]
+        if kind == 'rx':
+            refs = [ref.rx() for ref in refs]
+        elif kind == 'mixed':
+            refs[::2] = [ref.rx() for ref in refs[::2]]
+        bound = param.bind(total, *refs)
+        target = P()
+        if not chain_first:
+            target.x = bound
+        for source, follower in zip(chain, chain[1:]):
+            follower.x = source.param.x
+        if chain_first:
+            target.x = bound
+        inputs.clear()
+        calls = []
+        target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
+
+        with batch():
+            chain[0].x = 2
+            chain[0].x = 1
+
+        assert inputs == [(1,) * len(chain)]
+        assert calls == [(0, len(chain))]
+
+    def test_batch_reference_cycle(self):
+        """Competing relays should settle even when two followers refer to each other."""
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        source, a, b = P(), P(), P()
+        a.x = param.bind(max, source.param.x, b.param.x)
+        b.x = a.param.x
+        target = P(x=param.bind(lambda x, y: x + y, source.param.x, b.param.x))
+
+        with batch():
+            source.x = 1
+
+        assert (a.x, b.x, target.x) == (1, 1, 2)
+
+    def test_batch_rewires_reference_during_flush(self):
+        """A relay that already ran can acquire another input during the same flush."""
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        source, follower = P(), P()
+        target = P(x=source.param.x)
+
+        def rewire(x):
+            if x:
+                target.x = follower.param.x
+            return x
+
+        switch = P(x=param.bind(rewire, source.param.x))
+        follower.x = source.param.x.rx() + 1
+        calls = []
+        target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
+
+        with batch():
+            source.x = 2
+
+        assert (switch.x, follower.x, target.x) == (2, 3, 3)
+        assert calls == [(0, 3)]
 
     def test_batch_reference_chain_dispatches_each_follower_once(self):
         class Node(param.Parameterized):
@@ -2018,6 +2221,44 @@ class TestBatch:
             assert ref() is None
         finally:
             gc.enable()
+
+
+@pytest.mark.parametrize(('on_class', 'what'), [(False, 'value'), (False, 'precedence'), (True, 'value')])
+def test_bulk_watch_and_unwatch_keep_a_live_list(on_class, what):
+    """Replacing the list per operation copies a quadratic number of entries."""
+    class P(param.Parameterized):
+        x = param.Number()
+
+    params = P.param if on_class else P().param
+    first = params.watch(int, 'x', what=what)
+    registry = params.x.watchers if on_class or what != 'value' else params.watchers['x']
+    live = registry[what]
+    watchers = [first] + [params.watch(int, 'x', what=what) for _ in range(99)]
+    assert live == watchers
+    for watcher in watchers:
+        assert live[0] is watcher
+        params.unwatch(watcher)
+    assert live == []
+
+
+def test_unwatch_rechecks_position_after_reentrant_equality():
+    """A callback comparison can remove a watcher ahead of the match."""
+    class Callback:
+        def __call__(self, event):
+            pass
+
+        def __eq__(self, other):
+            assert not param.parameterized._watcher_lock.locked()
+            first.remove()
+            return False
+
+    obj = SimpleWatchExample()
+    first = obj.param.watch(Callback(), 'a')
+    match = obj.param.watch(int, 'a')
+    last = obj.param.watch(str, 'a')
+    live = obj.param.watchers['a']['value']
+    match.remove()
+    assert live == [last]
 
 
 def _run_concurrently(fn, n_threads=8):
@@ -2131,6 +2372,42 @@ class TestConcurrentWatcherRegistration:
         assert _run_concurrently(register, 2) == []
         p.param.x.precedence = 1
         assert sorted(calls) == [0, 1]
+
+    @pytest.mark.parametrize('what', ['value', 'precedence'])
+    def test_watch_during_dispatch_starts_with_next_event(self, what, monkeypatch):
+        """Pause the first comparison while another thread registers a watcher."""
+        class P(param.Parameterized):
+            x = param.Number(0)
+
+        p = P()
+        calls = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def changed(event):
+            if event.new == 1:
+                barrier.wait()
+                barrier.wait()
+            return True
+
+        def write(value):
+            if what == 'value':
+                p.x = value
+            else:
+                p.param.x.precedence = value
+
+        def run(i):
+            if i == 0:
+                write(1)
+            else:
+                barrier.wait()
+                p.param.watch(lambda e: calls.append(('late', e.new)), 'x', what=what)
+                barrier.wait()
+
+        monkeypatch.setattr(param.parameterized.Parameters, '_changed', staticmethod(changed))
+        p.param.watch(lambda e: calls.append(('first', e.new)), 'x', what=what)
+        assert _run_concurrently(run, 2) == []
+        write(2)
+        assert calls == [('first', 1), ('first', 2), ('late', 2)]
 
     def test_unwatch_during_comparison_does_not_skip_the_next(self, monkeypatch):
         class P(param.Parameterized):

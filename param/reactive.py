@@ -112,7 +112,7 @@ from functools import cached_property, partial, partialmethod
 from types import FunctionType, MethodType, MappingProxyType
 
 from ._refs import _LiveDependencyInfo, _bump_ref_epoch, _resolve_dep
-from .depends import depends, _depends_impl
+from .depends import depends, _BoundFunction, _depends_impl
 from .display import _display_accessors, _reactive_display_objs
 from .parameterized import (
     Comparator, Parameter, Parameterized, Skip, Undefined, eval_function_with_deps,
@@ -1920,8 +1920,8 @@ class reactive_ops:
         wrapper._rederive = rederive
         wrapper._mark_settling = mark_settling
 
-        self._watch(lambda e: wrapper.param.update(object=True), precedence=-999)
-        self._watch(lambda e: wrapper.param.update(object=False), precedence=999)
+        self._watch(lambda e: wrapper.param.update(object=True))
+        self._watch(lambda e: wrapper.param.update(object=False))
 
         rederive()
 
@@ -2291,6 +2291,11 @@ class reactive_ops:
             For function should accept a single argument, which is the new value
             of the reactive expression. If no function provided, the expression
             is simply evaluated eagerly.
+        queued : bool, optional
+            Defer callbacks triggered by writes to the same source until the
+            current event has been handled.
+        precedence : int, optional
+            Lower values run first. Defaults to 0.
         process_failures : bool, optional
             If True, pass propagated ReactiveError values to the callback.
             Otherwise, skip the callback when the output is a ReactiveError.
@@ -2344,9 +2349,14 @@ class reactive_ops:
 
     def _watch(self, fn=None, onlychanged=True, queued=False, precedence=0, process_failures=False):
         gate = _EqualityGate() if onlychanged else None
-        def cb(value):
+        reactive = self._reactive
+        # Like bind, pass a bound generator through without converting it to async.
+        resolve = eval_function_with_deps if hasattr(reactive, '__bound_function__') else resolve_value
+
+        def notify(*events):
             from .parameterized import async_executor
-            if fn is None:
+            value = resolve(reactive)
+            if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
             if gate is not None and not gate.changed(value):
                 return
@@ -2354,18 +2364,10 @@ class reactive_ops:
                 async_executor(partial(fn, value))
             else:
                 fn(value)
-        reactive = self._reactive
-        if not isinstance(reactive, rx):
-            bound = t.cast('t.Any', bind(cb, reactive, watch=True, process_failures=process_failures))
-            return list(bound._watchers)
 
-        def notify(*events):
-            value = resolve_value(reactive)
-            if process_failures or not isinstance(value, ReactiveError):
-                cb(value)
-
-        # Like bind(watch=True), register at ordinary source-watch priority.
-        return [reactive._subscribe(notify)]
+        if isinstance(reactive, rx):
+            return [reactive._subscribe(notify, precedence=precedence, queued=queued)]
+        return watch_ref(reactive, notify, precedence=precedence, queued=queued)
 
     def unwatch(self, watcher) -> None:
         """
@@ -2440,28 +2442,28 @@ def _first_reactive_error(args, kwargs):
 def bind(
     function: Callable[_P, Generator[_Y, t.Any, t.Any]], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, Generator[_Y, t.Any, t.Any]]: ...
+) -> _BoundFunction[_P, Generator[_Y, t.Any, t.Any]]: ...
 
 
 @t.overload
 def bind(
     function: Callable[_P, AsyncGenerator[_Y, t.Any]], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, AsyncGenerator[_Y, t.Any]]: ...
+) -> _BoundFunction[_P, AsyncGenerator[_Y, t.Any]]: ...
 
 
 @t.overload
 def bind(
     function: Callable[_P, Coroutine[t.Any, t.Any, _R]], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, Coroutine[t.Any, t.Any, _R]]: ...
+) -> _BoundFunction[_P, Coroutine[t.Any, t.Any, _R]]: ...
 
 
 @t.overload
 def bind(
     function: Callable[_P, _R], *args: t.Any,
     watch: bool = False, process_failures: bool = False, **kwargs: t.Any
-) -> Callable[_P, _R]: ...
+) -> _BoundFunction[_P, _R]: ...
 
 
 def bind(
@@ -3223,7 +3225,7 @@ class rx:
         self._resolve_generation_ = 0
         self._finished_generation_ = 0
         self._upstream_awaiting_cache: tuple[tuple[int, int], bool] | None = None
-        self._ancestor_params_cache: dict[Parameter, None] | None = None
+        self._ancestor_params_cache: dict[int, Parameter] | None = None
         self._skipped = False
         self._settle_count = 0
         self._input_generations: dict[t.Any, int] | None = None
@@ -3595,9 +3597,9 @@ class rx:
         if self._trigger:
             ps.append(self._trigger.param.value)
         seen = {id(p) for p in ps}
-        for p in self._ancestor_params:
-            if id(p) not in seen:
-                seen.add(id(p))
+        for key, p in self._ancestor_params.items():
+            if key not in seen:
+                seen.add(key)
                 ps.append(p)
         for ref in _expand_inputs(dep for _, dep in self._operation_inputs):
             if id(ref) not in seen:
@@ -3632,7 +3634,7 @@ class rx:
         return t.cast('list[Parameter]', self._params_cache)
 
     @property
-    def _ancestor_params(self) -> dict[Parameter, None]:
+    def _ancestor_params(self) -> dict[int, Parameter]:
         """
         The ``_params`` of every node along ``_prev``, nearest first.
 
@@ -3645,9 +3647,9 @@ class rx:
             return cached
         prev = self._prev
         if prev is None:
-            union: dict[Parameter, None] = {}
+            union: dict[int, Parameter] = {}
         else:
-            union = dict.fromkeys(prev._params)
+            union = {id(p): p for p in prev._params}
             union.update(prev._ancestor_params)
         self._ancestor_params_cache = union
         return union
@@ -3816,10 +3818,16 @@ class rx:
         self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
+        current = _param_batch.get()
+        if current is not None and not current.active:
+            current = None
         for node in self._downstream(*seeds, invalidated=invalidated, settled=settled):
             # An async completion invalidates readers, not the result just published.
             if settled and node is self:
                 continue
+            if current is not None and node._subscribers and not node._dirty:
+                # An intermediate read can overwrite the last settled value.
+                current.rx_values.setdefault(node, node._current_)
             if redefined and not node._dirty and node._error_state is None:
                 node._redefined = True
             if node._prev is None and node._operation is None:
@@ -4048,12 +4056,15 @@ class rx:
         publish = partial(self._publish_redefine, snapshots)
         for watcher in invalidation.subscribers:
             if current is not None:
-                if id(watcher) in current.redefinitions:
+                if watcher._order in current.redefinitions:
                     continue
-                current.redefinitions[id(watcher)] = publish
+                current.redefinitions[watcher._order] = publish
             node = watcher.inst
             if node not in snapshots:
-                snapshots[node] = (before if node is self else node._peek(), node._settle_count, [])
+                previous = before if node is self else node._peek()
+                if current is not None:
+                    previous = current.rx_values.get(node, previous)
+                snapshots[node] = (previous, node._settle_count, [])
             snapshots[node][2].append(watcher)
         self._mark_dirty(invalidation.dirty, redefined=True)
         if dispose:

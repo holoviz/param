@@ -150,7 +150,7 @@ class _LiveDependencyInfo(dict):
         super().__init__(info, dependencies=args, kw=self.refs, watch=watch, on_init=on_init)
 
 
-def _resolve_dep(reference, arg) -> list[Parameter]:
+def _resolve_dep(reference, arg, snapshot=False) -> list[Parameter]:
     if isinstance(arg, _pm.Parameter):
         return [arg]
     if isinstance(arg, str):
@@ -158,14 +158,28 @@ def _resolve_dep(reference, arg) -> list[Parameter]:
         if owner is None:
             msg = f'Cannot resolve reference {arg!r} on {reference!r} since it is not a method.'
             raise ValueError(msg)
+        return _pm._resolve_spec_ref(owner, arg, snapshot)
+    return _pm._resolve_refs(arg, False, snapshot)
+
+
+def _resolve_class_dep(reference, arg) -> list[Parameter]:
+    """
+    Resolve a dependency of a method owned by a class. Such specs are
+    resolved strictly, since a class cannot watch metadata or sub-objects
+    that are missing now or replaced later.
+    """
+    if isinstance(arg, str):
+        owner: t.Any = _pm.get_method_owner(reference)
+        target: t.Any
         if arg in owner.param:
-            arg = owner.param[arg]
+            target = owner.param[arg]
         elif '.' in arg:
-            path = arg.split('.')
-            arg = owner
-            for attr in path[:-1]:
-                arg = getattr(arg, attr)
-            arg = arg.param[path[-1]]
+            *path, last = arg.split('.')
+            target = owner
+            for attr in path:
+                target = getattr(target, attr)
+            target = target.param[last]
         else:
-            arg = getattr(owner, arg)
+            target = getattr(owner, arg)
+        arg = target
     return _pm.resolve_ref(arg)

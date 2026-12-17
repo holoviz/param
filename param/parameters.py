@@ -33,13 +33,14 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
+from functools import wraps
 from os import PathLike
 from threading import local
 
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
     String, Undefined, UndefinedType, get_logger, instance_descriptor, _dt_types,
-    _int_types
+    _int_types, _EMPTY_SLOT
 )
 from ._utils import (
     ParamDeprecationWarning as _ParamDeprecationWarning,
@@ -302,6 +303,50 @@ def get_soft_bounds(
         u = su
 
     return (l, u)
+
+
+def _numeric_constraints(cls):
+    """Avoid an AttributeError per omitted slot during numeric validation."""
+    # Named reads let Python specialize each slot access; getattr on the
+    # slot name would also slow down every concrete constraint read.
+    def bounds(p):
+        value = p._param__bounds
+        return p._slot_default('bounds') if value is _EMPTY_SLOT else value
+
+    def softbounds(p):
+        value = p._param__softbounds
+        return p._slot_default('softbounds') if value is _EMPTY_SLOT else value
+
+    def inclusive_bounds(p):
+        value = p._param__inclusive_bounds
+        return p._slot_default('inclusive_bounds') if value is _EMPTY_SLOT else value
+
+    def step(p):
+        value = p._param__step
+        return p._slot_default('step') if value is _EMPTY_SLOT else value
+
+    # Keep raw access for inheritance and serialization. A read must never
+    # turn an omitted constraint into an explicit override.
+    slots = {}
+    for read in (bounds, softbounds, inclusive_bounds, step):
+        key = read.__name__
+        slot = vars(cls)[key]
+        slots[key] = f'_param__{key}'
+        setattr(cls, slots[key], slot)
+        setattr(cls, key, property(read, slot.__set__, slot.__delete__))
+    cls._raw_slots = slots
+
+    # Initialize before a subclass can assign a constraint, even if it
+    # does so before calling super().__init__().
+    @wraps(cls.__init__)
+    def new(subclass, *args, **kwargs):
+        param = object.__new__(subclass)
+        for raw in slots.values():
+            object.__setattr__(param, raw, _EMPTY_SLOT)
+        return param
+
+    cls.__new__ = staticmethod(new)
+    return cls
 
 
 class Infinity:
@@ -755,6 +800,7 @@ class Dynamic(Parameter[_T]):
             return gen
 
 
+@_numeric_constraints
 class Number(Dynamic[_T]):
     """
     A numeric :class:`Dynamic` Parameter, with a default value and optional bounds.
@@ -1818,6 +1864,7 @@ class XYCoordinates(NumericTuple[_T]):
         )
 
 
+@_numeric_constraints
 class Range(NumericTuple[_T]):
     """A numeric range with optional bounds and softbounds."""
 

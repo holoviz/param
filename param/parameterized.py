@@ -3410,7 +3410,7 @@ class Parameters:
         # through the watcher's bound callback. Resume when that source loads.
         for _, watcher in private.ref_watchers:
             source = watcher.inst
-            if source is not None and '_param__private' not in vars(source):
+            if isinstance(source, Parameterized) and '_param__private' not in vars(source):
                 vars(source).setdefault('_param__restore_refs', []).append(self_)
                 return
 

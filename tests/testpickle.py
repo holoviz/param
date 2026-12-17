@@ -88,6 +88,7 @@ def test_load_legacy_parameter():
     assert n.bounds is None
 
 
+# The 2.5.0 pickles depend on this class's module path and parameter names.
 class RefPair(param.Parameterized):
     a = param.Integer(allow_refs=True)
     b = param.Integer(allow_refs=True)
@@ -108,6 +109,17 @@ def test_unpickle_grouped_refs(fixture, expected):
     assert (dst.a, dst.b) == (10, expected)
     dst.b = 30
     assert not src.param.watchers['b']['value']
+
+
+def test_unpickle_grouped_ref_chain():
+    """The middle object is both a grouped target and the source of another pair."""
+    path = Path(__file__).parent / 'pickles' / 'chain-2.5.0.pkl'
+    src, mid, dst = pickle.loads(path.read_bytes())
+    dst.a = 10
+    mid.a = 20
+    src.b = 30
+    assert (mid.a, mid.b) == (20, 30)
+    assert (dst.a, dst.b) == (10, 30)
 
 
 def test_unpickle_grouped_nested_refs():

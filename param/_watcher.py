@@ -96,13 +96,14 @@ class _WatchState:
 class _WatchStates(dict):
     """Index states by object id. Count active flags to skip lookups on ordinary writes."""
 
-    __slots__ = ('owner', 'active', 'depth')
+    __slots__ = ('owner', 'active', 'depth', 'probe_every_dispatch')
 
     def __init__(self, owner: int | None):
         super().__init__()
         self.owner = owner
         self.active = 0
         self.depth = 0
+        self.probe_every_dispatch = False
 
 
 # Reuse the mapping to avoid a ContextVar.set on every update. Threads
@@ -186,13 +187,17 @@ _param_batch: contextvars.ContextVar[_Batch | None] = contextvars.ContextVar(
 )
 
 
-def _should_batch_nested_watchers() -> bool:
+def _should_batch_nested_watchers(states: _WatchStates) -> bool:
     current = _param_batch.get()
     if current is not None and current.active:
         return False
-    # Reserve room for the hops between probes, the drain and user callbacks.
+    # Once the stack is half full, a few expensive callbacks could exhaust it
+    # between samples. Check each dispatch and leave room for the drain.
     limit = sys.getrecursionlimit()
     try:
+        if not states.probe_every_dispatch:
+            sys._getframe(limit // 2)
+            states.probe_every_dispatch = True
         sys._getframe(max(limit - 250, limit // 2))
     except ValueError:
         return False

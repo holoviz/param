@@ -1675,6 +1675,19 @@ class TestBatch:
 
         assert log == [('a', 5), ('b', 2)]
 
+    def test_batch_delivers_queued_write_in_next_pass(self):
+        """A queued write must not replace an event from the block itself."""
+        p = SimpleWatchExample()
+        calls = []
+        p.param.watch(lambda e: setattr(p, 'b', 10), 'a', queued=True)
+        p.param.watch(lambda e: calls.append((e.old, e.new)), 'b', precedence=1)
+
+        with batch():
+            p.a = 1
+            p.b = 5
+
+        assert calls == [(0, 5), (5, 10)]
+
     def test_batch_delivers_a_cascading_sets_settled_value_not_a_mix(self):
         # A watcher on `a` sets an attribute on an unrelated `b` as a side
         # effect; a callback watching two of `b`'s parameters must see the
@@ -2729,6 +2742,22 @@ class TestDeepChains:
         assert all(node.value == 1 for node in nodes)
         assert calls[:-1] == [1] * (n - 1)
 
+    def test_watch_chain_with_nested_helpers(self):
+        """A watcher can use many stack frames before it sets the next value (#1236)."""
+        nodes = [self.Node() for _ in range(1000)]
+
+        def forward(node, value, depth):
+            if depth:
+                return forward(node, value, depth - 1)
+            node.value = value
+
+        for src, dst in zip(nodes, nodes[1:]):
+            src.param.watch(lambda e, dst=dst: forward(dst, e.new, k), 'value')
+
+        for k in range(101):
+            nodes[0].value = k + 1
+            assert nodes[-1].value == k + 1
+
     @pytest.mark.parametrize(('context', 'length'), [(batch, 1), (nullcontext, sys.getrecursionlimit())])
     def test_queued_side_effect_waits_for_sibling_watchers(self, context, length):
         """A queued write must wait for siblings in both automatic and explicit batches."""
@@ -2842,4 +2871,6 @@ class TestDeepChains:
         nodes[-1].param.watch(lambda e: 1 / 0, 'value')
         with pytest.raises(ZeroDivisionError):
             src.value = 1
-        assert param._watcher._watch_states.get().depth == 0
+        states = param._watcher._watch_states.get()
+        assert states.depth == 0
+        assert not states.probe_every_dispatch

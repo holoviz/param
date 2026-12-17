@@ -2770,14 +2770,25 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
 
     def _in_objects(self, value) -> bool:
         """Like ``in``, but skip comparisons that raise TypeError or ValueError."""
+        # Match the values exposed by ListProxy, not e.g. a Series index.
         objects = self._objects
-        try:
-            return value in objects
-        except (TypeError, ValueError):
-            if any(obj is value for obj in objects):
-                return True
+        if type(objects) is not list:
+            objects = list(objects)
+        ndarray = getattr(sys.modules.get('numpy'), 'ndarray', None)
+        numeric_array = ndarray is type(value) and value.size > 1 and value.dtype.kind in 'biufc'
+        if not numeric_array:
+            try:
+                return value in objects
+            except (TypeError, ValueError):  # cleanup: ignore[silent-except] Retry each choice separately.
+                pass
+        if any(obj is value for obj in objects):
+            return True
 
         for obj in objects:
+            # Elementwise equality cannot give a scalar truth value here,
+            # and broadcasting (n, 1) against (n,) would allocate n² booleans.
+            if numeric_array and ndarray is type(obj) and obj.dtype.kind in 'biufc':
+                continue
             try:
                 if obj == value:
                     return True

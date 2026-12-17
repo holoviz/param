@@ -1,5 +1,6 @@
 """Unit test for Parameterized."""
 import abc
+import asyncio
 import contextvars
 import inspect
 import re
@@ -335,6 +336,96 @@ class TestParameterized(unittest.TestCase):
         assert testpo.param['const'].constant
         assert TestPO.param['const'].constant
         assert TestPO.param['const'].default not in (670, 891)
+
+    def test_edit_constant_does_not_modify_parameters(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            testpo.const = 2
+            assert testpo.param['const'].constant
+            assert TestPO.param['const'].constant
+            with pytest.raises(TypeError, match="Read-only parameter 'ro'"):
+                testpo.ro = 'changed'
+        assert testpo.const == 2
+
+    def test_edit_constant_does_not_leak_to_other_instance(self):
+        a, b = TestPO(), TestPO()
+        initial = b.const
+        with edit_constant(a):
+            with pytest.raises(TypeError, match="Constant parameter 'const'"):
+                b.const = 5
+        assert b.const == initial
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            b.const = 6
+
+    def test_edit_constant_does_not_leak_to_other_thread(self):
+        testpo = TestPO()
+        with edit_constant(testpo), ThreadPoolExecutor(max_workers=1) as pool:
+            # Free-threaded builds inherit the context by default.
+            ctx = contextvars.copy_context()
+            future = pool.submit(ctx.run, setattr, testpo, 'const', 5)
+            with pytest.raises(TypeError, match="Constant parameter 'const'"):
+                future.result()
+            testpo.const = 6
+        assert testpo.const == 6
+
+    def test_edit_constant_exit_out_of_order(self):
+        a, b = TestPO(), TestPO()
+        cm_a, cm_b = edit_constant(a), edit_constant(b)
+        cm_a.__enter__()
+        cm_b.__enter__()
+        cm_a.__exit__(None, None, None)
+        b.const = 7
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            a.const = 7
+        cm_b.__exit__(None, None, None)
+        assert b.const == 7
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            b.const = 8
+
+    def test_edit_constant_nested_same_object(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            with edit_constant(testpo):
+                testpo.const = 2
+            testpo.const = 3
+        assert testpo.const == 3
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            testpo.const = 4
+
+    def test_edit_constant_does_not_outlive_block_in_copied_context(self):
+        testpo = TestPO()
+        with edit_constant(testpo):
+            ctx = contextvars.copy_context()
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            ctx.run(setattr, testpo, 'const', 2)
+
+    def test_edit_constant_does_not_invalidate_init_cache(self):
+        """Instances created during an edit must still capture their constant defaults."""
+        class P(param.Parameterized):
+            c = param.Integer(0, constant=True)
+
+        p = P()
+        cache = P._param__private.init_cache
+        with edit_constant(p):
+            p.c = 1
+            other = P()
+        assert P._param__private.init_cache is cache
+
+        P.c = 2
+        assert other.c == 0
+
+    def test_edit_constant_batched_ref_preserves_constant_metadata(self):
+        class P(param.Parameterized):
+            value = param.Integer(constant=True, allow_refs=True)
+
+        source = param.rx(1)
+        p = P(value=source + 1)
+        changes = []
+        p.param.watch(changes.append, 'value', what='constant')
+        with param.batch():
+            source.rx.value = 2
+        assert p.value == 3
+        assert changes == []
 
     def test_edit_constant_does_not_mutate_cls_value_if_not_constant(self):
         # Regression https://github.com/holoviz/param/issues/1100
@@ -975,6 +1066,19 @@ class TestParameterized(unittest.TestCase):
         assert p.const.name == 'FOO2'
         assert p.ro_i.name.startswith('ParamClass0')
         assert p.const_i.name == 'FOO2'
+
+
+async def test_edit_constant_does_not_leak_to_child_task():
+    p = TestPO()
+
+    async def set_const():
+        p.const = 5
+
+    with edit_constant(p):
+        with pytest.raises(TypeError, match="Constant parameter 'const'"):
+            await asyncio.create_task(set_const())
+        p.const = 6
+    assert p.const == 6
 
 
 class some_fn(param.ParameterizedFunction):

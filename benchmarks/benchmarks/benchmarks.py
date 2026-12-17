@@ -1,6 +1,8 @@
 # Write the benchmarking functions here.
 # See "Writing benchmarks" in the asv docs for more information.
 
+import os
+
 import param
 
 
@@ -635,6 +637,29 @@ class WatcherSuite:
 
     def time_trigger(self):
         self.p.x0 += 1
+
+
+class ResolvePathSuite:
+
+    def setup(self):
+        directory, filename = os.path.split(os.path.abspath(__file__))
+
+        class P(param.Parameterized):
+            path = param.Path(filename, search_paths=[directory], check_exists=True)
+
+        self.P = P
+        self.p = P()
+        self.parameter = P.param.path
+        self.filename = filename
+
+    def time_class_read(self):
+        _ = self.P.path
+
+    def time_instance_read(self):
+        _ = self.p.path
+
+    def time_validate(self):
+        self.parameter._validate(self.filename)
 
 
 # Parameter types exercised by the value get/set suites below, as

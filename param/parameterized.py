@@ -2393,7 +2393,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 "An event cannot be triggered for an unbound parameter."
             )
         event = Event(what=attribute, name=self.name, obj=None, cls=self.owner, old=old, new=new, type=None)
-        self.owner.param._dispatch_event(self.watchers[attribute], event)
+        # Value dispatch snapshots with sorted(); metadata keeps registration order.
+        self.owner.param._dispatch_event(self.watchers[attribute].copy(), event)
         if _batch_queue(self.owner) is None:
             self.owner.param._batch_call_watchers()
 
@@ -4965,27 +4966,27 @@ class Parameters:
             else:
                 param_watchers = self_[parameter_name].watchers
 
-            # Comparing watchers can run user code. Build the replacement
-            # outside the lock and retry if another writer got there first.
             while True:
-                old = param_watchers.get(what, ())
-                if action == 'append':
-                    watchers = [*old, watcher]
-                else:
-                    # Matches by value (Watcher is a namedtuple), which is
-                    # what lets unwatch keep working on a Watcher rebuilt
-                    # with the same fields, e.g. by Parameterized.__setstate__
-                    # after a copy or unpickle. Missing is a no-op.
+                old = param_watchers.get(what, [])
+                index = None
+                if action == 'remove':
+                    # Match by value for copied or unpickled watchers. Equality
+                    # can run user code, so keep it outside the lock.
                     try:
-                        index = old.index(watcher)
+                        index = old.index(watcher, 0, len(old))
                     except ValueError:
                         break
-                    watchers = [*old[:index], *old[index + 1:]]
                 pending = _thread_state.watcher_swaps = []
                 try:
                     with _watcher_lock:
-                        swapped = param_watchers.get(what, ()) is old
-                        if swapped:
+                        # Appends preserve the index. Only another removal
+                        # replaces the list and requires a fresh lookup.
+                        swapped = index is None or param_watchers.get(what) is old
+                        if index is None:
+                            param_watchers.setdefault(what, old).append(watcher)
+                        elif swapped:
+                            watchers = old.copy()
+                            del watchers[index]
                             param_watchers[what] = watchers
                 finally:
                     del _thread_state.watcher_swaps

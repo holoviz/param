@@ -295,6 +295,22 @@ class TestWatch(unittest.TestCase):
         obj.param.update(a=0, b=0)
         self.assertEqual(accumulator.call_count(), 1)
 
+    def test_bulk_watch_does_not_copy_the_list_on_each_append(self):
+        """Count entries copied on list replacement rather than timing registration."""
+        obj = SimpleWatchExample()
+        watch = obj.param.watch
+        n = 100
+        copied = 0
+        previous = []
+        for _ in range(n):
+            watch(int, 'a')
+            current = obj.param.watchers['a']['value']
+            if current is not previous:
+                copied += len(previous)
+                previous = current
+        assert len(previous) == n
+        assert copied <= 2 * n
+
     def test_watcher_remove_only_removes_one_registration(self):
         # Two watchers registered with identical fields (same callback,
         # same parameter, same options) are tuple-equal. Removing one
@@ -2178,6 +2194,42 @@ class TestConcurrentWatcherRegistration:
         assert _run_concurrently(register, 2) == []
         p.param.x.precedence = 1
         assert sorted(calls) == [0, 1]
+
+    @pytest.mark.parametrize('what', ['value', 'precedence'])
+    def test_watch_during_dispatch_starts_with_next_event(self, what, monkeypatch):
+        """Pause the first comparison while another thread registers a watcher."""
+        class P(param.Parameterized):
+            x = param.Number(0)
+
+        p = P()
+        calls = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def changed(event):
+            if event.new == 1:
+                barrier.wait()
+                barrier.wait()
+            return True
+
+        def write(value):
+            if what == 'value':
+                p.x = value
+            else:
+                p.param.x.precedence = value
+
+        def run(i):
+            if i == 0:
+                write(1)
+            else:
+                barrier.wait()
+                p.param.watch(lambda e: calls.append(('late', e.new)), 'x', what=what)
+                barrier.wait()
+
+        monkeypatch.setattr(param.parameterized.Parameters, '_changed', staticmethod(changed))
+        p.param.watch(lambda e: calls.append(('first', e.new)), 'x', what=what)
+        assert _run_concurrently(run, 2) == []
+        write(2)
+        assert calls == [('first', 1), ('first', 2), ('late', 2)]
 
     def test_unwatch_during_comparison_does_not_skip_the_next(self, monkeypatch):
         class P(param.Parameterized):

@@ -3615,13 +3615,14 @@ class Parameters:
                         obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
                     )
                     obj._param__private.dynamic_watchers[method].append(watcher)
-        if init:
-            for method in class_param._depends['on_init']:
-                m = getattr(obj, method)
-                if iscoroutinefunction(m):
-                    async_executor(m)
+
+        if init and (names := class_param._depends['on_init']):
+            # Two names can refer to the same bound method.
+            for callback in dict.fromkeys(getattr(obj, name) for name in names):
+                if iscoroutinefunction(callback):
+                    async_executor(callback)
                 else:
-                    m()
+                    callback()
 
     def _resolve_dynamic_deps(
         self, obj: Parameterized, dynamic_dep: Parameter, param_dep: PInfo, attribute: str | None = None
@@ -5691,10 +5692,10 @@ class ParameterizedMetaclass(type):
                     and dinfo.get('watch')):
                     _inherited.append(dep)
             for dname in cls.param._depends['on_init']:
+                if dname in _on_init or dname in _inherited_on_init:
+                    continue
                 method = getattr(mcs, dname, None)
-                dinfo = getattr(method, '_dinfo', {'on_init': False})
-                if (dname not in _on_init and dname not in _inherited_on_init
-                    and dinfo.get('on_init')):
+                if getattr(method, '_dinfo', {}).get('on_init'):
                     _inherited_on_init.append(dname)
 
         param_ns._depends = {

@@ -269,68 +269,59 @@ class TestParamDepends:
         assert a.value == 2
 
     def test_param_depends_on_init_without_watch(self):
-        class A(param.Parameterized):
+        calls = []
 
-            a = param.Parameter()
-            value = param.Integer()
-            no_args_value = param.Integer()
+        class A(param.Parameterized):
+            a = param.Integer()
 
             @param.depends('a', on_init=True)
             def callback(self):
-                self.value += 1
+                calls.append(self.a)
 
             @param.depends(on_init=True)
             def no_args_callback(self):
-                self.no_args_value += 1
+                calls.append('no_args')
 
-        assert len(A.param._depends['watch']) == 0
+        a = A(a=1)
+        assert calls == [1, 'no_args']
 
-        a = A()
-        assert a.value == 1
-        assert a.no_args_value == 1
+        a.a = 2
+        assert calls == [1, 'no_args']
 
-        a.a = True
-        assert a.value == 1
-        assert a.no_args_value == 1
+    @pytest.mark.parametrize('watch', [False, True])
+    async def test_param_depends_async_on_init(self, watch):
+        calls = []
 
-    async def test_param_depends_async_on_init(self):
         class A(param.Parameterized):
+            a = param.Integer()
 
-            a = param.Parameter()
-
-            value = param.Integer()
-
-            @param.depends('a', watch=True, on_init=True)
+            @param.depends('a', watch=watch, on_init=True)
             async def callback(self):
-                self.value += 1
+                calls.append(self.a)
 
-        a = A()
-        await asyncio.sleep(0.01)
-        assert a.value == 1
+        a = A(a=1)
+        await asyncio.sleep(0)
+        assert calls == [1]
 
-        a.a = True
-        await asyncio.sleep(0.01)
-        assert a.value == 2
+        a.a = 2
+        await asyncio.sleep(0)
+        assert calls == ([1, 2] if watch else [1])
 
-    async def test_param_depends_async_on_init_without_watch(self):
+    @pytest.mark.parametrize('watch', [False, True])
+    def test_param_depends_on_init_alias_runs_once(self, watch):
+        calls = []
+
         class A(param.Parameterized):
+            a = param.Integer()
 
-            a = param.Parameter()
-            value = param.Integer()
+            @param.depends('a', watch=watch, on_init=True)
+            def callback(self):
+                calls.append(self.a)
 
-            @param.depends('a', on_init=True)
-            async def callback(self):
-                self.value += 1
+            alias = callback
 
-        assert len(A.param._depends['watch']) == 0
-
-        a = A()
-        await asyncio.sleep(0.01)
-        assert a.value == 1
-
-        a.a = True
-        await asyncio.sleep(0.01)
-        assert a.value == 1
+        A(a=1)
+        assert calls == [1]
 
     def test_param_depends_on_init_subclassing(self):
         calls = []
@@ -374,10 +365,10 @@ class TestParamDepends:
         assert calls == ['C.init_only']
 
         class D(A):
-            @param.depends('a')
             def init_only(self):
                 calls.append('D.init_only')
 
+            @param.depends('a', watch=True)
             def watched_init(self):
                 calls.append('D.watched_init')
 
@@ -385,7 +376,7 @@ class TestParamDepends:
         d = D()
         assert calls == []
         d.a = 1
-        assert calls == []
+        assert calls == ['D.watched_init']
 
     def test_param_nested_depends_value_unchanged(self):
         class A(param.Parameterized):
@@ -1696,6 +1687,23 @@ class TestParamDependsReferences:
             p.a = 10
             p.b = 20
         assert calls == [30]
+
+    @pytest.mark.parametrize('watch', [False, True])
+    def test_method_on_init_with_rx_dependency(self, p, watch):
+        expr = p.param.a.rx() + 1
+
+        class Q(param.Parameterized):
+            calls = param.List()
+
+            @param.depends(expr, watch=watch, on_init=True)
+            def record(self):
+                self.calls.append(expr.rx.value)
+
+        q = Q()
+        assert q.calls == [2]
+        expr.rx.redefine(p.param.b.rx() + 1)
+        p.b = 4
+        assert q.calls == ([2, 3, 5] if watch else [2])
 
     def test_method_on_rx(self, p):
         expr = p.param.a.rx() + p.param.b

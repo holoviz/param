@@ -533,6 +533,68 @@ def test_selector_incomparable_choices(library, choices, selector, named, check_
         assert list(p.param.s.objects) == [first, second, other]
 
 
+@pytest.mark.parametrize('match', [True, False])
+def test_selector_does_not_broadcast_array_choices(match):
+    """Comparing (n, 1) and (n,) choices must not allocate an n by n array."""
+    np = pytest.importorskip('numpy')
+    tracemalloc = pytest.importorskip('tracemalloc')
+    if tracemalloc.is_tracing():
+        pytest.skip('Requires an isolated tracemalloc peak')
+    n = 4000
+    value = np.arange(n)
+    column = value[:, None]
+    choices = [column, column.copy(), value] if match else [np.ones(2), column]
+
+    class P(param.Parameterized):
+        s = param.Selector(objects=choices)
+
+    p = P()
+    tracemalloc.start()
+    try:
+        if match:
+            p.s = value
+            assert p.s is value
+        else:
+            with pytest.raises(ValueError, match='does not accept'):
+                p.s = value
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < n * n
+
+
+def test_selector_accepts_equal_single_element_array():
+    np = pytest.importorskip('numpy')
+    value = np.array([1])
+    s = param.Selector(objects=[value.copy()], default=value)
+    assert s.default is value
+
+
+def test_selector_checks_series_values_not_index():
+    pd = pytest.importorskip('pandas')
+
+    class P(param.Parameterized):
+        s = param.Selector(objects=['a', 'b'])
+
+    p = P()
+    p.param.s.objects = pd.Series(['a', 'b'])
+    p.s = 'b'
+    with pytest.raises(ValueError, match='does not accept'):
+        p.s = 1
+
+
+def test_selector_ignores_custom_list_membership():
+    class AlwaysContains(list):
+        def __contains__(self, value):
+            return True
+
+    class P(param.Parameterized):
+        s = param.Selector(objects=AlwaysContains(['a', 'b']))
+
+    with pytest.raises(ValueError, match='does not accept'):
+        P().s = 'c'
+
+
 @pytest.mark.parametrize('error', [TypeError, ValueError])
 def test_selector_equal_default_after_incomparable_choice(error):
     """A later choice can match by equality even if an earlier comparison raises."""

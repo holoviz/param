@@ -4175,6 +4175,12 @@ class Parameters:
                 if watcher.queued:
                     with _batch_call_watchers(self_or_cls, run=False):
                         self_._execute_watcher(watcher, events)
+                elif watcher.mode == 'args' and not watcher._is_coroutine:
+                    # Avoid an extra Python frame per hop in a synchronous chain.
+                    try:
+                        watcher.fn(*events)
+                    except Skip:
+                        continue
                 else:
                     self_._execute_watcher(watcher, events)
             except Exception as exc:

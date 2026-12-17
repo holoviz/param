@@ -1780,6 +1780,24 @@ class TestBatch:
                     p.x = 2
                     raise ValueError('body boom')
 
+    @pytest.mark.parametrize(('kind', 'length'), [('ref', 180), ('watch', 102)])
+    def test_unbatched_chain_reaches_tail(self, kind, length):
+        """Both chains fit the default recursion budget in Param 2.5."""
+        class Node(param.Parameterized):
+            value = param.Integer(0, allow_refs=True)
+
+        nodes = [Node()]
+        for _ in range(length):
+            upstream = nodes[-1]
+            if kind == 'ref':
+                nodes.append(Node(value=upstream.param.value))
+            else:
+                nodes.append(Node())
+                upstream.param.watch(lambda e, node=nodes[-1]: setattr(node, 'value', e.new), 'value')
+
+        nodes[0].value = 1
+        assert all(node.value == 1 for node in nodes)
+
     @pytest.mark.parametrize('kind', ['ref', 'watch'])
     def test_batch_propagates_through_chain_deeper_than_recursion_limit(self, kind):
         # Documented workaround for chains that raise RecursionError

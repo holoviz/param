@@ -38,7 +38,7 @@ from os import PathLike
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
     String, Undefined, UndefinedType, get_logger, instance_descriptor, _dt_types,
-    _int_types, _context_value, _event_modes
+    _int_types
 )
 from ._utils import (
     ParamDeprecationWarning as _ParamDeprecationWarning,
@@ -55,6 +55,7 @@ from ._utils import (
     _abbreviate_paths,
     _to_datetime,
 )
+from ._watcher import _local_watch_state
 
 #-----------------------------------------------------------------------------
 # Utilities
@@ -1509,8 +1510,10 @@ class Event(Boolean):
 
     @instance_descriptor
     def __set__(self, obj, val):
-        modes = _context_value(_event_modes)
-        mode = self._mode if modes is None else modes.get(id(self), self._mode)
+        state = _local_watch_state(self.owner if obj is None else obj)
+        mode = self._mode
+        if state is not None and state.event_modes and self.name is not None:
+            mode = state.event_modes.get(self.name, mode)
         if mode in ['set-reset', 'set']:
             super().__set__(obj, val)
         if mode in ['set-reset', 'reset']:

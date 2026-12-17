@@ -14,7 +14,6 @@ import contextvars
 import copy
 import datetime as dt
 import enum
-import heapq
 import inspect
 import numbers
 import operator
@@ -26,7 +25,7 @@ import types
 import typing as t
 import warnings
 import weakref
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from inspect import getfullargspec
 
 from collections import defaultdict, namedtuple, OrderedDict
@@ -88,12 +87,24 @@ from ._utils import (
     _is_auto_name,
     _is_mutable_container,
     _recursive_repr,
+    _thread_state,
     _to_async_gen,
     _validate_error_prefix,
     accept_arguments,
     iscoroutinefunction,
     descendents,  # noqa: F401
     gen_types,
+)
+from ._watcher import (
+    _Batch,
+    _WatchState,
+    _batch_call_watchers,
+    _batch_queue,
+    _flush_batch,
+    _get_watch_state,
+    _is_triggering,
+    _local_watch_state,
+    _param_batch,
 )
 
 _IS_PYPY = sys.implementation.name == "pypy"
@@ -223,6 +234,18 @@ def transform_reference(arg):
             break
         arg = transform(arg)
     return arg
+
+
+_watcher_lock = threading.Lock()
+
+# Rewiring also removes and installs watchers on other objects. Serialize
+# by target, using stripes to keep locks out of instance and pickle state.
+_rewire_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _rewire_lock(obj) -> threading.RLock:
+    return _rewire_locks[(id(obj) >> 4) % len(_rewire_locks)]
+
 
 def _register_weak_listener(store: set, callback: Callable[..., t.Any]) -> None:
     ref_type = weakref.WeakMethod if inspect.ismethod(callback) else weakref.ref
@@ -611,38 +634,6 @@ def logging_level(level: str) -> Generator[None, None, None]:
 
 
 @contextmanager
-def _batch_call_watchers(parameterized, enable=True, run=True):
-    """Manage batching of watcher calls with optional queueing and execution.
-
-    This internal version of `batch_call_watchers` allows control over whether
-    events are queued and whether accumulated watchers are executed upon exit.
-
-    Parameters
-    ----------
-    parameterized : object
-        The object whose watchers are being managed.
-    enable : bool, optional
-        If `True`, enable batching of events. Defaults to `True`.
-    run : bool, optional
-        If `True`, execute accumulated watchers on exit.
-        If `False`, they remain queued. Defaults to `True`.
-
-    Yields
-    ------
-    None:
-        This is a context manager that temporarily modifies watcher behavior.
-    """
-    BATCH_WATCH = parameterized.param._BATCH_WATCH
-    parameterized.param._BATCH_WATCH = enable or parameterized.param._BATCH_WATCH
-    try:
-        yield
-    finally:
-        parameterized.param._BATCH_WATCH = BATCH_WATCH
-        if run and not _is_batched(parameterized):
-            parameterized.param._batch_call_watchers()
-
-
-@contextmanager
 def batch_call_watchers(parameterized):
     """
     Context manager to batch events to provide to :class:`Watchers` on a
@@ -654,263 +645,14 @@ def batch_call_watchers(parameterized):
     deferred: an ``rx`` expression read inside the block already reflects the
     writes made so far.
     """
-    BATCH_WATCH = parameterized.param._BATCH_WATCH
-    parameterized.param._BATCH_WATCH = True
+    state = _get_watch_state(parameterized)
+    batch_watch = state.set_batch_watch(True)
     try:
         yield
     finally:
-        parameterized.param._BATCH_WATCH = BATCH_WATCH
-        if not _is_batched(parameterized):
+        state.set_batch_watch(batch_watch)
+        if _batch_queue(parameterized) is None:
             parameterized.param._batch_call_watchers()
-
-
-class _Batch:
-    """State for one `batch()` transaction: objects touched so far, in
-    touch order, and whether it has already been flushed (so a task
-    that outlives the block falls back to ordinary behavior instead of
-    queuing into a transaction that will never drain again), and the
-    thread that opened it: a thread started inside the block inherits
-    the context on builds where `sys.flags.thread_inherit_context` is
-    set (the default on free-threaded builds), but must not join the
-    transaction, which only the opening thread drains. While a
-    pass is flushing, ``recent`` also records each touch, so the pass can
-    fold what a watcher sets into watchers that have not run yet.
-    """
-
-    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure')
-
-    def __init__(self):
-        self.touched: dict[t.Any, None] = {}
-        self.closed = False
-        self.owner = threading.get_ident()
-        self.recent: list[t.Any] | None = None
-        # Compare redefined nodes with their pre-batch values before grouping
-        # their subscribers with ordinary writes. Structure listeners run last.
-        self.redefinitions: dict[int, Callable[[], None]] = {}
-        self.structure: OrderedDict[t.Any, Callable[[], None]] = OrderedDict()
-
-    @property
-    def active(self) -> bool:
-        return not self.closed and self.owner == threading.get_ident()
-
-
-# The transaction active in this context, or None. A ContextVar rather
-# than a module attribute so concurrent transactions on different
-# threads/tasks never share one; nested `batch()` calls reuse it.
-_param_batch: contextvars.ContextVar[_Batch | None] = contextvars.ContextVar(
-    'param_batch', default=None
-)
-
-
-def _is_batched(obj) -> bool:
-    """Whether ``obj`` should defer watcher notification right now, and
-    the only thing that should ask that: individually batched
-    (`batch_call_watchers`, `.param.update()`, the per-watcher `queued`
-    handling) or touched by an open `batch()` transaction, which ``obj``
-    is then registered into. Deliberately not the same as reading
-    `_BATCH_WATCH`, the raw flag a save/restore site needs back
-    unchanged; checking the transaction first also matters, since an
-    object already individually batched must still be registered.
-    """
-    current = _param_batch.get()
-    if current is not None and not current.closed and current.owner == threading.get_ident():
-        current.touched[obj] = None
-        if current.recent is not None:
-            current.recent.append(obj)
-        return True
-    return bool(obj._param__private.parameters_state['BATCH_WATCH'])
-
-
-def _watcher_group_key(watcher: Watcher):
-    """Return a watcher's identity for coalescing across owners:
-    everything but `inst`/`cls`/`parameter_names`, which are expected
-    to differ per owner for what is otherwise one shared registration.
-    """
-    try:
-        hash(watcher.fn)
-    except TypeError:
-        fn_key = id(watcher.fn)
-    else:
-        fn_key = watcher.fn
-    return (fn_key, watcher.mode, watcher.onlychanged, watcher.what,
-            watcher.queued, watcher.precedence)
-
-
-class _WatcherGroup:
-    """One coalesced group inside `_flush_batch`: a watcher, the owners
-    merged into it, their combined events, and (outside 'args' mode)
-    the names contributed so far, to catch a keyword collision.
-    """
-
-    __slots__ = ('watcher', 'owners', 'events', 'names', 'index', 'merged')
-
-    def __init__(self, watcher: Watcher):
-        self.watcher = watcher
-        self.owners: dict[t.Any, None] = {}
-        self.events: list[Event] = []
-        # Event name -> the owner that contributed it.
-        self.names: dict[t.Any, t.Any] = {}
-        # (id(event.obj), name, what) -> position in `events`.
-        self.index: dict[tuple[int, str, str], int] = {}
-        # Positions in `events` that combine more than one set.
-        self.merged: set[int] = set()
-
-
-def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
-    """
-    Order a watcher runs in within a `batch()` pass: lowest precedence
-    first, except that the ``_sync_refs`` relays keeping references in
-    step come before every other watcher. Outside a batch a relay runs
-    at write time, before the user's watchers; inside a pass it also runs
-    before internal watchers with a precedence below its own.
-    """
-    return (not watcher._is_ref_relay, watcher.precedence)
-
-
-class _BatchPass:
-    """
-    One pass of a `batch()` drain: the watcher groups of the objects it
-    flushes, run lowest precedence first.
-
-    The ``_sync_refs`` relays keeping references in step run first (see
-    `_flush_rank`). A watcher running in the pass may set parameters on
-    an object of the same pass, a relay in particular. Those events are folded into that object's groups that
-    have not run yet, so its watchers are dispatched once with every
-    change rather than once now and again in the next pass. A change only
-    a watcher that already ran (or one of lower precedence than the
-    running group) listens to is left queued for the next pass.
-
-    A folded event keeps the ``old`` value from before the block, so a
-    watcher sees the whole change. If the parameter ends up back at that
-    value, the event is dropped for ``onlychanged`` watchers, which are
-    not called at all when nothing else they watch changed.
-    """
-
-    def __init__(self, objects):
-        self.objects = dict.fromkeys(objects)
-        self.groups: dict[t.Any, _WatcherGroup] = {}
-        self.heap: list[tuple[t.Any, int, t.Any]] = []
-        self.ran: set[t.Any] = set()
-
-    def gather(self, obj, level=None) -> bool:
-        """
-        Move ``obj``'s queued events into groups that have not run yet,
-        returning whether any were left queued for the next pass. ``level``
-        is the rank of the running group, if any.
-        """
-        self_ = obj.param
-        if not self_._events:
-            return False
-        queued = self_._events
-        event_dict = {(event.name, event.what): event for event in queued}
-        watchers, self_._events, self_._state_watchers = self_._state_watchers[:], [], []
-        kept = []
-        for watcher in watchers:
-            events = [
-                self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
-                for name in watcher.parameter_names
-                if (name, watcher.what) in event_dict
-            ]
-            if not events:
-                continue
-            key = _watcher_group_key(watcher)
-            group = self.groups.get(key)
-            if group is not None and watcher.mode != 'args':
-                # A same-named kwarg would silently overwrite another
-                # owner's; keep this owner's call separate instead.
-                if any(group.names.get(event.name, obj) is not obj for event in events):
-                    key = (key, id(obj))
-                    group = self.groups.get(key)
-            if key in self.ran or (level is not None and _flush_rank(watcher) < level):
-                kept.append(watcher)
-                continue
-            if group is None:
-                group = self.groups[key] = _WatcherGroup(watcher)
-                heapq.heappush(self.heap, (_flush_rank(watcher), len(self.groups), key))
-            group.owners[obj] = None
-            for event in events:
-                self._merge(group, obj, event)
-        if kept:
-            # Only the last event per parameter, as `event_dict` already
-            # resolves them, so repeated sets do not grow the queue.
-            self_._events, self_._state_watchers = list(event_dict.values()), kept
-        return bool(kept)
-
-    @staticmethod
-    def _merge(group: _WatcherGroup, obj, event: Event) -> None:
-        """Add ``event``, replacing an earlier event of ``obj`` on the same
-        parameter while keeping its old value.
-        """
-        key = (id(event.obj), event.name, event.what)
-        i = group.index.get(key)
-        if i is not None:
-            group.events[i] = event._replace(old=group.events[i].old)
-            group.merged.add(i)
-            return
-        group.index[key] = len(group.events)
-        group.events.append(event)
-        if group.watcher.mode != 'args':
-            group.names[event.name] = obj
-
-    def run(self, current: _Batch | None) -> None:
-        errors = []
-        if current is not None:
-            current.recent = []
-        try:
-            while self.heap:
-                level, _, key = heapq.heappop(self.heap)
-                group = self.groups[key]
-                self.ran.add(key)
-                owners = list(group.owners)
-                try:
-                    events = group.events
-                    if group.merged and group.watcher.onlychanged:
-                        events = [
-                            event for i, event in enumerate(events)
-                            if i not in group.merged or Parameters._changed(event)
-                        ]
-                    with ExitStack() as stack:
-                        for owner in owners:
-                            stack.enter_context(_batch_call_watchers(owner, enable=group.watcher.queued, run=False))
-                        if events:
-                            owners[0].param._execute_watcher(group.watcher, events)
-                except Exception as e:
-                    errors.append(e)
-                if current is None or not current.recent:
-                    continue
-                touched, current.recent = current.recent, []
-                if not level[0]:
-                    # A relay's set reaches followers not written in the
-                    # block; pull them into this pass so their watchers see it.
-                    self.objects.update(dict.fromkeys(touched))
-                for obj in dict.fromkeys(touched):
-                    if obj in self.objects and not self.gather(obj, level):
-                        current.touched.pop(obj, None)
-        finally:
-            if current is not None:
-                current.recent = None
-        if errors:
-            # Clear the list on the way out: the raised exception's traceback
-            # holds this frame, so a list still referencing it would form a
-            # cycle keeping the frame and the event values alive until the
-            # cyclic garbage collector runs.
-            try:
-                raise errors[0]
-            finally:
-                errors.clear()
-
-
-def _flush_batch(objects):
-    """Execute every watcher queued on ``objects``, coalescing the same
-    callback registered on more than one of them into a single call.
-    Every object's events are gathered before any watcher runs, so one
-    raising does not stop the rest; the first exception is re-raised
-    once every group has been attempted. See `_BatchPass`.
-    """
-    flush = _BatchPass(objects)
-    for obj in objects:
-        flush.gather(obj)
-    flush.run(_param_batch.get())
 
 
 @contextmanager
@@ -987,7 +729,7 @@ def batch() -> Generator[None, None, None]:
         if outermost:
             # Stays open for the whole drain, not just the block, so a
             # watcher's own side effects are also captured by
-            # `_is_batched` rather than firing live; keep draining until
+            # `_batch_queue` rather than firing live; keep draining until
             # a pass adds nothing new.
             while current.touched or current.redefinitions or current.structure:
                 if current.redefinitions:
@@ -996,8 +738,8 @@ def batch() -> Generator[None, None, None]:
                     callbacks = list(dict.fromkeys(current.redefinitions.values()))
                     current.redefinitions.clear()
                 elif current.touched:
-                    callbacks = [partial(_flush_batch, list(current.touched))]
-                    current.touched.clear()
+                    callbacks = [partial(_flush_batch, current.touched)]
+                    current.touched = {}
                 else:
                     callbacks = [current.structure.popitem(last=False)[1]]
                 for callback in callbacks:
@@ -1033,10 +775,7 @@ def _context_value(var: contextvars.ContextVar[tuple[int, _T] | None]) -> _T | N
     return None
 
 
-# Event modes by descriptor id, and syncing names by _InstancePrivate id.
-_event_modes: contextvars.ContextVar[tuple[int, dict[int, str]] | None] = contextvars.ContextVar(
-    'param_event_modes', default=None
-)
+# Syncing names by _InstancePrivate id.
 _syncing_params: contextvars.ContextVar[tuple[int, dict[int, frozenset[str]]] | None] = contextvars.ContextVar(
     'param_syncing', default=None
 )
@@ -1173,16 +912,16 @@ def discard_events(parameterized: 'Parameterized') -> Generator[None, None, None
     ...     p.a = 3
     # Nothing is printed
     """
-    batch_watch = parameterized.param._BATCH_WATCH
-    parameterized.param._BATCH_WATCH = True
-    watchers, events = (list(parameterized.param._state_watchers),
-                        list(parameterized.param._events))
+    state = _get_watch_state(parameterized)
+    queue = _batch_queue(parameterized) or state
+    batch_watch = state.set_batch_watch(True)
+    watchers, events = list(queue.watchers), list(queue.events)
     try:
         yield
     finally:
-        parameterized.param._BATCH_WATCH = batch_watch
-        parameterized.param._state_watchers = watchers
-        parameterized.param._events = events
+        state.set_batch_watch(batch_watch)
+        queue.watchers = watchers
+        queue.events = events
 
 
 def classlist(class_):
@@ -1286,10 +1025,12 @@ def _instantiated_parameter(parameterized: Parameterized, param: Parameter):
         if key is None:
             raise ValueError("Parameter name is not set")
 
-        if key not in parameterized._param__private.params:
-            parameterized._param__private.params[key] = _instantiate_param_obj(param, parameterized)
-
-        param = parameterized._param__private.params[key]
+        params = parameterized._param__private.params
+        instance_param = params.get(key)
+        if instance_param is None:
+            # Concurrent first accesses must return the same copy.
+            instance_param = params.setdefault(key, _instantiate_param_obj(param, parameterized))
+        return instance_param
 
     return param
 
@@ -1831,6 +1572,12 @@ class _RxWatcher(Watcher):
     """A node subscription, queued on the writing owner like a source watcher."""
 
     def remove(self) -> None:
+        # Subscriber cleanup can itself unwatch, so never take the
+        # subscriber lock while holding the watcher swap lock.
+        pending = getattr(_thread_state, 'watcher_swaps', None)
+        if pending is not None:
+            pending.append(partial(self.inst._update_subscribers, self, False))
+            return
         self.inst._update_subscribers(self, False)
 
 
@@ -1843,23 +1590,23 @@ class _Invalidation:
         self.subscribers: list[_RxWatcher] = []
 
 
-def _queue_reference(state, groups, watcher, event):
+def _queue_reference(queue: _WatchState, groups, watcher, event):
     # Only the writing owner knows which source names reached this subscription.
     # Accumulate them on a batch-local copy, not the live registration.
     if groups is None:
-        groups = {w._ref_group: i for i, w in enumerate(state['watchers']) if w._ref_group is not None}
+        groups = {w._ref_group: i for i, w in enumerate(queue.watchers) if w._ref_group is not None}
     group = watcher._ref_group
     index = groups.get(group)
-    names = state['watchers'][index].parameter_names if index is not None else ()
+    names = queue.watchers[index].parameter_names if index is not None else ()
     if event.name not in names:
         entry = watcher._replace(parameter_names=(*names, event.name))
         entry._ref_group = group
         if index is None:
-            groups[group] = len(state['watchers'])
-            state['watchers'].append(entry)
+            groups[group] = len(queue.watchers)
+            queue.watchers.append(entry)
         else:
-            state['watchers'][index] = entry
-    state['events'].append(event)
+            queue.watchers[index] = entry
+    queue.events.append(event)
     return groups
 
 
@@ -2622,7 +2369,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             )
         event = Event(what=attribute, name=self.name, obj=None, cls=self.owner, old=old, new=new, type=None)
         self.owner.param._dispatch_event(self.watchers[attribute], event)
-        if not _is_batched(self.owner):
+        if _batch_queue(self.owner) is None:
             self.owner.param._batch_call_watchers()
 
     def _invalidate_init_cache(self):
@@ -2633,11 +2380,8 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         if owner is None:
             return
         private = owner._param__private
-        if not hasattr(private, 'params_to_deepcopy'):
-            return
-        private.params_to_deepcopy = None
-        private.params_to_ref = None
-        private.params_with_default_factory = None
+        if isinstance(private, _ClassPrivate):
+            private.init_cache = _InitCache()
 
     def __getattr__(self, key: str) -> t.Any:
         # Binding sets name, owner and Composite.objtype. Like watchers,
@@ -2728,16 +2472,12 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
         if obj is not None and self.allow_refs and obj._param__private.initialized:
             ref, deps, val, is_async, scheduled = obj.param._resolve_ref(self, val)
-            refs = obj._param__private.refs
-            if ref is not None:
-                obj.param._update_ref(name, ref)
-                ref_changed = True
-                settle_changed = True
-            elif (name in refs and name not in obj._param__private.syncing
-                  and not obj._param__private.parameters_state['TRIGGER']):
-                obj.param._remove_ref(name)
-                ref_changed = True
-                settle_changed = True
+            if ref is not None or (
+                name in obj._param__private.refs and name not in obj._param__private.syncing
+                and not _is_triggering(obj)
+            ):
+                obj.param._rewatch_refs(name, ref)
+                ref_changed = settle_changed = True
             settle_changed |= scheduled
             if is_async or val is Undefined:
                 _notify_ref_changes(obj, name, ref_changed, settle_changed)
@@ -2822,11 +2562,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
 
             event = Event('value', name, obj, owner, _old, val, None)
 
-            # Copy watchers here since they may be modified inplace during iteration
             if obj_param is None:
                 obj_param = obj.param
             obj_param._dispatch_event(sorted(watchers, key=_watcher_precedence), event)
-            if not _is_batched(obj):
+            if _batch_queue(obj) is None:
                 obj_param._batch_call_watchers()
         finally:
             if obj is not None:
@@ -3057,8 +2796,10 @@ class String(Parameter[_T]):
 class _SharedDefaults:
     token: contextvars.Token[tuple[int, _SharedDefaults] | None]
 
-    def __init__(self):
-        self.cache: dict[tuple[str, str], t.Any] | None = {}
+    def __init__(self, outer: _SharedDefaults | None):
+        self.cache: dict[tuple[str, str], t.Any] | None = (
+            outer.cache if outer is not None and outer.cache is not None else {}
+        )
 
 
 _shared_defaults: contextvars.ContextVar[tuple[int, _SharedDefaults] | None] = contextvars.ContextVar(
@@ -3082,7 +2823,7 @@ class shared_parameters:
 
     def __enter__(self):
         # Keep the token with the block, since the manager itself may be shared.
-        defaults = _SharedDefaults()
+        defaults = _SharedDefaults(_context_value(_shared_defaults))
         defaults.token = _shared_defaults.set((threading.get_ident(), defaults))
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -3306,37 +3047,51 @@ class Parameters:
         self_.self = self
         self_._depends: dict[str, list[t.Any]] = {"watch": []}
 
+    # Keep the raw thread-local flags separate from the transaction queue.
+
     @property
     def _BATCH_WATCH(self_):
-        return self_.self_or_cls._param__private.parameters_state['BATCH_WATCH']
+        state = _local_watch_state(self_.self_or_cls)
+        return state is not None and state.batch_watch
 
     @_BATCH_WATCH.setter
     def _BATCH_WATCH(self_, value):
-        self_.self_or_cls._param__private.parameters_state['BATCH_WATCH'] = value
+        obj = self_.self_or_cls
+        state = _get_watch_state(obj) if value else _local_watch_state(obj)
+        if state is not None:
+            state.set_batch_watch(bool(value))
 
     @property
     def _TRIGGER(self_):
-        return self_.self_or_cls._param__private.parameters_state['TRIGGER']
+        return _is_triggering(self_.self_or_cls)
 
     @_TRIGGER.setter
     def _TRIGGER(self_, value):
-        self_.self_or_cls._param__private.parameters_state['TRIGGER'] = value
+        obj = self_.self_or_cls
+        state = _get_watch_state(obj) if value else _local_watch_state(obj)
+        if state is not None:
+            state.set_trigger(bool(value))
 
     @property
     def _events(self_):
-        return self_.self_or_cls._param__private.parameters_state['events']
+        return self_._queue.events
 
     @_events.setter
     def _events(self_, value):
-        self_.self_or_cls._param__private.parameters_state['events'] = value
+        self_._queue.events = value
 
     @property
     def _state_watchers(self_):
-        return self_.self_or_cls._param__private.parameters_state['watchers']
+        return self_._queue.watchers
 
     @_state_watchers.setter
     def _state_watchers(self_, value):
-        self_.self_or_cls._param__private.parameters_state['watchers'] = value
+        self_._queue.watchers = value
+
+    @property
+    def _queue(self_) -> _WatchState:
+        obj = self_.self_or_cls
+        return _batch_queue(obj) or _get_watch_state(obj)
 
     @property
     def watchers(self_):
@@ -3482,13 +3237,12 @@ class Parameters:
         defined as parameters.
         """
         self = self_.self
+        cache = self_.cls._param__private.init_cache
         objects = self_._cls_parameters
-        private = self_.cls._param__private
-        params_to_deepcopy = private.params_to_deepcopy or []
-        params_to_ref = private.params_to_ref or []
+        params_to_deepcopy, params_to_ref, factories = cache.get(objects)
 
         if not params and not params_to_deepcopy and not params_to_ref:
-            return {}, {}, set()
+            return {}, {}, set(), factories
 
         for p in params_to_deepcopy:
             self_._instantiate_param(p)
@@ -3545,7 +3299,7 @@ class Parameters:
                     scheduled.add(name)
             if not is_async and not (resolved is Undefined or resolved is Skip):
                 setattr(self, name, resolved)
-        return refs, deps, scheduled
+        return refs, deps, scheduled, factories
 
     def _setup_refs(self_, refs: Mapping[str, Iterable[t.Any]]):
         if self_.self is None:
@@ -3570,31 +3324,26 @@ class Parameters:
                 owner.param._watch(self_._sync_refs, list(set(watched_pnames)), precedence=-1)
             ))
 
-    def _update_ref(self_, name: str, ref: t.Any):
-        if self_.self is None:
-            return
-        refs = dict(self_.self._param__private.refs, **{name: ref})
-        self_._rewatch_refs(name, refs)
-
-    def _remove_ref(self_, name: str):
-        if self_.self is None:
-            return
-        refs = dict(self_.self._param__private.refs)
-        refs.pop(name, None)
-        self_._rewatch_refs(name, refs)
-
-    def _rewatch_refs(self_, name: str, refs: dict[str, t.Any]):
-        # must be called from `_update_ref` or `_remove_ref`
-        param_private = t.cast("Parameterized", self_.self)._param__private
-        if name in param_private.async_refs:
-            param_private.async_refs.pop(name).cancel()
-        for _, watcher in param_private.ref_watchers:
-            watcher.remove()
-        param_private.ref_watchers = []
-        deps = {pname: resolve_ref(ref, self_[pname].nested_refs, flat=False) for pname, ref in refs.items()}
-        self_._setup_refs(deps)
-        param_private.refs = refs
-        _bump_ref_epoch()
+    def _rewatch_refs(self_, name: str, ref: t.Any):
+        obj = t.cast("Parameterized", self_.self)
+        param_private = obj._param__private
+        with _rewire_lock(obj):
+            # Take the snapshot under the lock so updates to different names compose.
+            refs = param_private.refs.copy()
+            if ref is None:
+                refs.pop(name, None)
+            else:
+                refs[name] = ref
+            async_ref = param_private.async_refs.pop(name, None)
+            if async_ref is not None:
+                async_ref.cancel()
+            for _, watcher in param_private.ref_watchers:
+                watcher.remove()
+            param_private.ref_watchers = []
+            deps = {pname: resolve_ref(ref, self_[pname].nested_refs, flat=False) for pname, ref in refs.items()}
+            self_._setup_refs(deps)
+            param_private.refs = refs
+            _bump_ref_epoch()
 
     def _sync_refs(self_, *events):
         if self_.self is None:
@@ -3670,8 +3419,9 @@ class Parameters:
         if self_.self is None:
             return 0
         private = self_.self._param__private
-        private.async_ref_scheduled[pname] += 1
-        return private.async_ref_scheduled[pname]
+        with _rewire_lock(self_.self):
+            private.async_ref_scheduled[pname] += 1
+            return private.async_ref_scheduled[pname]
 
     def _settle_async_ref(self_, pname: str, generation: int):
         """
@@ -3687,7 +3437,8 @@ class Parameters:
         if self_.self is None or not generation:
             return
         settled = self_.self._param__private.async_ref_settled
-        settled[pname] = max(settled[pname], generation)
+        with _rewire_lock(self_.self):
+            settled[pname] = max(settled[pname], generation)
         _notify_async_ref_settle_change(self_.self, pname)
 
     def _awaiting_ref(self_, pname: str) -> bool:
@@ -3707,11 +3458,13 @@ class Parameters:
 
         import asyncio
         current_task = asyncio.current_task()
-        running_task = self_.self._param__private.async_refs.get(pname)
-        if running_task is not current_task:
-            if running_task is not None:
-                running_task.cancel()
-            self_.self._param__private.async_refs[pname] = current_task
+        async_refs = self_.self._param__private.async_refs
+        with _rewire_lock(self_.self):
+            running_task = async_refs.get(pname)
+            if running_task is not current_task:
+                if running_task is not None:
+                    running_task.cancel()
+                async_refs[pname] = current_task
         try:
             # Settle in the same batch as the value is written, so readers
             # are notified once the reference counts as settled rather than
@@ -3737,9 +3490,9 @@ class Parameters:
             try:
                 self_._settle_async_ref(pname, generation)
             finally:
-                async_refs = self_.self._param__private.async_refs
-                if pname in async_refs and async_refs[pname] is current_task:
-                    del async_refs[pname]
+                with _rewire_lock(self_.self):
+                    if async_refs.get(pname) is current_task:
+                        del async_refs[pname]
 
     @classmethod
     def _changed(cls, event):
@@ -3818,27 +3571,29 @@ class Parameters:
                 m = getattr(self_.self, method)
                 if on_init and m not in init_methods:
                     init_methods.append(m)
-            elif dynamic:
-                for w in obj._param__private.dynamic_watchers.pop(method, []):
-                    w.remove()
-            else:
+            elif not dynamic:
                 continue
 
-            # Resolve dynamic dependencies one-by-one to be able to trace their watchers
-            grouped = defaultdict(list)
-            for ddep in dynamic:
-                for dep in _resolve_mcs_deps(obj, [], [ddep], direct=True):
-                    if dep.what == 'rx':
-                        watcher, = _watch_inputs([dep.pobj], _m_caller(obj, method), queued, -1)
-                        obj._param__private.dynamic_watchers[method].append(watcher)
-                        continue
-                    grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
+            with _rewire_lock(obj):
+                if not init:
+                    for w in obj._param__private.dynamic_watchers.pop(method, []):
+                        w.remove()
 
-            for group in grouped.values():
-                watcher = self_._watch_group(
-                    obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
-                )
-                obj._param__private.dynamic_watchers[method].append(watcher)
+                # Resolve dynamic dependencies one-by-one to be able to trace their watchers
+                grouped = defaultdict(list)
+                for ddep in dynamic:
+                    for dep in _resolve_mcs_deps(obj, [], [ddep], direct=True):
+                        if dep.what == 'rx':
+                            watcher, = _watch_inputs([dep.pobj], _m_caller(obj, method), queued, -1)
+                            obj._param__private.dynamic_watchers[method].append(watcher)
+                            continue
+                        grouped[(id(dep.inst), id(dep.cls), dep.what)].append((ddep, dep))
+
+                for group in grouped.values():
+                    watcher = self_._watch_group(
+                        obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
+                    )
+                    obj._param__private.dynamic_watchers[method].append(watcher)
         for m in init_methods:
             if iscoroutinefunction(m):
                 async_executor(m)
@@ -3982,8 +3737,9 @@ class Parameters:
         cls = self_.cls
         type.__setattr__(cls, param_name, param_obj)
         ParameterizedMetaclass._initialize_parameter(cls, param_name, param_obj)
-        # delete cached params()
-        cls._param__private.params.clear()
+        private = cls._param__private
+        private.params = {}
+        private.init_cache = _InitCache()
 
     # Bothmethods
 
@@ -4063,10 +3819,11 @@ class Parameters:
             for pname in base:
                 if pname in refs:
                     continue
-                elif pname in private.refs:
-                    refs[pname] = private.refs[pname]
-                elif pname in private.async_refs:
-                    refs[pname] = private.async_refs[pname]
+                ref = private.refs.get(pname)
+                if ref is None:
+                    ref = private.async_refs.get(pname)
+                if ref is not None:
+                    refs[pname] = ref
         restore = {**(self_._update(arg, **kwargs))}
         return _ParametersRestorer(parameters=self_, restore=restore, refs=refs)
 
@@ -4076,61 +3833,58 @@ class Parameters:
         /,
         **kwargs: t.Any
     ):
-        BATCH_WATCH = self_._BATCH_WATCH
-        self_._BATCH_WATCH = True
         self_or_cls = self_.self_or_cls
-
-        base: dict[str, t.Any] = {}
-        if arg is not Undefined:
-            base.update(arg)
-        base.update(kwargs)
-
-        trigger_params = [
-            k for k in base
-            if k in self_ and hasattr(self_[k], '_autotrigger_value')
-        ]
-
-        modes: dict[int, str] = {}
-        modes_token = None
-        if trigger_params:
-            outer_modes = _context_value(_event_modes)
-            if outer_modes:
-                modes.update(outer_modes)
-            for tp in trigger_params:
-                modes[id(self_[tp])] = 'set'
-            modes_token = _event_modes.set((threading.get_ident(), modes))
+        state = _get_watch_state(self_or_cls)
+        outer_modes = state.event_modes
         try:
-            # Only the values being replaced are needed, so avoid computing
-            # values() for every parameter.
-            param_objs = self_.objects('existing')
-            restore = {
-                k: self_.get_value_generator(k, param_objs)
-                for k in base if k in param_objs
-            }
+            batch_watch = state.set_batch_watch(True)
+            try:
+                base: dict[str, t.Any] = {}
+                if arg is not Undefined:
+                    base.update(arg)
+                base.update(kwargs)
 
-            for (k, v) in base.items():
-                if k not in self_:
-                    self_._BATCH_WATCH = False
-                    raise ValueError(f"{k!r} is not a parameter of {self_.cls.__name__}")
-                try:
+                trigger_params = [
+                    k for k in base
+                    if k in self_ and hasattr(self_[k], '_autotrigger_value')
+                ]
+
+                modes = None
+                if trigger_params:
+                    modes = outer_modes.copy() if outer_modes else {}
+                    for tp in trigger_params:
+                        modes[tp] = 'set'
+                    state.event_modes = modes
+
+                # Only the values being replaced are needed, so avoid computing
+                # values() for every parameter.
+                param_objs = self_.objects('existing')
+                restore = {
+                    k: self_.get_value_generator(k, param_objs)
+                    for k in base if k in param_objs
+                }
+
+                for (k, v) in base.items():
+                    if k not in self_:
+                        raise ValueError(f"{k!r} is not a parameter of {self_.cls.__name__}")
                     setattr(self_or_cls, k, v)
-                except Exception:
-                    self_._BATCH_WATCH = False
-                    raise
-
-            self_._BATCH_WATCH = BATCH_WATCH
-            if not _is_batched(self_or_cls):
+            except BaseException:
+                # Without an outer batch nothing will drain these events, and
+                # the thread's queue would keep the object alive indefinitely.
+                if not batch_watch:
+                    state.clear_queue()
+                raise
+            finally:
+                state.set_batch_watch(batch_watch)
+            if _batch_queue(self_or_cls) is None:
                 self_._batch_call_watchers()
 
-            for tp in trigger_params:
-                p = self_[tp]
-                modes[id(p)] = 'reset'
-                setattr(self_or_cls, tp, p._autotrigger_reset_value)
+            if modes is not None:
+                for tp in trigger_params:
+                    modes[tp] = 'reset'
+                    setattr(self_or_cls, tp, self_[tp]._autotrigger_reset_value)
         finally:
-            if modes_token is not None:
-                # A watcher may have copied the context before the reset.
-                modes.clear()
-                _event_modes.reset(modes_token)
+            state.event_modes = outer_modes
         return restore
 
     @property
@@ -4143,22 +3897,6 @@ class Parameters:
         private = cls._param__private
         pdict = private.params
         if pdict:
-            if private.params_to_deepcopy is None or private.params_to_ref is None or private.params_with_default_factory is None:
-                to_deepcopy = []
-                to_ref = []
-                with_default_factory = []
-                for pname, pobj in pdict.items():
-                    if pname == 'name':
-                        continue
-                    if pobj.default_factory is not None:
-                        with_default_factory.append((pname, pobj))
-                    elif pobj.instantiate:
-                        to_deepcopy.append(pobj)
-                    elif pobj.constant:
-                        to_ref.append(pobj)
-                private.params_to_deepcopy = to_deepcopy
-                private.params_to_ref = to_ref
-                private.params_with_default_factory = with_default_factory
             return pdict
 
         paramdict = {}
@@ -4167,28 +3905,7 @@ class Parameters:
                 if isinstance(val, Parameter):
                     paramdict[name] = val
 
-        params_to_deepcopy: list[Parameter] = []
-        params_to_ref: list[Parameter] = []
-        params_with_default_factory: list[tuple[str, Parameter]] = []
-        for pname, pobj in paramdict.items():
-            if pname == 'name':
-                continue
-            if pobj.default_factory is not None:
-                params_with_default_factory.append((pname, pobj))
-            elif pobj.instantiate:
-                params_to_deepcopy.append(pobj)
-            elif pobj.constant:
-                params_to_ref.append(pobj)
-
-        # We only want the cache to be visible to the cls on which
-        # params() is called, so we mangle the name ourselves at
-        # runtime (if we were to mangle it now, it would be
-        # _Parameterized.__params for all classes).
-        # cls._param__private.params[f'_{cls.__name__}__params'] = paramdict
         private.params = paramdict
-        private.params_to_deepcopy = params_to_deepcopy
-        private.params_to_ref = params_to_ref
-        private.params_with_default_factory = params_with_default_factory
         return paramdict
 
     def objects(self_, instance: t.Literal[True, False, 'existing'] = True) -> dict[str, Parameter]:
@@ -4299,17 +4016,20 @@ class Parameters:
         triggers = {p:self_[p]._autotrigger_value
                     for p in trigger_params if p in param_names}
 
-        events = self_._events
-        watchers = self_._state_watchers
-        self_._events  = []
-        self_._state_watchers = []
         param_values = self_.values()
         params = {name: param_values[name] for name in param_names}
-        self_._TRIGGER = True
-        self_.update({**params, **triggers})
-        self_._TRIGGER = False
-        self_._events += events
-        self_._state_watchers += watchers
+        obj = self_.self_or_cls
+        state = _get_watch_state(obj)
+        queue = _batch_queue(obj) or state
+        events, watchers = queue.events, queue.watchers
+        queue.clear_queue()
+        trigger = state.set_trigger(True)
+        try:
+            self_.update({**params, **triggers})
+        finally:
+            state.set_trigger(trigger)
+            queue.events += events
+            queue.watchers += watchers
 
     @staticmethod
     def _update_event_type(watcher: Watcher, event: Event, triggered: bool) -> Event:
@@ -4353,10 +4073,11 @@ class Parameters:
         watchers unless the event is being triggered.
         """
         changed = None
+        triggering = _is_triggering(self_.self_or_cls)
         invalidation = None
         pending = []
         for watcher in watchers:
-            if watcher.onlychanged and not self_._TRIGGER:
+            if watcher.onlychanged and not triggering:
                 if changed is None:
                     changed = self_._changed(event)
                 if not changed:
@@ -4380,9 +4101,10 @@ class Parameters:
         if subscribers:
             pending = sorted(chain(pending, subscribers), key=attrgetter('precedence', '_order'))
         self_or_cls = self_.self_or_cls
-        state = self_or_cls._param__private.parameters_state
-        queued = set(map(id, state['watchers'])) if _is_batched(self_or_cls) else None
-        current = _param_batch.get() if queued is not None else None
+        queue = _batch_queue(self_or_cls)
+        queued = set(map(id, queue.watchers)) if queue is not None else set()
+        triggering = _is_triggering(self_or_cls)
+        current = _param_batch.get() if queue is not None else None
         groups = None
         seen = set()
         calls = []
@@ -4396,8 +4118,8 @@ class Parameters:
                 if group in seen:
                     continue
                 seen.add(group)
-                if queued is not None:
-                    groups = _queue_reference(state, groups, watcher, event)
+                if queue is not None:
+                    groups = _queue_reference(queue, groups, watcher, event)
                     continue
             # Queue the invalidation on the writing owner. Its key identifies
             # the node across sources, and its payload must not pull the value.
@@ -4405,13 +4127,13 @@ class Parameters:
                 item = Event('rx', watcher.parameter_names[0], watcher.inst, watcher.cls, False, True, None)
             else:
                 item = event
-            if queued is not None:
-                state['events'].append(item)
+            if queue is not None:
+                queue.events.append(item)
                 if id(watcher) not in queued:
-                    state['watchers'].append(watcher)
+                    queue.watchers.append(watcher)
                     queued.add(id(watcher))
             else:
-                calls.append((watcher, [self_._update_event_type(watcher, item, state['TRIGGER'])]))
+                calls.append((watcher, [self_._update_event_type(watcher, item, triggering)]))
         if calls:
             self_._run_watchers(calls, redefining=redefining)
 
@@ -4424,18 +4146,20 @@ class Parameters:
             if redefining and id(watcher) not in watcher.inst._subscribers:
                 # An earlier relay may have replaced this reference.
                 continue
-            state = self_or_cls._param__private.parameters_state
-            batch_watch = state['BATCH_WATCH']
-            state['BATCH_WATCH'] = watcher.queued or batch_watch
             try:
-                self_._execute_watcher(watcher, events)
+                if watcher.queued:
+                    with _batch_call_watchers(self_or_cls, run=False):
+                        self_._execute_watcher(watcher, events)
+                else:
+                    self_._execute_watcher(watcher, events)
             except Exception as exc:
+                state = _local_watch_state(self_or_cls)
+                if state is not None and not state.batch_watch:
+                    state.clear_queue()
                 if not redefining:
                     raise
                 if error is None:
                     error = exc
-            finally:
-                self_or_cls._param__private.parameters_state['BATCH_WATCH'] = batch_watch
         if error is not None:
             raise error
 
@@ -4444,16 +4168,21 @@ class Parameters:
         Batch call a set of watchers based on the parameter value
         settings in kwargs using the queued Event and watcher objects.
         """
-        while self_._events:
+        self_or_cls = self_.self_or_cls
+        while True:
+            # Looked up on every pass: once idle, the state may be swept
+            # by a watcher (see `_watch_states`) and a new one created.
+            state = _local_watch_state(self_or_cls)
+            if state is None or not state.events:
+                break
             event_dict = OrderedDict([((event.name, event.what), event)
-                                      for event in self_._events])
-            watchers = self_._state_watchers[:]
-            self_._events = []
-            self_._state_watchers = []
+                                      for event in state.events])
+            watchers = state.watchers
+            state.clear_queue()
 
             calls = []
             for watcher in sorted(watchers, key=_watcher_precedence):
-                events = [self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
+                events = [self_._update_event_type(watcher, event_dict[(name, watcher.what)], state.trigger)
                           for name in watcher.parameter_names
                           if (name, watcher.what) in event_dict]
                 calls.append((watcher, events))
@@ -5189,6 +4918,13 @@ class Parameters:
                 'Parameterized instance constructor before trying to set up a watcher.',
             )
 
+        # An rx finalizer can unwatch while this thread holds the swap lock.
+        # Apply its change after the swap rather than reentering the lock.
+        pending = getattr(_thread_state, 'watcher_swaps', None)
+        if pending is not None:
+            pending.append(partial(self_._register_watcher, action, watcher, what))
+            return
+
         parameter_names = watcher.parameter_names
         cls_param = self_.cls.param
         for parameter_name in parameter_names:
@@ -5198,28 +4934,40 @@ class Parameters:
 
             if self_.self is not None and what == "value":
                 instance_watchers = self_.self._param__private.watchers
-                if parameter_name not in instance_watchers:
-                    instance_watchers[parameter_name] = {}
-                if what not in instance_watchers[parameter_name]:
-                    instance_watchers[parameter_name][what] = []
-                watchers = instance_watchers[parameter_name][what]
+                param_watchers = instance_watchers.get(parameter_name)
+                if param_watchers is None:
+                    param_watchers = instance_watchers.setdefault(parameter_name, {})
             else:
                 param_watchers = self_[parameter_name].watchers
-                if what not in param_watchers:
-                    param_watchers[what] = []
-                watchers = param_watchers[what]
 
-            if action == 'append':
-                watchers.append(watcher)
-            else:
-                # Matches by value (Watcher is a namedtuple), which is
-                # what lets unwatch keep working on a Watcher rebuilt
-                # with the same fields, e.g. by Parameterized.__setstate__
-                # after a copy or unpickle. Missing is a no-op.
+            # Comparing watchers can run user code. Build the replacement
+            # outside the lock and retry if another writer got there first.
+            while True:
+                old = param_watchers.get(what, ())
+                if action == 'append':
+                    watchers = [*old, watcher]
+                else:
+                    # Matches by value (Watcher is a namedtuple), which is
+                    # what lets unwatch keep working on a Watcher rebuilt
+                    # with the same fields, e.g. by Parameterized.__setstate__
+                    # after a copy or unpickle. Missing is a no-op.
+                    try:
+                        index = old.index(watcher)
+                    except ValueError:
+                        break
+                    watchers = [*old[:index], *old[index + 1:]]
+                pending = _thread_state.watcher_swaps = []
                 try:
-                    watchers.remove(watcher)
-                except ValueError:
-                    pass
+                    with _watcher_lock:
+                        swapped = param_watchers.get(what, ()) is old
+                        if swapped:
+                            param_watchers[what] = watchers
+                finally:
+                    del _thread_state.watcher_swaps
+                for callback in pending:
+                    callback()
+                if swapped:
+                    break
 
     def watch(
         self_,
@@ -6071,9 +5819,7 @@ class ParameterizedMetaclass(type):
                     private = cls._param__private
                     if private.params.get(attribute_name) is inherited:
                         private.params[attribute_name] = parameter
-                        private.params_to_deepcopy = None
-                        private.params_to_ref = None
-                        private.params_with_default_factory = None
+                        private.init_cache = _InitCache()
             mcs.__dict__[attribute_name].__set__(None,value)
 
         else:
@@ -6623,6 +6369,44 @@ def _parameterized_repr_html(p, open):
         '  </table>\n </div>\n</details>\n'
     )
 
+
+_InitSnapshot = tuple[
+    tuple[Parameter, ...], tuple[Parameter, ...], tuple[tuple[str, Parameter], ...]
+]
+
+
+class _InitCache:
+    """Invalidation replaces the cache object, so a concurrent rebuild can
+    only publish its snapshot to the old cache.
+    """
+
+    __slots__ = ('snapshot',)
+
+    def __init__(self):
+        self.snapshot: _InitSnapshot | None = None
+
+    def get(self, params: dict[str, Parameter]) -> _InitSnapshot:
+        snapshot = self.snapshot
+        if snapshot is not None:
+            return snapshot
+
+        to_deepcopy = []
+        to_ref = []
+        factories = []
+        for name, pobj in params.items():
+            if name == 'name':
+                continue
+            if pobj.default_factory is not None:
+                factories.append((name, pobj))
+            elif pobj.instantiate:
+                to_deepcopy.append(pobj)
+            elif pobj.constant:
+                to_ref.append(pobj)
+        snapshot = tuple(to_deepcopy), tuple(to_ref), tuple(factories)
+        self.snapshot = snapshot
+        return snapshot
+
+
 # _ClassPrivate and _InstancePrivate are the private namespaces of Parameterized
 # classes and instance respectively, stored on the `_param__private` attribute.
 # They are implemented with slots for performance reasons.
@@ -6630,13 +6414,15 @@ def _parameterized_repr_html(p, open):
 class _ClassPrivate:
     """
     parameters_state: dict
-        Dict holding some transient states
+        Legacy watcher state retained for pickle compatibility.
     disable_instance_params: bool
         Whether to disable instance parameters
     renamed: bool
         Whether the class has been renamed by a super class
     params: dict
         Dict of parameter_name:parameter.
+    init_cache: _InitCache
+        Parameters to copy, reference or initialize with a default factory.
     """
 
     __slots__ = [
@@ -6644,9 +6430,7 @@ class _ClassPrivate:
         'disable_instance_params',
         'renamed',
         'params',
-        'params_to_deepcopy',
-        'params_to_ref',
-        'params_with_default_factory',
+        'init_cache',
         'initialized',
         'signature',
         'explicit_no_refs',
@@ -6656,9 +6440,7 @@ class _ClassPrivate:
     disable_instance_params: bool
     renamed: bool
     params: dict[str, Parameter]
-    params_to_deepcopy: list[Parameter] | None
-    params_to_ref: list[Parameter] | None
-    params_with_default_factory: list[tuple[str, Parameter]] | None
+    init_cache: _InitCache
     initialized: bool
     signature: inspect.Signature | None
     explicit_no_refs: list[str]
@@ -6682,19 +6464,20 @@ class _ClassPrivate:
         self.disable_instance_params = disable_instance_params
         self.renamed = renamed
         self.params = {} if params is None else params
-        self.params_to_deepcopy = None
-        self.params_to_ref = None
-        self.params_with_default_factory = None
+        self.init_cache = _InitCache()
         self.initialized = False
         self.signature = None
         self.explicit_no_refs = [] if explicit_no_refs is None else explicit_no_refs
 
     def __getstate__(self):
-        return {slot: getattr(self, slot) for slot in self.__slots__}
+        return {slot: getattr(self, slot) for slot in self.__slots__ if slot != 'init_cache'}
 
     def __setstate__(self, state):
+        # Rebuild from the parameters, including for pickles with three separate caches.
         for k, v in state.items():
-            setattr(self, k, v)
+            if k in self.__slots__:
+                setattr(self, k, v)
+        self.init_cache = _InitCache()
 
 
 class _InstancePrivate:
@@ -6702,7 +6485,7 @@ class _InstancePrivate:
     initialized: bool
         Flag that can be tested to see if e.g. constant Parameters can still be set
     parameters_state: dict
-        Dict holding some transient states
+        Legacy watcher state retained for pickle compatibility.
     dynamic_watchers: defaultdict
         Dynamic watchers
     ref_watchers: list[Watcher]
@@ -7026,14 +6809,11 @@ class Parameterized(metaclass=ParameterizedMetaclass):
         # has overridden the default of the `name` Parameter.
         if param_ns.name.default == self.__class__.__name__:
             param_ns._generate_name()
-        refs, deps, scheduled = param_ns._setup_params(**params)
+        refs, deps, scheduled, params_with_default_factory = param_ns._setup_params(**params)
         object_count += 1
 
         self._param__private.initialized = True
 
-        # Find parameters with default_factory through the class
-        # parameters to avoid making a copy.
-        params_with_default_factory = type(self)._param__private.params_with_default_factory or []
         # Set from default_factory once initialized so instance parameters
         # are copied.
         if params_with_default_factory:

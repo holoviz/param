@@ -5,7 +5,6 @@ Originally implemented as doctests in Topographica in the file
 testEnumerationParameter.txt
 """
 import re
-import tracemalloc
 import unittest
 
 from collections import OrderedDict
@@ -538,6 +537,7 @@ def test_selector_incomparable_choices(library, choices, selector, named, check_
 @pytest.mark.parametrize('kind', ['int64', 'datetime64[D]', 'object', 'U4', 'list'])
 def test_selector_does_not_broadcast_array_choices(match, kind):
     """Comparing (n, 1) and (n,) choices must not allocate an n by n array."""
+    tracemalloc = pytest.importorskip('tracemalloc', reason='PyPy does not provide _tracemalloc')
     np = pytest.importorskip('numpy')
     if tracemalloc.is_tracing():
         pytest.skip('Requires an isolated tracemalloc peak')

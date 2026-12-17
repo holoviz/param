@@ -152,7 +152,7 @@ class _Batch:
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure')
+    __slots__ = ('touched', 'closed', 'owner', 'recent', 'rx_values', 'redefinitions', 'structure')
 
     def __init__(self):
         # Each touched object's queued events and watchers.
@@ -162,6 +162,7 @@ class _Batch:
         self.recent: list[t.Any] | None = None
         # Compare redefined nodes with their pre-batch values before grouping
         # their subscribers with ordinary writes. Structure listeners run last.
+        self.rx_values: dict[t.Any, t.Any] = {}
         self.redefinitions: dict[int, Callable[[], None]] = {}
         self.structure: OrderedDict[t.Any, Callable[[], None]] = OrderedDict()
 

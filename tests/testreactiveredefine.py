@@ -326,6 +326,39 @@ def test_redefine_batch_keeps_first_snapshot(final, expected):
     assert structure == [out]
 
 
+@pytest.mark.parametrize(('final', 'expected'), [(1, []), (3, [4])])
+@pytest.mark.parametrize('read', [False, True])
+def test_redefine_after_old_source_write(final, expected, read):
+    x = rx(1)
+    out = x + 1
+    assert out.rx.value == 2
+    watched, bound, dependent = watch_consumers(out)
+    structure = []
+    out.rx.on_redefine(structure.append)
+    with param.batch():
+        x.rx.value = 9
+        if read:
+            assert out.rx.value == 10
+        x.rx.redefine(final)
+    assert watched == bound == dependent == expected
+    assert structure == [out]
+
+
+@pytest.mark.parametrize('write_other', [False, True])
+def test_redefine_keeps_other_input_of_same_subscription(write_other):
+    p = P()
+    node = p.param.a.rx() + 1
+    assert node.rx.value == 2
+    seen = []
+    bind(lambda x, y: seen.append((x, y)), node, p.param.b, watch=True)
+    with param.batch():
+        p.a = 9
+        if write_other:
+            p.b = 3
+        node.rx.redefine(2)
+    assert seen == ([(2, 3)] if write_other else [])
+
+
 def test_redefine_equal_value_fires_nothing(chain):
     _, b, mid, out = chain
     b.rx.value = 2

@@ -3816,10 +3816,16 @@ class rx:
         self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
+        current = _param_batch.get()
+        if current is not None and not current.active:
+            current = None
         for node in self._downstream(*seeds, invalidated=invalidated, settled=settled):
             # An async completion invalidates readers, not the result just published.
             if settled and node is self:
                 continue
+            if current is not None and node._subscribers and not node._dirty:
+                # An intermediate read can overwrite the last settled value.
+                current.rx_values.setdefault(node, node._current_)
             if redefined and not node._dirty and node._error_state is None:
                 node._redefined = True
             if node._prev is None and node._operation is None:
@@ -4048,12 +4054,15 @@ class rx:
         publish = partial(self._publish_redefine, snapshots)
         for watcher in invalidation.subscribers:
             if current is not None:
-                if id(watcher) in current.redefinitions:
+                if watcher._order in current.redefinitions:
                     continue
-                current.redefinitions[id(watcher)] = publish
+                current.redefinitions[watcher._order] = publish
             node = watcher.inst
             if node not in snapshots:
-                snapshots[node] = (before if node is self else node._peek(), node._settle_count, [])
+                previous = before if node is self else node._peek()
+                if current is not None:
+                    previous = current.rx_values.get(node, previous)
+                snapshots[node] = (previous, node._settle_count, [])
             snapshots[node][2].append(watcher)
         self._mark_dirty(invalidation.dirty, redefined=True)
         if dispose:

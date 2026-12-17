@@ -33,8 +33,8 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from functools import lru_cache
 from os import PathLike
+from threading import local
 
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
@@ -4129,74 +4129,69 @@ class HookList(List):
 #   - use resolve_path(path_to_file=True) for paths to existing files to be read,
 #   - use resolve_path(path_to_file=False) for paths to existing folders to be read.
 
-def _get_default_search_paths() -> tuple[str]:
-    return (os.getcwd(), )
-@lru_cache
-def _resolve_path_fast(
-    path: str,
-    search_paths: tuple[str | PathLike, ...],
-    path_to_file: bool|None=None
+class _PathCache(local):
+    def __init__(self) -> None:
+        self.resolved: OrderedDict[tuple[str, tuple[str, ...], str, bool | None], str] = OrderedDict()
 
-):
-    path = os.path.normpath(path)
-    ftype = "File" if path_to_file is True \
-        else "Folder" if path_to_file is False else "Path"
 
-    if os.path.isabs(path):
-        if ((path_to_file is None  and os.path.exists(path)) or
-            (path_to_file is True  and os.path.isfile(path)) or
-            (path_to_file is False and os.path.isdir( path))):
-            return path
-        raise OSError(f"{ftype} '{path}' not found.")
+_path_cache = _PathCache()
 
-    paths_tried = []
-    for prefix in search_paths:
-        try_path = os.path.join(os.path.normpath(prefix), path)
 
-        if ((path_to_file is None  and os.path.exists(try_path)) or
-            (path_to_file is True  and os.path.isfile(try_path)) or
-            (path_to_file is False and os.path.isdir( try_path))):
-            return try_path
+def _path_exists(path: str, path_to_file: bool | None) -> bool:
+    if path_to_file is True:
+        return os.path.isfile(path)
+    if path_to_file is False:
+        return os.path.isdir(path)
+    return path_to_file is None and os.path.exists(path)
 
-        paths_tried.append(try_path)
-
-    raise OSError(
-        f"{ftype} {os.path.split(path)[1]} was not found in the following place(s): {str(paths_tried)}."
-    )
 
 def _resolve_path(
-    path: str,
-    search_paths: list[str | PathLike] | None = None,
-    path_to_file: bool|None=None
-)->str:
-    """
-    Find the path to an existing file, searching the paths specified
-    in the search_paths parameter if the filename is not absolute, and
-    converting a UNIX-style path to the current OS's format if
-    necessary.
+    path: str | PathLike[str],
+    search_paths: list[str | PathLike[str]] | None,
+    path_to_file: bool | None,
+) -> str:
+    path = os.fspath(path)
+    prefixes = tuple(os.fspath(prefix) for prefix in search_paths) if search_paths else ()
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        # Explicit search paths still work if the working directory was removed.
+        if not prefixes:
+            raise
+        cwd = ''
+    key = (path, prefixes, cwd, path_to_file)
+    cache = _path_cache.resolved
+    cached = cache.get(key)
+    if cached is not None:
+        if _path_exists(cached, path_to_file):
+            cache.move_to_end(key)
+            return cached
+        del cache[key]
 
-    To turn a supplied relative path into an absolute one, the path is
-    appended to paths in the search_paths parameter, in order, until
-    the file is found.
-
-    An IOError is raised if the file is not found.
-
-    Similar to Python's os.path.abspath(), except more search paths
-    than just os.getcwd() can be used, and the file must exist.
-
-    Parameters
-    ----------
-    search_paths : tuple, default=(os.getcwd(),)
-        Tuple of paths to search the path from
-    check_exists: boolean, default=True
-        If True (default) the path must exist on instantiation and set,
-        otherwise the path can optionally exist.
-    """
-    if not search_paths:
-        _search_paths = _get_default_search_paths()
+    path = os.path.normpath(path)
+    kind = 'File' if path_to_file is True else 'Folder' if path_to_file is False else 'Path'
+    if os.path.isabs(path):
+        if not _path_exists(path, path_to_file):
+            raise OSError(f"{kind} '{path}' not found.")
+        resolved = path
     else:
-        _search_paths = tuple(search_paths)
-    return _resolve_path_fast(path, _search_paths, path_to_file)
+        paths_tried: list[str] = []
+        for prefix in prefixes or (cwd,):
+            resolved = os.path.join(os.path.normpath(prefix), path)
+            if _path_exists(resolved, path_to_file):
+                # A new match in an earlier directory would supersede this one.
+                if paths_tried:
+                    return resolved
+                break
+            paths_tried.append(resolved)
+        else:
+            raise OSError(f"{kind} {os.path.basename(path)} was not found in the following place(s): {paths_tried}.")
+
+    cache[key] = resolved
+    if len(cache) > 128:
+        cache.popitem(last=False)
+    return resolved
+
 
 class resolve_path(ParameterizedFunction):
     """
@@ -4224,10 +4219,8 @@ class resolve_path(ParameterizedFunction):
         'Folder'. If None, the path may point to *either* a 'File' *or*
         a 'Folder'.""")
 
-
     def __call__(self, path, **params):
         p = ParamOverrides(self, params)
-
         return _resolve_path(path, p.search_paths, p.path_to_file)
 
 
@@ -4330,7 +4323,7 @@ class Path(Parameter[_T]):
         self._validate(self.default)
 
     def _resolve(self, path):
-        return _resolve_path(path=path, path_to_file=None, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, None)
 
     def _validate(self, val):
         if val is None:
@@ -4444,7 +4437,7 @@ class Filename(Path[_T]):
         )
 
     def _resolve(self, path):
-        return _resolve_path(path=path, path_to_file=True, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, True)
 
 
 class Foldername(Path[_T]):
@@ -4519,7 +4512,7 @@ class Foldername(Path[_T]):
         )
 
     def _resolve(self, path):
-        return _resolve_path(path=path, path_to_file=False, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, False)
 
 #-----------------------------------------------------------------------------
 # Color

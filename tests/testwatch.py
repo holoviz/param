@@ -2692,6 +2692,11 @@ class TestDeepChains:
 
         value = param.Parameter(default=0, allow_refs=True)
 
+    @pytest.fixture(autouse=True)
+    def isolate_object_count(self, monkeypatch):
+        # Together these chains create over 10,000 objects. Other tests expect zero-padded names.
+        monkeypatch.setattr(param.parameterized, 'object_count', 0)
+
     def ref_chain(self, n):
         src = prev = self.Node()
         nodes = []

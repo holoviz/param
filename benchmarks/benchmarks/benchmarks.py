@@ -639,6 +639,33 @@ class WatcherSuite:
         self.p.x0 += 1
 
 
+class WatcherRegistrationSuite:
+    """Register and remove watchers on a single parameter, separately from dispatch."""
+
+    params = [100, 1000, 10000]
+    param_names = ['n']
+    number = 1
+
+    def setup(self, n):
+        class P(param.Parameterized):
+            x = param.Integer()
+
+        self.P = P
+        self.p = P()
+        watch = self.p.param.watch
+        self.watchers = [watch(int, 'x') for _ in range(n)]
+
+    def time_register(self, n):
+        watch = self.P().param.watch
+        for _ in range(n):
+            watch(int, 'x')
+
+    def time_unregister(self, n):
+        unwatch = self.p.param.unwatch
+        for watcher in self.watchers:
+            unwatch(watcher)
+
+
 class ResolvePathSuite:
 
     def setup(self):

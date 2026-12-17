@@ -1,5 +1,60 @@
 # Releases
 
+## Version 2.6.0
+
+Date: TODO
+
+<!-- TODO: Before tagging, set the release date and add any merged fixes from
+fix/ref-sync-stale-writes (#1302), fix/registration-quadratic (#1304),
+fix/batch-watcher-old-values (#1305) and fix/release-behaviour-regressions.
+If fix-depends-ref-watch (#1289) merges, update the method caveat here and in the upgrade guide. -->
+
+Param 2.6.0 lets you change what a reactive expression computes without rebuilding the expressions and callbacks that use it. Use `.rx.dependencies` to see which parameters drive the expression and `.rx.on_redefine()` to find out when the definition changes. Large reactive graphs need fewer watchers, and reading a long chain of expressions now takes time proportional to its length. This release also changes [when watchers run and which updates a thread can defer](upgrade_guide.md#version-2-6).
+
+Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe891951-cloud, as well as to @hoxbro, @MarcSkovMadsen and @philippjfr for their contributions to this release.
+
+### 🚀 Features
+
+- Add `.rx.redefine()` to replace an expression's inputs or wrap its current definition, and `.rx.on_redefine()` to report changes even when the value stays the same ([#1276](https://github.com/holoviz/param/pull/1276), [#1300](https://github.com/holoviz/param/pull/1300))
+- Expose the parameters that notify an expression as `.rx.dependencies` ([#1283](https://github.com/holoviz/param/pull/1283))
+- Add `param.parameterized.resolve_ref(ref, flat=False)` to inspect direct inputs and `param.parameterized.watch_ref()` to watch them without evaluating the reference ([#1297](https://github.com/holoviz/param/pull/1297), [#1300](https://github.com/holoviz/param/pull/1300))
+
+### ⚡ Enhancements
+
+- Subscribe `rx` expressions only to their direct inputs and avoid repeated work when resolving long chains or branches that share inputs ([#1280](https://github.com/holoviz/param/pull/1280), [#1297](https://github.com/holoviz/param/pull/1297), [#1295](https://github.com/holoviz/param/pull/1295))
+- Speed up `Parameter` construction and attribute reads by using Python slots directly ([#1287](https://github.com/holoviz/param/pull/1287))
+- Reuse normalized paths on repeated reads of `Path`, `Filename` and `Foldername` while still checking the filesystem ([#890](https://github.com/holoviz/param/pull/890))
+
+### 🐛 Bug Fixes
+
+- When `param.reactive.lazy_default` is `True`, defer calling `f` in `param.bind(f, x).rx()` until the expression's value is read ([#1272](https://github.com/holoviz/param/pull/1272))
+- Make standalone functions decorated with `@param.depends(..., watch=True)` respond to changes in `rx` expressions and in bound functions passed by keyword. On methods, a bound function passed by keyword can raise a `TypeError` when its input changes ([#1281](https://github.com/holoviz/param/pull/1281))
+- Make `.rx.dispose(cascade=False)` detach the expression from its inputs so you can dispose of them later ([#1295](https://github.com/holoviz/param/pull/1295))
+- Keep dependency lookups current when a subobject is replaced, and pass the resolved values of expressions to functions decorated with `@param.depends` ([#1293](https://github.com/holoviz/param/pull/1293))
+- Keep concurrent watcher registrations and reference changes from dropping subscriptions ([#1268](https://github.com/holoviz/param/pull/1268))
+- Prevent concurrent changes to class defaults from skipping a `default_factory`, and give threads looking up `obj.param.x` the same `Parameter` instance ([#1267](https://github.com/holoviz/param/pull/1267))
+- Keep subclasses with the same name selectable in `ClassSelector.get_range()` by qualifying duplicate names ([#1275](https://github.com/holoviz/param/pull/1275))
+- Let `Selector` and `ListSelector` match choices by identity when equality has no single truth value, and avoid broadcasting large NumPy arrays during membership checks ([#1296](https://github.com/holoviz/param/pull/1296), [#1301](https://github.com/holoviz/param/pull/1301))
+- Include the missing accessor's name in the `KeyError` from `unregister_display_accessor()` ([#1278](https://github.com/holoviz/param/pull/1278))
+
+### 🔧 Compatibility
+
+- When a `param.batch()` block exits, Param now updates parameters that follow references (`allow_refs=True`) before running other watchers. A write from one watcher can reach a pending watcher in the same call as the original changes ([#1277](https://github.com/holoviz/param/pull/1277), [#1301](https://github.com/holoviz/param/pull/1301))
+- Keep batching, discarded events, triggers, reference synchronization and shared defaults local to the thread that entered the context ([#1269](https://github.com/holoviz/param/pull/1269), [#1270](https://github.com/holoviz/param/pull/1270), [#1271](https://github.com/holoviz/param/pull/1271))
+- Limit `param.edit_constant(obj)` to `obj` in the thread and asyncio task that entered the block. It no longer changes `constant` metadata or notifies watchers of that metadata ([#1266](https://github.com/holoviz/param/pull/1266))
+- Use ordinary assignment for custom `Parameter` slots. Writing `param.Undefined` with `object.__setattr__` now leaves it visible until the parameter is bound to a class ([#1287](https://github.com/holoviz/param/pull/1287))
+
+### 📚 Documentation
+
+- Compare Param's runtime validation with type annotations, runtime type checkers and Pydantic ([#1050](https://github.com/holoviz/param/pull/1050))
+- Show how to inspect and watch the direct inputs of a reference ([#1297](https://github.com/holoviz/param/pull/1297))
+
+### 🧹 Maintenance
+
+- Run CI with `pixi.lock` and use Renovate to update locked dependencies, GitHub Actions and pre-commit hooks ([#1257](https://github.com/holoviz/param/pull/1257), [#1259](https://github.com/holoviz/param/pull/1259), [#1262](https://github.com/holoviz/param/pull/1262), [#1264](https://github.com/holoviz/param/pull/1264), [#1274](https://github.com/holoviz/param/pull/1274), [#1284](https://github.com/holoviz/param/pull/1284))
+- Relax the version pin on `ty` and update type annotations ([#1265](https://github.com/holoviz/param/pull/1265))
+- Ignore the PyTables warning about pickled metadata in the HDF5 deserialization test ([#1290](https://github.com/holoviz/param/pull/1290))
+
 ## Version 2.5.0
 
 Date: 2026-11-25

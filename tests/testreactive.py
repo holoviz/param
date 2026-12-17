@@ -1989,7 +1989,11 @@ class TestComputeParams:
         p = P()
         node = rx(param.bind(lambda x, y, z: x + y + z, p.param.x, p.param.y, p.param.x))
         assert [dep.name for dep in node.rx.dependencies] == ['x', 'y']
+        derived = node + 1
+        assert [dep.name for dep in derived.rx.dependencies] == ['x', 'y']
+        assert param.parameterized.resolve_ref(derived)[:2] == [p.param.x, p.param.y]
         p.y = 3
+        assert derived.rx.value == 6
         assert node.rx.value == 5
 
 

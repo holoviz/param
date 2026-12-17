@@ -3223,7 +3223,7 @@ class rx:
         self._resolve_generation_ = 0
         self._finished_generation_ = 0
         self._upstream_awaiting_cache: tuple[tuple[int, int], bool] | None = None
-        self._ancestor_params_cache: dict[Parameter, None] | None = None
+        self._ancestor_params_cache: dict[int, Parameter] | None = None
         self._skipped = False
         self._settle_count = 0
         self._input_generations: dict[t.Any, int] | None = None
@@ -3595,9 +3595,9 @@ class rx:
         if self._trigger:
             ps.append(self._trigger.param.value)
         seen = {id(p) for p in ps}
-        for p in self._ancestor_params:
-            if id(p) not in seen:
-                seen.add(id(p))
+        for key, p in self._ancestor_params.items():
+            if key not in seen:
+                seen.add(key)
                 ps.append(p)
         for ref in _expand_inputs(dep for _, dep in self._operation_inputs):
             if id(ref) not in seen:
@@ -3632,7 +3632,7 @@ class rx:
         return t.cast('list[Parameter]', self._params_cache)
 
     @property
-    def _ancestor_params(self) -> dict[Parameter, None]:
+    def _ancestor_params(self) -> dict[int, Parameter]:
         """
         The ``_params`` of every node along ``_prev``, nearest first.
 
@@ -3645,9 +3645,9 @@ class rx:
             return cached
         prev = self._prev
         if prev is None:
-            union: dict[Parameter, None] = {}
+            union: dict[int, Parameter] = {}
         else:
-            union = dict.fromkeys(prev._params)
+            union = {id(p): p for p in prev._params}
             union.update(prev._ancestor_params)
         self._ancestor_params_cache = union
         return union

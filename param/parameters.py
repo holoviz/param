@@ -2597,48 +2597,6 @@ class __compute_selector_checking_default:
 _compute_selector_checking_default = __compute_selector_checking_default()
 
 
-def _incomparable_arrays(a, b) -> bool:
-    """Whether ``a`` and ``b`` are plain NumPy arrays whose shapes can't be broadcast."""
-    np = sys.modules.get('numpy')
-    if np is None or type(a) is not np.ndarray or type(b) is not np.ndarray:
-        return False
-    if a.dtype.hasobject or b.dtype.hasobject:
-        return False
-    try:
-        np.broadcast_shapes(a.shape, b.shape)
-    except ValueError:
-        return True
-    return False
-
-
-def _in_objects(value, objects) -> bool:
-    """
-    Whether ``value`` is one of ``objects``.
-
-    Like ``value in objects``, except that an object whose ``==`` with
-    ``value`` returns a result whose truth value raises ``TypeError`` or
-    ``ValueError``, as for multi-element NumPy arrays and ``pandas.NA``,
-    only matches ``value`` itself instead of raising. Two plain NumPy
-    arrays whose shapes can't be broadcast don't match either. Any other
-    error raised by ``==`` propagates.
-    """
-    for obj in objects:
-        if obj is value:
-            return True
-        try:
-            eq = obj == value
-        except ValueError:
-            if _incomparable_arrays(obj, value):
-                continue
-            raise
-        try:
-            if eq:
-                return True
-        except (TypeError, ValueError):
-            continue
-    return False
-
-
 class _SignatureSelector(Parameter[_T]):
     # Needs docstring; why is this a separate mixin?
     _slot_defaults = dict(
@@ -2790,11 +2748,11 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
     def _validate_value(self, value, allow_None=None):
         if allow_None is None:
             allow_None = self.allow_None
-        if self.check_on_set and not (allow_None and value is None) and not _in_objects(value, self.objects):
+        if self.check_on_set and not (allow_None and value is None) and not self._in_objects(value):
             items = []
             limiter = ']'
             length = 0
-            for item in self.objects:
+            for item in self._objects:
                 string = str(item)
                 length += len(string)
                 if length < 200:
@@ -2808,13 +2766,30 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
                 f"valid options include: {items!r}"
             )
 
+    def _in_objects(self, value) -> bool:
+        """Like ``in``, but skip comparisons that raise TypeError or ValueError."""
+        objects = self._objects
+        try:
+            return value in objects
+        except (TypeError, ValueError):
+            if any(obj is value for obj in objects):
+                return True
+
+        for obj in objects:
+            try:
+                if obj == value:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
     def _ensure_value_is_in_objects(self, val):
         """
         Make sure that the provided value is present on the objects list.
         Subclasses can override if they support multiple items on a list,
         to check each item instead.
         """
-        if not _in_objects(val, self.objects):
+        if not self._in_objects(val):
             self._objects.append(val)
 
     def get_range(self) -> dict[str, t.Any]:
@@ -2958,7 +2933,7 @@ class ListSelector(Selector):
         if self.default is None and callable(self.compute_default_fn):
             self.default = self.compute_default_fn()
             for o in self.default:
-                if not _in_objects(o, self.objects):
+                if not self._in_objects(o):
                     self.objects.append(o)
 
     def _validate(self, val):

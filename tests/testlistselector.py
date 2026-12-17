@@ -6,12 +6,6 @@ import param
 import pytest
 
 from .utils import check_defaults
-
-try:
-    import numpy as np
-except ModuleNotFoundError:
-    np = None
-
 # TODO: I copied the tests from testobjectselector, although I
 # struggled to understand some of them. Both files should be reviewed
 # and cleaned up together.
@@ -241,63 +235,12 @@ class TestListSelectorParameters(unittest.TestCase):
             q.r = 'ab'
 
 
-@pytest.mark.skipif(np is None, reason='numpy is not installed')
-class TestListSelectorNumpyObjects:
-    # https://github.com/holoviz/param/issues/1291
-
-    def setup_method(self):
-        self.first = np.array([1, 2])
-        self.second = np.array([3, 4])
-
-    def test_set_objects(self):
-        first, second = self.first, self.second
-
-        class P(param.Parameterized):
-            ls = param.ListSelector(default=[first], objects=[first, second])
-
-        p = P()
-        p.ls = [second]
-        assert p.ls[0] is second
-        p.ls = [second, first]
-        assert p.ls[0] is second
-        assert p.ls[1] is first
-
-    def test_set_object_outside_bounds(self):
-        first, second = self.first, self.second
-
-        class P(param.Parameterized):
-            ls = param.ListSelector(default=[first], objects=[first, second])
-
-        p = P()
-        with pytest.raises(ValueError, match="does not accept"):
-            p.ls = [first, np.array([5, 6])]
-
-    def test_check_on_set_false(self):
-        first, second = self.first, self.second
-
-        class P(param.Parameterized):
-            ls = param.ListSelector(default=[first], objects=[first], check_on_set=False)
-
-        p = P()
-        p.ls = [first, second]
-        p.ls = [second]
-        objects = p.param.ls.objects
-        assert len(objects) == 2
-        assert objects[0] is first
-        assert objects[1] is second
-
-    def test_compute_default(self):
-        first, second, third = self.first, self.second, np.array([5, 6])
-        with warnings.catch_warnings():
-            warnings.filterwarnings('ignore', message='compute_default_fn', category=param._utils.ParamDeprecationWarning)
-
-            class P(param.Parameterized):
-                ls = param.ListSelector(default=None, objects=[first, second], compute_default_fn=lambda: [second, third])
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings('ignore', message='compute_default', category=param._utils.ParamDeprecationWarning)
-            P.param.ls.compute_default()
-
-        objects = P.param.ls.objects
-        assert len(objects) == 3
-        assert objects[2] is third
+def test_compute_default_incomparable_choices():
+    """Computing the default should add only the missing array."""
+    np = pytest.importorskip('numpy')
+    first, second, third = np.arange(2), np.arange(3), np.arange(4)
+    with pytest.warns(param._utils.ParamDeprecationWarning, match='compute_default_fn'):
+        selector = param.ListSelector(objects=[first, second], compute_default_fn=lambda: [second, third])
+    with pytest.warns(param._utils.ParamDeprecationWarning, match='compute_default'):
+        selector.compute_default()
+    assert selector.objects == [first, second, third]

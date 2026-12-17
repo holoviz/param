@@ -22,6 +22,7 @@ import datetime as dt
 import enum
 import glob
 import inspect
+import math
 import numbers
 import os.path
 import pathlib
@@ -944,17 +945,12 @@ class Number(Dynamic[_T]):
         Return the given value cropped to be within the hard bounds
         for this parameter.
 
-        If a numeric value is passed in, check it is within the hard
-        bounds. If it is larger than the high bound, return the high
-        bound. If it's smaller, return the low bound. In either case, the
-        returned value could be None.  If a non-numeric value is passed
-        in, set to be the default value (which could be None).  In no
-        case is an exception raised; all values are accepted.
-
-        As documented in https://github.com/holoviz/param/issues/80,
-        currently does not respect exclusive bounds, which would
-        strictly require setting to one less for integer values or
-        an epsilon less for floats.
+        Crop out-of-range values to the nearest bound. For an exclusive
+        bound, move one representable float into the interval. Use an
+        integer step for Integer parameters and when float spacing
+        would skip a legal integer. Fall back to the default if the
+        step leaves the interval or the input is non-numeric, except
+        that None is preserved when allowed.
         """
         # Values outside the bounds are silently cropped to
         # be inside the bounds.
@@ -962,11 +958,16 @@ class Number(Dynamic[_T]):
             if self.bounds is None:
                 return val
             vmin, vmax = self.bounds
+            incmin, incmax = self.inclusive_bounds
             if vmin is not None:
+                if not incmin and val <= vmin:
+                    return self._inside_bound(vmin, 1)
                 if val < vmin:
-                    return  vmin
+                    return vmin
 
             if vmax is not None:
+                if not incmax and val >= vmax:
+                    return self._inside_bound(vmax, -1)
                 if val > vmax:
                     return vmax
 
@@ -978,6 +979,32 @@ class Number(Dynamic[_T]):
             return self.default
 
         return val
+
+    def _inside_bound(self, bound: t.Any, direction: int) -> t.Any:
+        candidate = self._step_from_bound(bound, direction)
+        try:
+            self._validate_bounds(candidate, self.bounds, self.inclusive_bounds)
+        except ValueError:
+            # The step can land on or beyond the opposite exclusive bound.
+            return self.default
+        return candidate
+
+    def _step_from_bound(self, bound: t.Any, direction: int) -> t.Any:
+        # Large integer endpoints can lose precision or overflow when cast to float.
+        if isinstance(self, Integer) or (
+            isinstance(bound, numbers.Integral) and abs(int(bound)) >= 2**53
+        ):
+            return int(bound) + direction
+        # A Python float can round back to the endpoint when compared with a NumPy scalar.
+        if 'numpy' in sys.modules:
+            import numpy as np
+            if isinstance(bound, np.floating):
+                with np.errstate(under='ignore'):
+                    return np.nextafter(bound, type(bound)(direction * math.inf))
+        # Adjacent Python floats can have exact integers between them.
+        if isinstance(bound, float) and bound.is_integer() and abs(bound) >= 2**53:
+            return int(bound) + direction
+        return math.nextafter(bound, direction * math.inf)
 
     def _validate_bounds(
         self,
@@ -1243,6 +1270,10 @@ class Date(Number[_T]):
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **kwargs
         )
+
+    def _inside_bound(self, bound: t.Any, direction: int) -> t.Any:
+        # Preserve date cropping at the endpoint regardless of datetime precision.
+        return bound
 
     def _validate_value(self, value: t.Any, allow_None: bool) -> None:
         """

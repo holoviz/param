@@ -534,7 +534,7 @@ def test_selector_incomparable_choices(library, choices, selector, named, check_
 
 
 @pytest.mark.parametrize('match', [True, False])
-@pytest.mark.parametrize('kind', ['int64', 'datetime64[D]', 'object', 'U4', 'list'])
+@pytest.mark.parametrize('kind', ['int64', 'datetime64[D]', 'object', 'U4', 'list', 'tuple', 'masked'])
 def test_selector_does_not_broadcast_array_choices(match, kind):
     """Comparing (n, 1) and (n,) choices must not allocate an n by n array."""
     tracemalloc = pytest.importorskip('tracemalloc', reason='PyPy does not provide _tracemalloc')
@@ -542,14 +542,23 @@ def test_selector_does_not_broadcast_array_choices(match, kind):
     if tracemalloc.is_tracing():
         pytest.skip('Requires an isolated tracemalloc peak')
     n = 4000
-    value = np.arange(n).astype('int64' if kind == 'list' else kind)
+    value = np.arange(n)
+    if kind not in ('list', 'tuple', 'masked'):
+        value = value.astype(kind)
     column = value[:, None]
-    if kind == 'list':
-        # Either operand can be a list when NumPy handles equality.
+    if kind == 'masked':
         if match:
-            value = value.tolist()
-        else:
+            value = np.ma.masked_array(value)
             column = column.tolist()
+        else:
+            column = np.ma.masked_array(column)
+            value = value.tolist()
+    elif kind in ('list', 'tuple'):
+        # Either operand can be a sequence when NumPy handles equality.
+        if match:
+            value = value.tolist() if kind == 'list' else tuple(value)
+        else:
+            column = column.tolist() if kind == 'list' else tuple(map(tuple, column))
     choices = [column, column.copy(), value] if match else [np.ones(2), column]
 
     class P(param.Parameterized):

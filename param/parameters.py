@@ -2775,9 +2775,15 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         if type(objects) is not list:
             objects = list(objects)
         ndarray = getattr(sys.modules.get('numpy'), 'ndarray', None)
-        multi_array = ndarray is type(value) and value.size > 1
-        multi_list = ndarray is not None and type(value) is list and len(value) > 1
-        if not (multi_array or multi_list):
+        skip_types: tuple[type, ...] = ()
+        if ndarray is not None:
+            if isinstance(value, ndarray) and value.size > 1:
+                skip_types = (ndarray, list, tuple)
+            elif isinstance(value, (list, tuple)) and len(value) > 1 and any(
+                isinstance(obj, ndarray) for obj in objects
+            ):
+                skip_types = (ndarray,)
+        if not skip_types:
             try:
                 return value in objects
             except (TypeError, ValueError):
@@ -2789,9 +2795,7 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         for obj in objects:
             # Elementwise equality cannot give a scalar truth value here,
             # and broadcasting (n, 1) against (n,) would allocate n² booleans.
-            if (multi_array or multi_list) and ndarray is type(obj):
-                continue
-            if multi_array and type(obj) is list:
+            if isinstance(obj, skip_types):
                 continue
             try:
                 if obj == value:

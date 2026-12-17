@@ -34,6 +34,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from os import PathLike
+from threading import local
 
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
@@ -4128,6 +4129,70 @@ class HookList(List):
 #   - use resolve_path(path_to_file=True) for paths to existing files to be read,
 #   - use resolve_path(path_to_file=False) for paths to existing folders to be read.
 
+class _PathCache(local):
+    def __init__(self) -> None:
+        self.resolved: OrderedDict[tuple[str, tuple[str, ...], str, bool | None], str] = OrderedDict()
+
+
+_path_cache = _PathCache()
+
+
+def _path_exists(path: str, path_to_file: bool | None) -> bool:
+    if path_to_file is True:
+        return os.path.isfile(path)
+    if path_to_file is False:
+        return os.path.isdir(path)
+    return path_to_file is None and os.path.exists(path)
+
+
+def _resolve_path(
+    path: str | PathLike[str],
+    search_paths: list[str | PathLike[str]] | None,
+    path_to_file: bool | None,
+) -> str:
+    path = os.fspath(path)
+    prefixes = tuple(os.fspath(prefix) for prefix in search_paths) if search_paths else ()
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        # Explicit search paths still work if the working directory was removed.
+        if not prefixes:
+            raise
+        cwd = ''
+    key = (path, prefixes, cwd, path_to_file)
+    cache = _path_cache.resolved
+    cached = cache.get(key)
+    if cached is not None:
+        if _path_exists(cached, path_to_file):
+            cache.move_to_end(key)
+            return cached
+        del cache[key]
+
+    path = os.path.normpath(path)
+    kind = 'File' if path_to_file is True else 'Folder' if path_to_file is False else 'Path'
+    if os.path.isabs(path):
+        if not _path_exists(path, path_to_file):
+            raise OSError(f"{kind} '{path}' not found.")
+        resolved = path
+    else:
+        paths_tried: list[str] = []
+        for prefix in prefixes or (cwd,):
+            resolved = os.path.join(os.path.normpath(prefix), path)
+            if _path_exists(resolved, path_to_file):
+                # A new match in an earlier directory would supersede this one.
+                if paths_tried:
+                    return resolved
+                break
+            paths_tried.append(resolved)
+        else:
+            raise OSError(f"{kind} {os.path.basename(path)} was not found in the following place(s): {paths_tried}.")
+
+    cache[key] = resolved
+    if len(cache) > 128:
+        cache.popitem(last=False)
+    return resolved
+
+
 class resolve_path(ParameterizedFunction):
     """
     Find the path to an existing file, searching the paths specified
@@ -4156,33 +4221,7 @@ class resolve_path(ParameterizedFunction):
 
     def __call__(self, path, **params):
         p = ParamOverrides(self, params)
-        path = os.path.normpath(path)
-        ftype = "File" if p.path_to_file is True \
-            else "Folder" if p.path_to_file is False else "Path"
-
-        if not p.search_paths:
-            p.search_paths = [os.getcwd()]
-
-        if os.path.isabs(path):
-            if ((p.path_to_file is None  and os.path.exists(path)) or
-                (p.path_to_file is True  and os.path.isfile(path)) or
-                (p.path_to_file is False and os.path.isdir( path))):
-                return path
-            raise OSError(f"{ftype} '{path}' not found.")
-
-        else:
-            paths_tried = []
-            for prefix in p.search_paths:
-                try_path = os.path.join(os.path.normpath(prefix), path)
-
-                if ((p.path_to_file is None  and os.path.exists(try_path)) or
-                    (p.path_to_file is True  and os.path.isfile(try_path)) or
-                    (p.path_to_file is False and os.path.isdir( try_path))):
-                    return try_path
-
-                paths_tried.append(try_path)
-
-            raise OSError(ftype + " " + os.path.split(path)[1] + " was not found in the following place(s): " + str(paths_tried) + ".")
+        return _resolve_path(path, p.search_paths, p.path_to_file)
 
 
 class Path(Parameter[_T]):
@@ -4284,7 +4323,7 @@ class Path(Parameter[_T]):
         self._validate(self.default)
 
     def _resolve(self, path):
-        return resolve_path(path=path, path_to_file=None, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, None)
 
     def _validate(self, val):
         if val is None:
@@ -4398,7 +4437,7 @@ class Filename(Path[_T]):
         )
 
     def _resolve(self, path):
-        return resolve_path(path=path, path_to_file=True, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, True)
 
 
 class Foldername(Path[_T]):
@@ -4473,7 +4512,7 @@ class Foldername(Path[_T]):
         )
 
     def _resolve(self, path):
-        return resolve_path(path=path, path_to_file=False, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, False)
 
 #-----------------------------------------------------------------------------
 # Color

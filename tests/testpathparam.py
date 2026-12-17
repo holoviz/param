@@ -4,10 +4,127 @@ import shutil
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
 import param
 import pytest
 
 from .utils import check_defaults
+
+
+@pytest.mark.parametrize(('parameter', 'kind'), [
+    (param.Path, 'Path'), (param.Filename, 'File'), (param.Foldername, 'Folder'),
+])
+def test_path_deleted_after_read(tmp_path, parameter, kind):
+    """Both reads and assignments must reject a previously valid path."""
+    target = tmp_path / 'resource'
+    if parameter is param.Foldername:
+        target.mkdir()
+    else:
+        target.touch()
+
+    class P(param.Parameterized):
+        path = parameter(target)
+
+    p = P()
+    assert p.path == str(target)
+    if target.is_dir():
+        target.rmdir()
+    else:
+        target.unlink()
+
+    message = re.escape(f"{kind} '{target}' not found.")
+    with pytest.raises(OSError, match=message):
+        _ = p.path
+    with pytest.raises(OSError, match=message):
+        p.path = target
+
+
+def test_optional_path_appears_and_disappears(tmp_path):
+    """An optional path resolves only while the resource exists."""
+    class P(param.Parameterized):
+        path = param.Path('resource', search_paths=[tmp_path], check_exists=False)
+
+    target = tmp_path / 'resource'
+    assert P.path == 'resource'
+    target.touch()
+    assert P.path == str(target)
+    target.unlink()
+    assert P.path == 'resource'
+
+
+def test_repeated_class_path_reads(tmp_path):
+    """Repeated class reads reuse the normalized path for a static asset."""
+    target = tmp_path / 'asset.css'
+    target.touch()
+
+    class P(param.Parameterized):
+        path = param.Path('./asset.css', search_paths=[tmp_path])
+
+    assert P.path == str(target)
+    with patch('os.path.normpath', wraps=os.path.normpath) as normalize:
+        paths = [P.path for _ in range(3)]
+    assert paths == [str(target)] * 3
+    normalize.assert_not_called()
+
+
+def test_path_follows_cwd(tmp_path, monkeypatch):
+    """A relative default follows the working directory on every class read."""
+    other = tmp_path / 'other'
+    other.mkdir()
+    for directory in (tmp_path, other):
+        (directory / 'asset.css').touch()
+    monkeypatch.chdir(tmp_path)
+
+    class P(param.Parameterized):
+        path = param.Path('./asset.css')
+
+    assert P.path == os.path.abspath('asset.css')
+    monkeypatch.chdir(other)
+    assert P.path == os.path.abspath('asset.css')
+
+
+def test_explicit_search_path_without_cwd(tmp_path):
+    """An explicit directory works even if the working directory was removed."""
+    target = tmp_path / 'asset.css'
+    target.touch()
+    with patch('os.getcwd', side_effect=FileNotFoundError):
+        resolved = param.resolve_path(target.name, search_paths=[tmp_path])
+    assert resolved == str(target)
+
+
+def test_path_search_order(tmp_path):
+    """A new earlier match takes precedence even if the old match still exists."""
+    first = tmp_path / 'first'
+    second = tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    (second / 'asset.css').touch()
+
+    class P(param.Parameterized):
+        path = param.Filename('asset.css', search_paths=[first, second])
+
+    assert P.path == str(second / 'asset.css')
+    (first / 'asset.css').touch()
+    assert P.path == str(first / 'asset.css')
+    P.param.path.search_paths.reverse()
+    assert P.path == str(second / 'asset.css')
+    (second / 'asset.css').unlink()
+    assert P.path == str(first / 'asset.css')
+
+
+def test_path_replaced_by_directory(tmp_path):
+    """A cached file cannot satisfy a folder lookup or survive a change of kind."""
+    target = tmp_path / 'resource'
+    target.touch()
+    assert param.resolve_path(target) == str(target)
+    with pytest.raises(OSError, match='Folder'):
+        param.resolve_path(target, path_to_file=False)
+    target.unlink()
+    target.mkdir()
+    assert param.resolve_path(target, path_to_file=False) == str(target)
+    with pytest.raises(OSError, match='File'):
+        param.resolve_path(target)
 
 
 class TestPathParameters(unittest.TestCase):

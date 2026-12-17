@@ -8,6 +8,7 @@ import typing as t
 
 from collections import OrderedDict
 from contextlib import contextmanager, ExitStack
+from itertools import count
 
 from . import parameterized as _pm
 
@@ -244,7 +245,7 @@ class _WatcherGroup:
         self.events: list[Event] = []
         # Event name -> the owner that contributed it.
         self.names: dict[t.Any, t.Any] = {}
-        # (id(event.obj), name, what) -> position in `events`.
+        # (owner or rx node id, name, what) -> position in `events`.
         self.index: dict[tuple[int, str, str], int] = {}
         # Positions in `events` that combine more than one set.
         self.merged: set[int] = set()
@@ -267,8 +268,9 @@ class _BatchPass:
     flushes, run lowest precedence first.
 
     The ``_sync_refs`` relays keeping references in step run first (see
-    `_flush_rank`). A watcher running in the pass may set parameters on
-    an object of the same pass, a relay in particular. Those events are folded into that object's groups that
+    `_flush_rank`), repeating as needed until all inputs settle. A watcher
+    running in the pass may set parameters on an object of the same pass.
+    Those events are folded into that object's groups that
     have not run yet, so its watchers are dispatched once with every
     change rather than once now and again in the next pass. A change only
     a watcher that already ran (or one of lower precedence than the
@@ -285,6 +287,7 @@ class _BatchPass:
         self.groups: dict[t.Any, _WatcherGroup] = {}
         self.heap: list[tuple[t.Any, int, t.Any]] = []
         self.ran: set[t.Any] = set()
+        self.order = count()
 
     def gather(self, obj, queue: _WatchState, level=None) -> bool:
         """
@@ -295,15 +298,24 @@ class _BatchPass:
         if not queue.events:
             return False
         self_ = obj.param
-        event_dict = {(event.name, event.what): event for event in queue.events}
+        # _merge needs both ends of a change, even across passes. Several
+        # watchers can queue the same event for a single write.
+        event_dict: dict[tuple[str, str], tuple[Event, ...]] = {}
+        for event in queue.events:
+            key = (event.name, event.what)
+            previous = event_dict.get(key)
+            if previous is None:
+                event_dict[key] = (event,)
+            elif previous[-1] is not event:
+                event_dict[key] = (previous[0], event)
         watchers = queue.watchers
         queue.clear_queue()
         kept = []
         for watcher in watchers:
             events = [
-                self_._update_event_type(watcher, event_dict[(name, watcher.what)], self_._TRIGGER)
+                self_._update_event_type(watcher, event, self_._TRIGGER)
                 for name in watcher.parameter_names
-                if (name, watcher.what) in event_dict
+                for event in event_dict.get((name, watcher.what), ())
             ]
             if not events:
                 continue
@@ -320,14 +332,13 @@ class _BatchPass:
                 continue
             if group is None:
                 group = self.groups[key] = _WatcherGroup(watcher)
-                heapq.heappush(self.heap, (_flush_rank(watcher), len(self.groups), key))
+                heapq.heappush(self.heap, (_flush_rank(watcher), next(self.order), key))
             group.owners[obj] = None
             for event in events:
                 self._merge(group, obj, event)
         if kept:
-            # Only the last event per parameter, as `event_dict` already
-            # resolves them, so repeated sets do not grow the queue.
-            queue.events, queue.watchers = list(event_dict.values()), kept
+            queue.events = [event for pair in event_dict.values() for event in pair]
+            queue.watchers = kept
         return bool(kept)
 
     @staticmethod
@@ -335,7 +346,7 @@ class _BatchPass:
         """Add ``event``, replacing an earlier event of ``obj`` on the same
         parameter while keeping its old value.
         """
-        key = (id(event.obj), event.name, event.what)
+        key = (id(obj if event.obj is None else event.obj), event.name, event.what)
         i = group.index.get(key)
         if i is not None:
             group.events[i] = event._replace(old=group.events[i].old)
@@ -354,7 +365,12 @@ class _BatchPass:
             while self.heap:
                 level, _, key = heapq.heappop(self.heap)
                 group = self.groups[key]
-                self.ran.add(key)
+                if group.watcher._is_ref_relay:
+                    # Another relay may still update an input. Let it queue
+                    # a fresh group ahead of the pending observers.
+                    del self.groups[key]
+                else:
+                    self.ran.add(key)
                 owners = list(group.owners)
                 try:
                     events = group.events

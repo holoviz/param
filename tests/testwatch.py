@@ -1907,6 +1907,56 @@ class TestBatch:
 
         assert follower.parses == [((1,), 'a')]
 
+    @pytest.mark.parametrize('trigger_first', [True, False])
+    def test_batch_trigger_preserves_change(self, trigger_first):
+        class P(param.Parameterized):
+            x = param.Integer()
+            y = param.Integer(allow_refs=True)
+
+        p = P()
+        follower = P(y=p.param.x)
+        calls = []
+        p.param.watch(lambda *events: calls.append([(e.name, e.old, e.new, e.type) for e in events]), ['x', 'y'])
+
+        with batch():
+            if trigger_first:
+                p.param.trigger('x')
+            p.x = 1
+            if not trigger_first:
+                p.param.trigger('x')
+            p.y = 2
+
+        assert follower.y == 1
+        assert calls == [[('x', 0, 1, 'triggered'), ('y', 0, 2, 'changed')]]
+
+    def test_batch_repeated_trigger_notifies_once(self):
+        p = SimpleWatchExample()
+        calls = []
+        p.param.watch(lambda *events: calls.append([(e.old, e.new, e.type) for e in events]), 'a')
+
+        with batch():
+            p.param.trigger('a')
+            p.param.trigger('a')
+
+        assert calls == [[(0, 0, 'triggered')]]
+
+    @pytest.mark.parametrize('via_watcher', [True, False])
+    def test_batch_trigger_survives_return_to_initial_value(self, via_watcher):
+        p = SimpleWatchExample()
+        calls = []
+        p.param.watch(lambda e: setattr(p, 'a', 0), 'b')
+        p.param.watch(calls.append, 'a', precedence=1)
+
+        with batch():
+            p.a = 1
+            p.param.trigger('a')
+            if via_watcher:
+                p.b = 1
+            else:
+                p.a = 0
+
+        assert [(e.old, e.new, e.type) for e in calls] == [(0, 0, 'triggered')]
+
     def test_batch_folds_watcher_set_into_pending_watcher(self):
         class P(param.Parameterized):
             x = param.Number(default=0)

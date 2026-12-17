@@ -4165,16 +4165,19 @@ class Parameters:
         params = {name: param_values[name] for name in param_names}
         obj = self_.self_or_cls
         state = _get_watch_state(obj)
-        queue = _batch_queue(obj) or state
-        events, watchers = queue.events, queue.watchers
-        queue.clear_queue()
+        # Only an unbatched update drains the queue. Inside a batch, append
+        # the trigger in place so earlier writes keep their position.
+        pending = None
+        if _batch_queue(obj) is None and state.events:
+            pending = state.events, state.watchers
+            state.clear_queue()
         trigger = state.set_trigger(True)
         try:
             self_.update({**params, **triggers})
         finally:
             state.set_trigger(trigger)
-            queue.events += events
-            queue.watchers += watchers
+            if pending is not None:
+                state.events, state.watchers = pending
 
     @staticmethod
     def _update_event_type(watcher: Watcher, event: Event, triggered: bool) -> Event:
@@ -4249,6 +4252,8 @@ class Parameters:
         queue = _batch_queue(self_or_cls)
         queued = set(map(id, queue.watchers)) if queue is not None else set()
         triggering = _is_triggering(self_or_cls)
+        if triggering and queue is not None:
+            event = event._replace(type='triggered')
         current = _param_batch.get() if queue is not None else None
         if current is not None and not current.active:
             current = None

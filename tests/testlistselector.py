@@ -233,3 +233,14 @@ class TestListSelectorParameters(unittest.TestCase):
         q = Q()
         with self.assertRaises(ValueError):
             q.r = 'ab'
+
+
+def test_compute_default_incomparable_choices():
+    """Computing the default should add only the missing array."""
+    np = pytest.importorskip('numpy')
+    first, second, third = np.arange(2), np.arange(3), np.arange(4)
+    with pytest.warns(param._utils.ParamDeprecationWarning, match='compute_default_fn'):
+        selector = param.ListSelector(objects=[first, second], compute_default_fn=lambda: [second, third])
+    with pytest.warns(param._utils.ParamDeprecationWarning, match='compute_default'):
+        selector.compute_default()
+    assert selector.objects == [first, second, third]

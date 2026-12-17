@@ -534,19 +534,25 @@ def test_selector_incomparable_choices(library, choices, selector, named, check_
 
 
 @pytest.mark.parametrize('match', [True, False])
-@pytest.mark.parametrize('kind', ['int64', 'datetime64[D]', 'object', 'U4', 'list', 'tuple', 'masked'])
+@pytest.mark.parametrize('kind', [
+    'int64', 'datetime64[D]', 'object', 'U4', 'list', 'tuple', 'list_row', 'tuple_row', 'masked',
+])
 def test_selector_does_not_broadcast_array_choices(match, kind):
-    """Comparing (n, 1) and (n,) choices must not allocate an n by n array."""
+    """Comparing a column with a vector or row must not allocate an n by n array."""
     tracemalloc = pytest.importorskip('tracemalloc', reason='PyPy does not provide _tracemalloc')
     np = pytest.importorskip('numpy')
     if tracemalloc.is_tracing():
         pytest.skip('Requires an isolated tracemalloc peak')
     n = 4000
     value = np.arange(n)
-    if kind not in ('list', 'tuple', 'masked'):
+    if kind not in ('list', 'tuple', 'list_row', 'tuple_row', 'masked'):
         value = value.astype(kind)
     column = value[:, None]
-    if kind == 'masked':
+    if kind == 'list_row':
+        value = [value.tolist()]
+    elif kind == 'tuple_row':
+        value = (tuple(value),)
+    elif kind == 'masked':
         if match:
             value = np.ma.masked_array(value)
             column = column.tolist()
@@ -577,6 +583,21 @@ def test_selector_does_not_broadcast_array_choices(match, kind):
     finally:
         tracemalloc.stop()
     assert peak < n * n
+
+
+def test_selector_respects_scalar_equality_for_same_shape_arrays():
+    np = pytest.importorskip('numpy')
+
+    class Vector(np.ndarray):
+        def __eq__(self, other):
+            assert self.shape == other.shape
+            return np.array_equal(self, other)
+
+    value = np.arange(3).view(Vector)
+    s = param.Selector(objects=[value[:, None], value.copy()], default=value)
+    assert s.default is value
+    with pytest.raises(ValueError, match='does not accept'):
+        param.Selector(objects=[value], default=value + 1)
 
 
 def test_selector_accepts_equal_single_element_array():

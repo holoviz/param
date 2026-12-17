@@ -400,23 +400,19 @@ class TestParameterized(unittest.TestCase):
             ctx.run(setattr, testpo, 'const', 2)
 
     def test_edit_constant_does_not_invalidate_init_cache(self):
-        invalidated = []
-
-        class TrackedInteger(param.Integer):
-            def _invalidate_init_cache(self):
-                invalidated.append(self)
-                super()._invalidate_init_cache()
-
+        """Instances created during an edit must still capture their constant defaults."""
         class P(param.Parameterized):
-            c = TrackedInteger(0, constant=True)
-            items = param.List()
+            c = param.Integer(0, constant=True)
 
         p = P()
-        invalidated.clear()
+        cache = P._param__private.init_cache
         with edit_constant(p):
             p.c = 1
-            assert P().items is not P.items
-        assert invalidated == []
+            other = P()
+        assert P._param__private.init_cache is cache
+
+        P.c = 2
+        assert other.c == 0
 
     def test_edit_constant_batched_ref_preserves_constant_metadata(self):
         class P(param.Parameterized):

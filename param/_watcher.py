@@ -159,13 +159,13 @@ class _Batch:
     fold what a watcher sets into watchers that have not run yet.
     """
 
-    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure', 'fallback')
+    __slots__ = ('touched', 'closed', 'owner', 'recent', 'redefinitions', 'structure', 'outer_queues')
 
     def __init__(self):
         # Each touched object's queued events and watchers.
         self.touched: dict[t.Any, _WatchState] = {}
         self.closed = False
-        self.fallback = False
+        self.outer_queues: dict[int, _WatchState] | None = None
         self.owner = threading.get_ident()
         self.recent: list[t.Any] | None = None
         # Compare redefined nodes with their pre-batch values before grouping
@@ -190,42 +190,28 @@ def _should_batch_nested_watchers() -> bool:
     current = _param_batch.get()
     if current is not None and current.active:
         return False
-    # Leave half the stack for the batch drain and the watchers' own work.
+    # Reserve room for the hops between probes, the drain and user callbacks.
+    limit = sys.getrecursionlimit()
     try:
-        sys._getframe(sys.getrecursionlimit() // 2)
+        sys._getframe(max(limit - 250, limit // 2))
     except ValueError:
         return False
     return True
 
 
-def _dispatch_watchers(params: _pm.Parameters, calls, redefining: bool = False) -> None:
-    states = _get_watch_states()
-    # Avoid probing the stack for ordinary, shallow chains.
-    if states.depth >= 4 and _should_batch_nested_watchers():
-        # Batch the whole set of siblings so a queued watcher's side effects
-        # cannot flush before the other watchers of the same event run.
-        with _pm.batch():
-            current = _param_batch.get()
-            assert current is not None
-            current.fallback = True
-            params._run_watchers(calls, redefining)
-        return
-    states.depth += 1
-    try:
-        params._run_watchers(calls, redefining)
-    finally:
-        states.depth -= 1
-
-
 def _batch_queue(obj) -> _WatchState | None:
     """Return the queue for this write, or None for immediate dispatch.
 
-    Register the object with an open transaction even if it is also
-    individually batched. During a flush, record each touch so the
+    An explicit batch takes over pending local writes. An automatic
+    batch leaves enclosing queues to their owners. Record touches so the
     current pass can fold it into watchers that have not yet run.
     """
     current = _param_batch.get()
     if current is not None and current.active:
+        if current.outer_queues:
+            local = current.outer_queues.get(id(obj))
+            if local is not None:
+                return local
         queue = current.touched.get(obj)
         if queue is None:
             queue = current.touched[obj] = _WatchState()
@@ -428,7 +414,7 @@ class _BatchPass:
                 if current is None or not current.recent:
                     continue
                 touched, current.recent = current.recent, []
-                if current.fallback and group.watcher.queued:
+                if group.watcher.queued:
                     # Keep queued side effects in the next pass even if their
                     # precedence would put them ahead of a sibling in this one.
                     continue

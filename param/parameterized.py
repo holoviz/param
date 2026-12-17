@@ -100,12 +100,13 @@ from ._watcher import (
     _WatchState,
     _batch_call_watchers,
     _batch_queue,
-    _dispatch_watchers,
     _flush_batch,
     _get_watch_state,
+    _get_watch_states,
     _is_triggering,
     _local_watch_state,
     _param_batch,
+    _should_batch_nested_watchers,
 )
 
 _IS_PYPY = sys.implementation.name == "pypy"
@@ -691,8 +692,8 @@ def batch() -> Generator[None, None, None]:
     raised, a later error while flushing is a warning instead.
 
     Outside ``batch``, watchers normally run depth first. If the call stack
-    reaches half the Python recursion limit during a long chain of watchers
-    or references, Param batches the rest of the chain to avoid a
+    approaches the Python recursion limit during a chain of watchers or
+    references, Param batches the remaining notifications to avoid a
     ``RecursionError``. Wrap the initial change in ``batch`` to batch the whole
     chain instead.
 
@@ -4160,33 +4161,48 @@ class Parameters:
             else:
                 calls.append((watcher, [self_._update_event_type(watcher, item, triggering)]))
         if calls:
-            _dispatch_watchers(self_, calls, redefining=redefining)
+            self_._run_watchers(calls, redefining=redefining)
 
     def _run_watchers(self_, calls, redefining=False):
-        error = None
-        self_or_cls = self_.self_or_cls
-        if any(isinstance(w, _RxWatcher) for w, _ in calls):
-            calls = _combine_relays(calls)
-        for watcher, events in calls:
-            if redefining and id(watcher) not in watcher.inst._subscribers:
-                # An earlier relay may have replaced this reference.
-                continue
-            try:
-                if watcher.queued:
-                    with _batch_call_watchers(self_or_cls, run=False):
+        states = _get_watch_states()
+        # Walking the stack on every dispatch is quadratic in the chain length.
+        if states.depth and states.depth % 8 == 0 and _should_batch_nested_watchers():
+            # Batch all siblings together, but leave any enclosing per-object
+            # queues for their context managers to flush or discard.
+            with batch():
+                current = _param_batch.get()
+                assert current is not None
+                current.outer_queues = {k: v for k, v in states.items() if v.batch_watch}
+                self_._run_watchers(calls, redefining)
+            return
+        states.depth += 1
+        try:
+            error = None
+            self_or_cls = self_.self_or_cls
+            if any(isinstance(w, _RxWatcher) for w, _ in calls):
+                calls = _combine_relays(calls)
+            for watcher, events in calls:
+                if redefining and id(watcher) not in watcher.inst._subscribers:
+                    # An earlier relay may have replaced this reference.
+                    continue
+                try:
+                    if watcher.queued:
+                        with _batch_call_watchers(self_or_cls, run=False):
+                            self_._execute_watcher(watcher, events)
+                    else:
                         self_._execute_watcher(watcher, events)
-                else:
-                    self_._execute_watcher(watcher, events)
-            except Exception as exc:
-                state = _local_watch_state(self_or_cls)
-                if state is not None and not state.batch_watch:
-                    state.clear_queue()
-                if not redefining:
-                    raise
-                if error is None:
-                    error = exc
-        if error is not None:
-            raise error
+                except Exception as exc:
+                    state = _local_watch_state(self_or_cls)
+                    if state is not None and not state.batch_watch:
+                        state.clear_queue()
+                    if not redefining:
+                        raise
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
+        finally:
+            states.depth -= 1
 
     def _batch_call_watchers(self_):
         """
@@ -4211,7 +4227,7 @@ class Parameters:
                           for name in watcher.parameter_names
                           if (name, watcher.what) in event_dict]
                 calls.append((watcher, events))
-            _dispatch_watchers(self_, calls)
+            self_._run_watchers(calls)
 
     def set_dynamic_time_fn(self_, time_fn: Callable, sublistattr: str | None = None) -> None:
         """

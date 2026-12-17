@@ -1,5 +1,11 @@
 # Releases
 
+## Unreleased
+
+### 🐛 Bug Fixes
+
+- Update long chains of watchers and references without requiring an explicit `param.batch()` block to avoid `RecursionError` ([#1253](https://github.com/holoviz/param/pull/1253))
+
 ## Version 2.5.0
 
 Date: 2026-11-25

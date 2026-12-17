@@ -2775,11 +2775,13 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         if type(objects) is not list:
             objects = list(objects)
         ndarray = getattr(sys.modules.get('numpy'), 'ndarray', None)
-        numeric_array = ndarray is type(value) and value.size > 1 and value.dtype.kind in 'biufc'
-        if not numeric_array:
+        multi_array = ndarray is type(value) and value.size > 1
+        multi_list = ndarray is not None and type(value) is list and len(value) > 1
+        if not (multi_array or multi_list):
             try:
                 return value in objects
-            except (TypeError, ValueError):  # cleanup: ignore[silent-except] Retry each choice separately.
+            except (TypeError, ValueError):
+                # Retry each choice separately if one comparison failed.
                 pass
         if any(obj is value for obj in objects):
             return True
@@ -2787,7 +2789,9 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         for obj in objects:
             # Elementwise equality cannot give a scalar truth value here,
             # and broadcasting (n, 1) against (n,) would allocate n² booleans.
-            if numeric_array and ndarray is type(obj) and obj.dtype.kind in 'biufc':
+            if (multi_array or multi_list) and ndarray is type(obj):
+                continue
+            if multi_array and type(obj) is list:
                 continue
             try:
                 if obj == value:

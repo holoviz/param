@@ -619,6 +619,18 @@ async def test_async_ref_keeps_following_after_cancelled_run():
     source.x = 3
     await wait_for_value(p, 'string', '3')
 
+async def test_queued_async_ref_does_not_overwrite_manual_value(monkeypatch):
+    queued = []
+    monkeypatch.setattr(param.parameterized, 'async_executor', queued.append)
+    target = Parameters()
+    target.string = _coroutine_string
+    target.string = 'manual'
+    run, = queued
+    await run()
+    assert target.string == 'manual'
+    assert not target._param__private.refs
+
+
 async def test_set_during_async_ref_run_unbinds_ref():
     class Source(param.Parameterized):
         x = param.Number(default=0)
@@ -797,6 +809,128 @@ def test_resolve_ref_recursive_slice():
     refs = resolve_ref(nested, recursive=True)
     assert len(refs) == 1
     assert refs[0] is p.param.string
+
+
+@pytest.mark.parametrize('replacement', ['manual', 'other_ref', 'newer_value'])
+def test_inflight_ref_does_not_overwrite_newer_write(replacement):
+    started, resume = threading.Event(), threading.Event()
+
+    def slow(value):
+        if value == 'slow':
+            started.set()
+            assert resume.wait(5)
+        return value
+
+    source, other = Parameters(), Parameters(string='new')
+    target = Parameters(string=bind(slow, source.param.string))
+    seen = []
+    target.param.watch(lambda e: seen.append(e.new), 'string')
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(setattr, source, 'string', 'slow')
+        try:
+            assert started.wait(5)
+            if replacement == 'newer_value':
+                source.string = 'new'
+            else:
+                target.string = 'new' if replacement == 'manual' else other.param.string
+        finally:
+            resume.set()
+        task.result(timeout=5)
+
+    assert target.string == 'new'
+    assert seen == ['new']
+    source.string = 'first'
+    other.string = 'second'
+    assert target.string == {'manual': 'new', 'other_ref': 'second', 'newer_value': 'first'}[replacement]
+
+
+@pytest.mark.parametrize('rebind', [True, False])
+def test_ref_assignment_during_validation(rebind):
+    started, resume = threading.Event(), threading.Event()
+
+    class SlowString(param.String):
+        def _validate(self, val):
+            if val == 'slow':
+                started.set()
+                assert resume.wait(5)
+            super()._validate(val)
+
+    class Target(param.Parameterized):
+        string = SlowString(allow_refs=True)
+
+    source, other = Parameters(string='slow'), Parameters(string='new')
+    target = Target()
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(setattr, target, 'string', source.param.string)
+        try:
+            assert started.wait(5)
+            if rebind:
+                target.string = other.param.string
+            else:
+                source.string = 'new'
+        finally:
+            resume.set()
+        task.result(timeout=5)
+
+    assert target.string == 'new'
+    assert target._param__private.refs['string'] is (other if rebind else source).param.string
+    source.string = 'first'
+    other.string = 'second'
+    assert target.string == ('second' if rebind else 'first')
+
+
+def test_rewiring_preserves_unrelated_reference(monkeypatch):
+    source = Parameters()
+    token = object()
+    ready, resume = threading.Event(), threading.Event()
+
+    def transform(value):
+        if value is not token:
+            return value
+        if threading.current_thread() is not threading.main_thread():
+            ready.set()
+            assert resume.wait(5)
+        return source.param.string
+
+    transforms = param.parameterized._reference_transforms
+    monkeypatch.setattr(param.parameterized, '_reference_transforms', [*transforms, transform])
+    target = Parameters(string=token)
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(setattr, target, 'dictionary', source.param.dictionary)
+        # A rewire that leaves the string alone completes without calling transform.
+        task.add_done_callback(lambda _: ready.set())
+        try:
+            assert ready.wait(5)
+            source.string = 'changed'
+        finally:
+            resume.set()
+        task.result(timeout=5)
+    assert target.string == 'changed'
+
+
+def test_rejected_ref_assignment_preserves_binding():
+    source, other = Parameters(), Parameters()
+    target = Parameters(string=source.param.string)
+    with pytest.raises(ValueError):
+        target.string = other.param.dictionary
+    source.string = 'changed'
+    assert target.string == 'changed'
+    assert not other.param.watchers.get('dictionary', {}).get('value')
+
+
+def test_batched_mixed_ref_evaluates_once():
+    source = Parameters()
+    calls = []
+
+    def compute(value, derived):
+        calls.append((value, derived))
+        return str(len(calls))
+
+    target = Parameters(string=bind(compute, source.param.string, source.param.string.rx() + '!'))
+    with param.batch():
+        source.string = 'changed'
+    assert calls == [('string', 'string!'), ('changed', 'changed!')]
+    assert target.string == '2'
 
 
 def test_syncing_does_not_leak_to_other_thread():

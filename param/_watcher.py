@@ -191,12 +191,13 @@ def _should_batch_nested_watchers(states: _WatchStates) -> bool:
     current = _param_batch.get()
     if current is not None and current.active:
         return False
-    # Once the stack is half full, a few expensive callbacks could exhaust it
-    # between samples. Check each dispatch and leave room for the drain.
+    # Near the limit, a few expensive callbacks can exhaust the stack between
+    # samples. With a raised limit, restrict per-dispatch checks to the last
+    # 1000 frames because each probe walks the stack.
     limit = sys.getrecursionlimit()
     try:
         if not states.probe_every_dispatch:
-            sys._getframe(limit // 2)
+            sys._getframe(max(limit // 2, limit - 1000))
             states.probe_every_dispatch = True
         sys._getframe(max(limit - 250, limit // 2))
     except ValueError:

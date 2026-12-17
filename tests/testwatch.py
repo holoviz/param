@@ -2824,11 +2824,17 @@ class TestDeepChains:
         src.value = 1
         assert seen == nodes[::-1]
 
-    def test_stack_probes_are_amortized(self):
-        """Walking the stack at every link slows down even moderate chains."""
-        src, nodes = self.ref_chain(40)
-        with patch.object(param._watcher, 'sys', wraps=sys) as system:
-            src.value = 1
+    @pytest.mark.parametrize(('limit', 'length'), [(1000, 40), (5000, 600)])
+    def test_stack_probes_are_amortized(self, limit, length):
+        """Raising the recursion limit should not make Param probe every link past halfway."""
+        src, nodes = self.ref_chain(length)
+        original_limit = sys.getrecursionlimit()
+        try:
+            sys.setrecursionlimit(limit)
+            with patch.object(param._watcher, 'sys', wraps=sys) as system:
+                src.value = 1
+        finally:
+            sys.setrecursionlimit(original_limit)
         assert nodes[-1].value == 1
         assert 0 < system._getframe.call_count <= len(nodes) // 4
 

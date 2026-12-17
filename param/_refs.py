@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import typing as t
 
-from collections.abc import Mapping
+from collections.abc import ItemsView, Mapping, ValuesView
 from itertools import count
 
 from . import parameterized as _pm
@@ -43,6 +43,23 @@ def _bump_ref_epoch() -> None:
     _ref_epoch[0] = next(_ref_counter)
 
 
+# Resolve once per iterator so a redefinition cannot invalidate its keys.
+class _RefItems(ItemsView):
+    __slots__ = ()
+    _mapping: _FlatRefs
+
+    def __iter__(self):
+        return iter(self._mapping._flat().items())
+
+
+class _RefValues(ValuesView):
+    __slots__ = ()
+    _mapping: _FlatRefs
+
+    def __iter__(self):
+        return iter(self._mapping._flat().values())
+
+
 class _FlatRefs(Mapping[str, 'Parameter']):
     """Read-only keyword dependencies, with the names used by HoloViews streams."""
 
@@ -61,11 +78,13 @@ class _FlatRefs(Mapping[str, 'Parameter']):
 
     def _flatten(self):
         flat = {}
+        fixed = True
         for key, ref in self.raw.items():
             if isinstance(ref, (_pm.Parameter, str)):
                 flat[key] = ref
                 continue
             if not self._bound or key == '__fn':
+                fixed = False
                 # A name that passed for the argument itself would make
                 # HoloViews call the function with the wrong value.
                 base = key if self._bound else f'__kwarg_{key}'
@@ -78,7 +97,11 @@ class _FlatRefs(Mapping[str, 'Parameter']):
             info = ref._dinfo
             if isinstance(info, _LiveDependencyInfo):
                 args, kw = info.args, info.refs._flat()
+                cache = info.refs._cache
+                if args or cache is None or cache[0] is not None:
+                    fixed = False
             else:
+                fixed = False
                 args, kw = info.get('dependencies', ()), info.get('kw', {})
             for i, arg in enumerate(args):
                 name = f'{key}_arg{i}'
@@ -87,23 +110,37 @@ class _FlatRefs(Mapping[str, 'Parameter']):
             prefix = f'{key}_' if key.startswith('__kwarg_') else f'{key}_arg_'
             for name, p in kw.items():
                 flat[prefix + name] = p
-        return flat
+        return flat, fixed
 
     def _flat(self) -> dict[str, Parameter]:
-        epoch = _ref_epoch[0]
         cache = self._cache
-        if cache is None or cache[0] != epoch:
-            # A dotted spec follows values that no epoch bump announces, so
-            # views over one are recomputed on every read.
-            dynamic = self._dynamic()
-            self._cache = cache = (None if dynamic else epoch, self._flatten())
-        return cache[1]
+        epoch = _ref_epoch[0]
+        if cache is not None and (cache[0] is None or cache[0] == epoch):
+            return cache[1]
+        flat, fixed = self._flatten()
+        # Direct Parameter bindings stay fixed across epochs, while dotted
+        # specs can follow a replacement without an epoch bump.
+        if fixed or not self._dynamic():
+            self._cache = (None if fixed else epoch, flat)
+        return flat
 
     def __repr__(self):
         return repr(self._flat())
 
     def __getitem__(self, key):
+        cache = self._cache
+        if cache is not None and cache[0] is None:
+            return cache[1][key]
         return self._flat()[key]
+
+    def items(self):
+        return _RefItems(self)
+
+    def values(self):
+        cache = self._cache
+        if cache is not None and cache[0] is None:
+            return cache[1].values()
+        return _RefValues(self)
 
     def __iter__(self):
         return iter(self._flat())

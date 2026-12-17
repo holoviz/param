@@ -5262,7 +5262,7 @@ class _RxRefs(_FlatRefs):
         return False
 
     def _flatten(self):
-        return {f'__arg{i}': p for i, p in enumerate(self.parameters())}
+        return {f'__arg{i}': p for i, p in enumerate(self.parameters())}, False
 
 
 def _rx_transform(obj):

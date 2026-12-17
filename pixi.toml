@@ -245,7 +245,8 @@ type-pyrefly = { cmd = 'pyrefly check --output-format min-text --count-errors=0 
 ] }
 type-pyright = { cmd = 'pyright {{ file }}', args = [{ arg = "file", default = "" }] }
 type-asserts-pyright = { cmd = 'pyright --project tests/pyrightconfig-bare.json tests/assert_types.py' }
-type-asserts-mypy = { cmd = 'mypy tests/assert_types.py' }
+# CI runs this alongside type-mypy, so they must not initialize the same SQLite cache.
+type-asserts-mypy = { cmd = 'mypy --cache-dir .mypy_cache/asserts tests/assert_types.py' }
 type-asserts = { depends-on = ["type-asserts-mypy", "type-asserts-pyright"] }
 type-all = { depends-on = [
     { task = "type-ty", args = [ { file = "{{ file }}" } ] },

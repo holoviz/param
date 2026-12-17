@@ -55,6 +55,7 @@ from ._utils import (
     _abbreviate_paths,
     _to_datetime,
 )
+from ._watcher import _local_watch_state
 
 #-----------------------------------------------------------------------------
 # Utilities
@@ -1495,12 +1496,8 @@ class Event(Boolean):
         # 'reset' applies the reset from True to False without
         # triggering watched callbacks
 
-        # This _mode attribute is one of the few places where a specific
-        # parameter has a special behavior that is relied upon by the
-        # core functionality implemented in
-        # parameterized.py. Specifically, the ``update`` method
-        # temporarily sets this attribute in order to disable resetting
-        # back to False while triggered callbacks are executing
+        # Parameters.update defers the reset until its watchers have run.
+        # The override must not change the mode of a shared descriptor.
         super().__init__(default=default,**params)
 
     def _reset_event(self, obj, val):
@@ -1513,9 +1510,13 @@ class Event(Boolean):
 
     @instance_descriptor
     def __set__(self, obj, val):
-        if self._mode in ['set-reset', 'set']:
+        state = _local_watch_state(self.owner if obj is None else obj)
+        mode = self._mode
+        if state is not None and state.event_modes and self.name is not None:
+            mode = state.event_modes.get(self.name, mode)
+        if mode in ['set-reset', 'set']:
             super().__set__(obj, val)
-        if self._mode in ['set-reset', 'reset']:
+        if mode in ['set-reset', 'reset']:
             self._reset_event(obj, val)
 
 #-----------------------------------------------------------------------------

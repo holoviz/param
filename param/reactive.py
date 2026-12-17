@@ -98,6 +98,7 @@ import logging
 import math
 import operator
 import sys
+import threading
 import typing as t
 import weakref
 
@@ -139,6 +140,10 @@ logger = logging.getLogger(__name__)
 lazy_default = False
 
 _UNEVALUATED = object()
+
+# First and last subscriptions propagate through shared parents. Lock the
+# whole walk so a last removal cannot undo another node's first subscription.
+_subscriber_lock = threading.RLock()
 
 
 class ReactiveError:
@@ -3748,27 +3753,28 @@ class rx:
 
     def _update_subscribers(self, subscriber, add):
         """Retain one edge per direct input on the first subscription, release it on the last."""
-        stack: list[tuple[rx, t.Any]] = [(self, subscriber)]
-        while stack:
-            node, reader = stack.pop()
-            if add:
-                if node._subscribers is None:
-                    node._subscribers = {}
-                first = not node._subscribers
-                node._subscribers[id(reader)] = reader
-                if not first:
-                    continue
-            else:
-                if not node._subscribers:
-                    continue
-                node._subscribers.pop(id(reader), None)
-                if node._subscribers:
-                    continue
-                if node._disposed:
-                    node._release_watchers()
-            for invalidator in node._source_invalidators or ():
-                invalidator._keepalive = node if add else None
-            stack.extend((parent, node) for parent in node._subscription_parents())
+        with _subscriber_lock:
+            stack: list[tuple[rx, t.Any]] = [(self, subscriber)]
+            while stack:
+                node, reader = stack.pop()
+                if add:
+                    if node._subscribers is None:
+                        node._subscribers = {}
+                    first = not node._subscribers
+                    node._subscribers[id(reader)] = reader
+                    if not first:
+                        continue
+                else:
+                    if not node._subscribers:
+                        continue
+                    node._subscribers.pop(id(reader), None)
+                    if node._subscribers:
+                        continue
+                    if node._disposed:
+                        node._release_watchers()
+                for invalidator in node._source_invalidators or ():
+                    invalidator._keepalive = node if add else None
+                stack.extend((parent, node) for parent in node._subscription_parents())
 
     def _collect_subscribers(self, invalidation: _Invalidation) -> None:
         if not self._subscribers:
@@ -3779,7 +3785,11 @@ class rx:
             if id(node) in invalidation.notified:
                 continue
             invalidation.notified.add(id(node))
-            for reader in (node._subscribers or {}).values():
+            # Inline invalidators can unsubscribe during the walk.
+            subscribers = node._subscribers
+            if not subscribers:
+                continue
+            for reader in subscribers.copy().values():
                 if not isinstance(reader, _RxWatcher):
                     stack.append(reader)
                 elif isinstance(reader.fn, _WeakInvalidator) and reader.fn._unbatched:
@@ -3908,9 +3918,6 @@ class rx:
 
     def _replace_inputs(self, new, shared=None):
         """Keep the node's subscribers, moving only its own upstream edges."""
-        if self._subscribers:
-            for parent in self._subscription_parents():
-                parent._update_subscribers(self, False)
         for node in self._direct_inputs():
             node._drop_reader(self)
         self._drop_bind_edges()
@@ -3920,18 +3927,22 @@ class rx:
             self._current_task = None
         self._resolve_generation += 1
         self._finished_generation = self._resolve_generation
-        self._trigger = self._operation = self._input_generations = None
-        self._operation_inputs = []
-        self._prev = new
-        self._shared = shared
-        self._was_redefined = True
-        if shared is None:
-            self._method = None
-        for node in self._direct_inputs():
-            node._register_reader(self)
-        if self._subscribers:
-            for parent in self._subscription_parents():
-                parent._update_subscribers(self, True)
+        with _subscriber_lock:
+            if self._subscribers:
+                for parent in self._subscription_parents():
+                    parent._update_subscribers(self, False)
+            self._trigger = self._operation = self._input_generations = None
+            self._operation_inputs = []
+            self._prev = new
+            self._shared = shared
+            self._was_redefined = True
+            if shared is None:
+                self._method = None
+            for node in self._direct_inputs():
+                node._register_reader(self)
+            if self._subscribers:
+                for parent in self._subscription_parents():
+                    parent._update_subscribers(self, True)
 
     def _structure_order(self):
         # Reverse postorder visits both inputs of a diamond before its join.
@@ -4086,7 +4097,7 @@ class rx:
             return
         if self._readers or (self._subscribers and any(
             isinstance(reader, _RxWatcher) and reader.what == 'rx' and not reader._is_ref_relay
-            for reader in self._subscribers.values()
+            for reader in self._subscribers.copy().values()
         )):
             if _cascaded:
                 return

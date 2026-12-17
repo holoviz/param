@@ -7,6 +7,7 @@ import threading
 import unittest
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import param
 import numbergen
@@ -2036,57 +2037,58 @@ def test_no_op_slot_set_does_not_invalidate_init_cache():
     class P(param.Parameterized):
         x = param.Number(1)
 
-    P.param.objects('existing')
+    P()
     private = P._param__private
-    assert private.params_to_deepcopy is not None
+    cache = private.init_cache
 
     P.param.x.constant = P.param.x.constant
     P.param.x.instantiate = P.param.x.instantiate
-    assert private.params_to_deepcopy is not None
+    assert private.init_cache is cache
 
     P.param.x.constant = not P.param.x.constant
-    assert private.params_to_deepcopy is None
+    assert private.init_cache is not cache
 
 
 def test_cls_parameters_rebuild_survives_concurrent_invalidation():
-    # Setting constant/instantiate/default_factory on a Parameter invalidates
-    # the init caches. If that happens while _cls_parameters is rebuilding
-    # them, the rebuild must not fail (it used to append to None).
-    class Invalidating(param.Parameter):
+    """An invalidation during a rebuild must also affect later constructors."""
+    change = False
 
+    class Invalidating(param.Parameter):
         def __getattribute__(self, key):
-            if key == 'instantiate':
-                try:
-                    owner = object.__getattribute__(self, 'owner')
-                except AttributeError:
-                    owner = None
-                if owner is not None:
-                    private = owner._param__private
-                    private.params_to_deepcopy = None
-                    private.params_to_ref = None
-                    private.params_with_default_factory = None
+            nonlocal change
+            if key == 'instantiate' and change:
+                change = False
+                P.param.items.instantiate = True
             return super().__getattribute__(key)
 
     class P(param.Parameterized):
-        a = Invalidating()
-        b = param.String(constant=True)
+        items = param.Parameter([], instantiate=False)
+        other = Invalidating()
+        fixed = param.String(constant=True)
 
-    assert set(P.param.objects('existing')) == {'name', 'a', 'b'}
+    assert P().items is P.items
+    P.param.other.constant = True
+    change = True
+    P()
+    assert P().items is not P.items
 
-    # Only invalidate the init caches, so that the rebuild happens in the
-    # branch that reuses the already cached parameters
+
+def test_restore_class_with_legacy_init_caches():
+    """Older pickles stored each group of defaults in a separate slot."""
+    class P(param.Parameterized):
+        items = param.List()
+
     private = P._param__private
-    assert private.params
-    private.params_to_deepcopy = None
-    private.params_to_ref = None
-    private.params_with_default_factory = None
-
-    assert set(P.param.objects('existing')) == {'name', 'a', 'b'}
+    P.param.objects()
+    state = private.__getstate__()
+    state.update(params_to_deepcopy=[], params_to_ref=[], params_with_default_factory=[])
+    private.__setstate__(state)
+    assert P().items is not P.items
 
 
 def test_cls_parameters_rebuild_is_thread_safe():
     class P(param.Parameterized):
-        pass
+        items = param.List()
 
     for i in range(100):
         P.param.add_parameter(f'p{i}', param.Integer(default=i, constant=bool(i % 2)))
@@ -2102,6 +2104,7 @@ def test_cls_parameters_rebuild_is_thread_safe():
                 if stop.is_set():
                     return
                 params = list(p.param.objects('existing').values())
+                assert P().items is not P.items
                 constants = [po.constant for po in params]
                 for po in params:
                     po.constant = False
@@ -2135,3 +2138,42 @@ def test_param_namespace_getattr_does_not_mask_descriptor_errors():
             P().param.objects('existing')
     finally:
         parameterized.Parameters._cls_parameters = original
+
+
+def test_init_cache_invalidation_does_not_skip_defaults():
+    """Invalidate the cache between copying defaults and running factories."""
+    class InvalidateOnCopy:
+        def __deepcopy__(self, memo):
+            P.param.fixed.constant = False
+            return type(self)()
+
+    class P(param.Parameterized):
+        trigger = param.Parameter(InvalidateOnCopy(), instantiate=True)
+        items = param.List()
+        fixed = param.Integer(1, constant=True)
+        token = param.Integer(default_factory=lambda: 42)
+
+    p = P()
+    P.fixed = 2
+    assert p.items is not P.items
+    assert p.fixed == 1
+    assert p.token == 42
+
+
+def test_concurrent_first_access_shares_instance_parameter():
+    """Both threads start copying before either can publish its copy."""
+    barrier = threading.Barrier(2, timeout=5)
+
+    class Number(param.Number):
+        def __copy__(self):
+            barrier.wait()
+            return super().__copy__()
+
+    class P(param.Parameterized):
+        x = Number(0)
+
+    p = P()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(lambda: p.param.x)
+        second = pool.submit(lambda: p.param.x)
+        assert first.result() is second.result() is p.param.x

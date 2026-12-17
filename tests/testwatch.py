@@ -295,22 +295,6 @@ class TestWatch(unittest.TestCase):
         obj.param.update(a=0, b=0)
         self.assertEqual(accumulator.call_count(), 1)
 
-    def test_bulk_watch_does_not_copy_the_list_on_each_append(self):
-        """Count entries copied on list replacement rather than timing registration."""
-        obj = SimpleWatchExample()
-        watch = obj.param.watch
-        n = 100
-        copied = 0
-        previous = []
-        for _ in range(n):
-            watch(int, 'a')
-            current = obj.param.watchers['a']['value']
-            if current is not previous:
-                copied += len(previous)
-                previous = current
-        assert len(previous) == n
-        assert copied <= 2 * n
-
     def test_watcher_remove_only_removes_one_registration(self):
         # Two watchers registered with identical fields (same callback,
         # same parameter, same options) are tuple-equal. Removing one
@@ -2081,6 +2065,44 @@ class TestBatch:
             assert ref() is None
         finally:
             gc.enable()
+
+
+@pytest.mark.parametrize(('on_class', 'what'), [(False, 'value'), (False, 'precedence'), (True, 'value')])
+def test_bulk_watch_and_unwatch_keep_a_live_list(on_class, what):
+    """Replacing the list per operation copies a quadratic number of entries."""
+    class P(param.Parameterized):
+        x = param.Number()
+
+    params = P.param if on_class else P().param
+    first = params.watch(int, 'x', what=what)
+    registry = params.x.watchers if on_class or what != 'value' else params.watchers['x']
+    live = registry[what]
+    watchers = [first] + [params.watch(int, 'x', what=what) for _ in range(99)]
+    assert live == watchers
+    for watcher in watchers:
+        assert live[0] is watcher
+        params.unwatch(watcher)
+    assert live == []
+
+
+def test_unwatch_rechecks_position_after_reentrant_equality():
+    """A callback comparison can remove a watcher ahead of the match."""
+    class Callback:
+        def __call__(self, event):
+            pass
+
+        def __eq__(self, other):
+            assert not param.parameterized._watcher_lock.locked()
+            first.remove()
+            return False
+
+    obj = SimpleWatchExample()
+    first = obj.param.watch(Callback(), 'a')
+    match = obj.param.watch(int, 'a')
+    last = obj.param.watch(str, 'a')
+    live = obj.param.watchers['a']['value']
+    match.remove()
+    assert live == [last]
 
 
 def _run_concurrently(fn, n_threads=8):

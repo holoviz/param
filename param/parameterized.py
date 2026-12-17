@@ -1598,7 +1598,7 @@ class _RxWatcher(Watcher):
 
     def remove(self) -> None:
         # Subscriber cleanup can itself unwatch, so never take the
-        # subscriber lock while holding the watcher swap lock.
+        # subscriber lock while holding the watcher lock.
         pending = getattr(_thread_state, 'watcher_swaps', None)
         if pending is not None:
             pending.append(partial(self.inst._update_subscribers, self, False))
@@ -4944,8 +4944,8 @@ class Parameters:
                 'Parameterized instance constructor before trying to set up a watcher.',
             )
 
-        # An rx finalizer can unwatch while this thread holds the swap lock.
-        # Apply its change after the swap rather than reentering the lock.
+        # An rx finalizer can unwatch while this thread holds the watcher lock.
+        # Defer its change rather than reentering the lock.
         pending = getattr(_thread_state, 'watcher_swaps', None)
         if pending is not None:
             pending.append(partial(self_._register_watcher, action, watcher, what))
@@ -4966,34 +4966,34 @@ class Parameters:
             else:
                 param_watchers = self_[parameter_name].watchers
 
+            # Teardown in registration order needs no lookup or snapshot.
+            index, target = 0, watcher
             while True:
-                old = param_watchers.get(what, [])
-                index = None
-                if action == 'remove':
-                    # Match by value for copied or unpickled watchers. Equality
-                    # can run user code, so keep it outside the lock.
-                    try:
-                        index = old.index(watcher, 0, len(old))
-                    except ValueError:
-                        break
+                snapshot = None
                 pending = _thread_state.watcher_swaps = []
                 try:
                     with _watcher_lock:
-                        # Appends preserve the index. Only another removal
-                        # replaces the list and requires a fresh lookup.
-                        swapped = index is None or param_watchers.get(what) is old
-                        if index is None:
-                            param_watchers.setdefault(what, old).append(watcher)
-                        elif swapped:
-                            watchers = old.copy()
-                            del watchers[index]
-                            param_watchers[what] = watchers
+                        if action == 'append':
+                            param_watchers.setdefault(what, []).append(watcher)
+                        elif watchers := param_watchers.get(what):
+                            if index < len(watchers) and watchers[index] is target:
+                                del watchers[index]
+                            else:
+                                snapshot = watchers.copy()
                 finally:
                     del _thread_state.watcher_swaps
                 for callback in pending:
                     callback()
-                if swapped:
+                if snapshot is None:
                     break
+
+                # Match the first equal watcher, including copies. Equality can
+                # run user code, so recheck the match by identity under the lock.
+                try:
+                    index = snapshot.index(watcher)
+                except ValueError:
+                    break
+                target = snapshot[index]
 
     def watch(
         self_,

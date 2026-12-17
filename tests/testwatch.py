@@ -2008,7 +2008,9 @@ class TestBatch:
         assert calls == [(0, 6)]
 
     @pytest.mark.parametrize('chain_first', [True, False])
-    def test_batch_evaluates_bind_once_across_reference_chain(self, chain_first):
+    @pytest.mark.parametrize('kind', ['parameter', 'rx', 'mixed'])
+    def test_batch_evaluates_bind_once_across_reference_chain(self, chain_first, kind):
+        """The bind should see only the final inputs, regardless of registration order."""
         class P(param.Parameterized):
             x = param.Integer(allow_refs=True)
 
@@ -2019,7 +2021,12 @@ class TestBatch:
             return sum(values)
 
         chain = [P() for _ in range(11)]
-        bound = param.bind(total, *(node.param.x for node in chain))
+        refs = [node.param.x for node in chain]
+        if kind == 'rx':
+            refs = [ref.rx() for ref in refs]
+        elif kind == 'mixed':
+            refs[::2] = [ref.rx() for ref in refs[::2]]
+        bound = param.bind(total, *refs)
         target = P()
         if not chain_first:
             target.x = bound
@@ -2032,10 +2039,50 @@ class TestBatch:
         target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
 
         with batch():
+            chain[0].x = 2
             chain[0].x = 1
 
         assert inputs == [(1,) * len(chain)]
         assert calls == [(0, len(chain))]
+
+    def test_batch_reference_cycle(self):
+        """Competing relays should settle even when two followers refer to each other."""
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        source, a, b = P(), P(), P()
+        a.x = param.bind(max, source.param.x, b.param.x)
+        b.x = a.param.x
+        target = P(x=param.bind(lambda x, y: x + y, source.param.x, b.param.x))
+
+        with batch():
+            source.x = 1
+
+        assert (a.x, b.x, target.x) == (1, 1, 2)
+
+    def test_batch_rewires_reference_during_flush(self):
+        """A relay that already ran can acquire another input during the same flush."""
+        class P(param.Parameterized):
+            x = param.Integer(allow_refs=True)
+
+        source, follower = P(), P()
+        target = P(x=source.param.x)
+
+        def rewire(x):
+            if x:
+                target.x = follower.param.x
+            return x
+
+        switch = P(x=param.bind(rewire, source.param.x))
+        follower.x = source.param.x.rx() + 1
+        calls = []
+        target.param.watch(lambda e: calls.append((e.old, e.new)), 'x')
+
+        with batch():
+            source.x = 2
+
+        assert (switch.x, follower.x, target.x) == (2, 3, 3)
+        assert calls == [(0, 3)]
 
     def test_batch_reference_chain_dispatches_each_follower_once(self):
         class Node(param.Parameterized):

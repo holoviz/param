@@ -228,7 +228,10 @@ def _watcher_group_key(watcher: Watcher):
         fn_key = id(watcher.fn)
     else:
         fn_key = watcher.fn
-    return (fn_key, watcher.mode, watcher.onlychanged, watcher.what,
+    # _sync_refs accepts both kinds of events in one call. A bind can
+    # depend on both a Parameter and an rx expression.
+    what = 'value' if watcher.what == 'rx' and watcher._is_ref_relay else watcher.what
+    return (fn_key, watcher.mode, watcher.onlychanged, what,
             watcher.queued, watcher.precedence)
 
 
@@ -261,6 +264,20 @@ def _flush_rank(watcher: Watcher) -> tuple[bool, t.Any]:
     before internal watchers with a precedence below its own.
     """
     return (not watcher._is_ref_relay, watcher.precedence)
+
+
+def _relay_sources(target):
+    """Follow only inputs that can themselves be updated by a relay."""
+    for _, watcher in target._param__private.ref_watchers:
+        if watcher.what == 'rx':
+            for dep in _pm.resolve_ref(watcher.inst):
+                owner = dep.owner
+                if isinstance(owner, _pm.Parameterized) and dep.name in owner._param__private.refs:
+                    yield owner
+        elif watcher.inst is not None:
+            refs = watcher.inst._param__private.refs
+            if refs and not refs.keys().isdisjoint(watcher.parameter_names):
+                yield watcher.inst
 
 
 class _BatchPass:
@@ -370,24 +387,18 @@ class _BatchPass:
 
     def _relay_depth(self, target) -> int:
         """Rank competing relays upstream first, without recursing on long chains."""
-        stack = [target]
+        stack: list[tuple[t.Any, list[t.Any] | None]] = [(target, None)]
         while stack:
-            obj = stack[-1]
+            obj, sources = stack.pop()
             key = id(obj)
-            refs = obj._param__private.ref_watchers
-            if key not in self.depths:
+            if sources is not None:
+                self.depths[key] = 1 + max((self.depths[id(src)] for src in sources), default=0)
+            elif key not in self.depths:
                 # Mark in progress so a cycle between owners terminates.
                 self.depths[key] = 0
-                stack.extend(
-                    w.inst for _, w in refs
-                    if w.what == 'value' and w.inst is not None and id(w.inst) not in self.depths
-                )
-            else:
-                stack.pop()
-                if not self.depths[key]:
-                    self.depths[key] = 1 + max(
-                        (self.depths.get(id(w.inst), 0) for _, w in refs), default=0
-                    )
+                sources = list(_relay_sources(obj))
+                stack.append((obj, sources))
+                stack.extend((src, None) for src in sources if id(src) not in self.depths)
         return self.depths[id(target)]
 
     def run(self, current: _Batch | None) -> None:

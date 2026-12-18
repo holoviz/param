@@ -19,6 +19,15 @@ class ParameterSuite:
     def time_instantiation(self):
         param.Parameter()
 
+    def time_number(self):
+        param.Number(1)
+
+    def time_integer(self):
+        param.Integer(1)
+
+    def time_range(self):
+        param.Range((0, 1))
+
 
 class ParameterizedSuite:
 
@@ -694,6 +703,8 @@ class ResolvePathSuite:
 _VALUE_TYPES = {
     'Parameter': (param.Parameter, {'default': 1.0}, 2.0),
     'Number': (param.Number, {'default': 1.0, 'bounds': (0, 100)}, 2.0),
+    'Integer': (param.Integer, {'default': 1}, 2),
+    'Range': (param.Range, {'default': (0, 1), 'bounds': (0, 10)}, (0, 2)),
     'String': (param.String, {'default': 'a'}, 'b'),
     'Boolean': (param.Boolean, {'default': True}, False),
 }
@@ -791,6 +802,25 @@ class ParameterBoundSlotSuite:
     def time_subclass_creation(self):
         class Child(self.parent):
             x = param.Number(step=0.5)
+
+
+class ParameterBoundConstraintSuite:
+
+    params = ['Number', 'Integer', 'Range']
+    param_names = ['ptype']
+
+    def setup(self, ptype):
+        self.p = _value_class(ptype).param.x
+
+    def time_constraint_reads(self, ptype):
+        p = self.p
+        p.bounds
+        p.inclusive_bounds
+        p.softbounds
+        p.step
+
+    def time_get_soft_bounds(self, ptype):
+        self.p.get_soft_bounds()
 
 
 class ParameterUnboundSlotSuite:

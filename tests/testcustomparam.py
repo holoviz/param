@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+import pickle
 
 import param
 import pytest
@@ -121,21 +122,28 @@ def test_bound_parameter_reads_bypass_python_getattribute():
     assert param.Number.__getattribute__ is object.__getattribute__
 
 
-@pytest.mark.parametrize('parameter', [param.Number, param.Range])
-def test_omitted_constraints_bypass_getattr(parameter):
-    """Reading a default during validation must not turn it into an explicit override."""
-    misses = []
+class Redecl(param.Number):
+    __slots__ = ['bounds']
 
-    class Custom(parameter):
-        def __getattr__(self, key):
-            if key in parameter.__slots__:
-                misses.append(key)
-            return super().__getattr__(key)
 
-    original = Custom()
+def test_redeclared_bounds_slot():
+    """Explicit bounds in a redeclared slot survive binding and pickling."""
+    class Parent(param.Parameterized):
+        x = param.Number(1.0, bounds=(0, 10))
+
+    class Child(Parent):
+        x = Redecl(2.0, bounds=(0, 3))
+
+    assert Child.param.x.bounds == (0, 3)
+    assert pickle.loads(pickle.dumps(Redecl(1.0, bounds=(0, 3)))).bounds == (0, 3)
+
+
+@pytest.mark.parametrize('parameter', [param.Number, param.Integer, param.Range])
+def test_omitted_constraints_during_validation(parameter):
+    """Reading a default before binding must not override inherited constraints."""
+    original = parameter()
     duplicate = copy.copy(original)
     assert original.bounds is duplicate.bounds is None
-    assert not misses
     object.__setattr__(duplicate, 'bounds', None)
 
     class Parent(param.Parameterized):
@@ -148,6 +156,18 @@ def test_omitted_constraints_bypass_getattr(parameter):
 
     assert Child.param.a.bounds == (0, 10)
     assert Child.param.b.bounds is None
+
+
+@pytest.mark.parametrize(('parameter', 'value'), [(param.Number, 2), (param.Range, (0, 2))])
+def test_constraint_set_before_super_init(parameter, value):
+    """Subclass validation must see constraints assigned before super().__init__()."""
+    class Custom(parameter):
+        def __init__(self):
+            self.bounds = (0, 1)
+            super().__init__(value)
+
+    with pytest.raises(ValueError, match='must be .*not 2'):
+        Custom()
 
 
 def test_plain_slots_before_and_after_binding():

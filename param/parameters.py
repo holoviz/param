@@ -33,14 +33,13 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from functools import wraps
 from os import PathLike
 from threading import local
 
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
     String, Undefined, UndefinedType, get_logger, instance_descriptor, _dt_types,
-    _int_types, _EMPTY_SLOT
+    _int_types
 )
 from ._utils import (
     ParamDeprecationWarning as _ParamDeprecationWarning,
@@ -303,50 +302,6 @@ def get_soft_bounds(
         u = su
 
     return (l, u)
-
-
-def _numeric_constraints(cls):
-    """Avoid an AttributeError per omitted slot during numeric validation."""
-    # Named reads let Python specialize each slot access; getattr on the
-    # slot name would also slow down every concrete constraint read.
-    def bounds(p):
-        value = p._param__bounds
-        return p._slot_default('bounds') if value is _EMPTY_SLOT else value
-
-    def softbounds(p):
-        value = p._param__softbounds
-        return p._slot_default('softbounds') if value is _EMPTY_SLOT else value
-
-    def inclusive_bounds(p):
-        value = p._param__inclusive_bounds
-        return p._slot_default('inclusive_bounds') if value is _EMPTY_SLOT else value
-
-    def step(p):
-        value = p._param__step
-        return p._slot_default('step') if value is _EMPTY_SLOT else value
-
-    # Keep raw access for inheritance and serialization. A read must never
-    # turn an omitted constraint into an explicit override.
-    slots = {}
-    for read in (bounds, softbounds, inclusive_bounds, step):
-        key = read.__name__
-        slot = vars(cls)[key]
-        slots[key] = f'_param__{key}'
-        setattr(cls, slots[key], slot)
-        setattr(cls, key, property(read, slot.__set__, slot.__delete__))
-    cls._raw_slots = slots
-
-    # Initialize before a subclass can assign a constraint, even if it
-    # does so before calling super().__init__().
-    @wraps(cls.__init__)
-    def new(subclass, *args, **kwargs):
-        param = object.__new__(subclass)
-        for raw in slots.values():
-            object.__setattr__(param, raw, _EMPTY_SLOT)
-        return param
-
-    cls.__new__ = staticmethod(new)
-    return cls
 
 
 class Infinity:
@@ -800,7 +755,6 @@ class Dynamic(Parameter[_T]):
             return gen
 
 
-@_numeric_constraints
 class Number(Dynamic[_T]):
     """
     A numeric :class:`Dynamic` Parameter, with a default value and optional bounds.
@@ -948,7 +902,19 @@ class Number(Dynamic[_T]):
             object.__setattr__(self, 'softbounds', softbounds)
         if step is not Undefined:
             object.__setattr__(self, 'step', step)
-        self._validate(self.default)
+        # Subclasses can set constraints before super().__init__ or override _validate.
+        if type(self) is not Number and type(self) is not Integer:
+            self._validate(self.default)
+            return
+
+        # Leave omitted slots empty for inheritance, but avoid reading them here.
+        defaults = self._slot_defaults
+        self._validate_number(
+            self.default,
+            defaults['bounds'] if bounds is Undefined else bounds,
+            defaults['inclusive_bounds'] if inclusive_bounds is Undefined else inclusive_bounds,
+            defaults['step'] if step is Undefined else step,
+        )
 
     def __get__(
         self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
@@ -1086,9 +1052,12 @@ class Number(Dynamic[_T]):
         Check that the value is numeric and that it is within the hard
         bounds; if not, an exception is raised.
         """
+        self._validate_number(val, self.bounds, self.inclusive_bounds, self.step)
+
+    def _validate_number(self, val, bounds, inclusive_bounds, step):
         self._validate_value(val, self.allow_None)
-        self._validate_step(val, self.step)
-        self._validate_bounds(val, self.bounds, self.inclusive_bounds)
+        self._validate_step(val, step)
+        self._validate_bounds(val, bounds, inclusive_bounds)
 
     def get_soft_bounds(self):
         return get_soft_bounds(self.bounds, self.softbounds)
@@ -1665,6 +1634,13 @@ class Tuple(Parameter[_T]):
         value, if any, and must be supplied explicitly otherwise.  The
         length is not allowed to change after instantiation.
         """
+        self._init_tuple(default, length, allow_None, params)
+        self._validate(self.default)
+
+    def _init_tuple(
+        self, default: tuple[t.Any, ...] | None, length: int | None,
+        allow_None: bool, params: _ParameterKwargs,
+    ) -> None:
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
         )
@@ -1677,7 +1653,6 @@ class Tuple(Parameter[_T]):
             object.__setattr__(self, 'length', len(default))
         elif length is not Undefined:
             object.__setattr__(self, 'length', length)
-        self._validate(self.default)
 
     def _validate_value(self, value, allow_None):
         if value is None and allow_None:
@@ -1864,7 +1839,6 @@ class XYCoordinates(NumericTuple[_T]):
         )
 
 
-@_numeric_constraints
 class Range(NumericTuple[_T]):
     """A numeric range with optional bounds and softbounds."""
 
@@ -1940,14 +1914,30 @@ class Range(NumericTuple[_T]):
             object.__setattr__(self, 'softbounds', softbounds)
         if step is not Undefined:
             object.__setattr__(self, 'step', step)
-        super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+        if type(self) is not Range:
+            super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            return
+
+        # Tuple normally calls _validate, which would read the still empty slots.
+        self._init_tuple(default, 2, allow_None, params)
+        defaults = self._slot_defaults
+        self._validate_range(
+            self.default,
+            defaults['bounds'] if bounds is Undefined else bounds,
+            defaults['softbounds'] if softbounds is Undefined else softbounds,
+            defaults['inclusive_bounds'] if inclusive_bounds is Undefined else inclusive_bounds,
+            defaults['step'] if step is Undefined else step,
+        )
 
     def _validate(self, val):
+        self._validate_range(val, self.bounds, self.softbounds, self.inclusive_bounds, self.step)
+
+    def _validate_range(self, val, bounds, softbounds, inclusive_bounds, step):
         super()._validate(val)
-        self._validate_bounds(val, self.bounds, self.inclusive_bounds, 'bound')
-        self._validate_bounds(val, self.softbounds, self.inclusive_bounds, 'softbound')
-        self._validate_step(val, self.step)
-        self._validate_order(val, self.step, allow_None=self.allow_None)
+        self._validate_bounds(val, bounds, inclusive_bounds, 'bound')
+        self._validate_bounds(val, softbounds, inclusive_bounds, 'softbound')
+        self._validate_step(val, step)
+        self._validate_order(val, step, allow_None=self.allow_None)
 
     def _validate_step(self, val, step):
         if step is not None:

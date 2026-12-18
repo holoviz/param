@@ -108,7 +108,6 @@ from ._watcher import (
 )
 
 _IS_PYPY = sys.implementation.name == "pypy"
-_EMPTY_SLOT = object()
 
 CRITICAL = 50
 ERROR = 40
@@ -1720,8 +1719,7 @@ _PARAMETER_CACHE_ATTRS = ('instantiate', 'constant', 'default_factory')
 def _raw_slot(param: Parameter, slot: str, default: t.Any = Undefined) -> t.Any:
     """Read a slot without resolving an unbound Parameter's default."""
     try:
-        value = object.__getattribute__(param, param._raw_slots.get(slot, slot))
-        return default if value is _EMPTY_SLOT else value
+        return object.__getattribute__(param, slot)
     except AttributeError:
         return default
 
@@ -1941,7 +1939,6 @@ class Parameter(_ParameterBase, t.Generic[_T]):
     # set.
 
     _serializers = {'json': serializer.JSONSerialization}
-    _raw_slots: dict[str, str] = {}
 
     _slot_defaults: dict[str, t.Any] = dict(
         default=None, precedence=None, doc=None, _label=None, instantiate=False,
@@ -2437,16 +2434,12 @@ class Parameter(_ParameterBase, t.Generic[_T]):
     def __getattr__(self, key: str) -> t.Any:
         if key not in self._default_slots_ or getattr(self, 'name', None) is not None:
             raise AttributeError(f"{type(self).__name__!r} object has no attribute {key!r}")
-        return self._slot_default(key)
-
-    def _slot_default(self, key: str) -> t.Any:
-        try:
-            default = self._slot_defaults[key]
-        except KeyError as e:
+        if key not in self._slot_defaults:
             raise KeyError(
                 f'Slot {key!r} on unbound parameter {self.__class__.__name__!r} '
                 'has no default value defined in `_slot_defaults`'
-            ) from e
+            )
+        default = self._slot_defaults[key]
         if key != 'default_factory' and callable(default):
             return default(self)
         return default

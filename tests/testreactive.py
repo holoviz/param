@@ -7975,6 +7975,29 @@ class TestSkipSiblingArguments:
             qty.rx.value = 10
         assert out.rx.value == (True, 10)
 
+    @pytest.mark.parametrize('keyword', [False, True])
+    def test_bound_collect_accessor_evaluates_input_once(self, keyword):
+        """Reading a collected argument must not repeat the call that produced it."""
+        price, qty = rx(5), rx(1)
+        calls = []
+
+        def positive(value):
+            calls.append(value)
+            return value > 0
+
+        flag = bind(positive, price)
+        if keyword:
+            out = rx(bind(lambda kwargs, qty: (kwargs['up'], qty), collect(up=flag).kwargs, qty))
+        else:
+            out = rx(bind(lambda args, qty: (args[0], qty), collect(flag).args, qty))
+        assert out.rx.value == (True, 1)
+        price.rx.value = -1
+        assert out.rx.value == (False, 1)
+        price.rx.value = -2
+        qty.rx.value = 10
+        assert out.rx.value == (False, 10)
+        assert calls == [5, -1, -2]
+
     @pytest.mark.parametrize('lazy', [False, True])
     @pytest.mark.parametrize('parameter', [False, True])
     def test_bound_branches_share_sibling_updates(self, lazy, parameter):
@@ -8009,7 +8032,8 @@ class TestSkipSiblingArguments:
         assert values == [10]
         assert derived == [11]
 
-    def test_bound_copy_keeps_adopted_generation_on_skip(self):
+    @pytest.mark.parametrize('copies', [1, 2])
+    def test_bound_copy_keeps_adopted_generation_on_skip(self, copies):
         x, y = rx(1), rx(10)
         positive = (x > 0).rx.distinct()
         assert positive.rx.value is True
@@ -8019,7 +8043,9 @@ class TestSkipSiblingArguments:
             calls.append((flag, value))
             return flag, value
 
-        out = rx(bind(show, positive._clone(copy=True), y))
+        for _ in range(copies):
+            positive = positive._clone(copy=True)
+        out = rx(bind(show, positive, y))
         out.rx.watch(events.append, onlychanged=False)
         assert out.rx.value == (True, 10)
         x.rx.value = 2

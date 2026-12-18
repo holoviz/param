@@ -4439,9 +4439,10 @@ class rx:
                 if masked:
                     operation = t.cast('dict', operation)
                     obj = self._resolve_input(operation['overrides'][_source_key(operation)])
-                elif self._prev is None and shared is not None:
-                    # Only the original root tracks bound inputs and receives
-                    # Parameter invalidations. Copies can have their own accessor.
+                elif self._prev is None and operation is None and shared is not None:
+                    # Only the original root tracks bound inputs. A collect
+                    # accessor evaluates the operation below, so resolving its
+                    # source here too would run the inputs twice.
                     shared._resolve()
                     obj = shared._current_
                     if shared._skipped and mirror is None:
@@ -4471,7 +4472,7 @@ class rx:
                 ):
                     raise Skip
                 elif mirror is not None:
-                    value = obj if self._prev is None else mirror.rx.value
+                    value = obj if self._prev is None and operation is None else mirror.rx.value
                     if self._is_async and (
                         mirror._awaiting or mirror._current_task is not None
                     ):
@@ -4645,7 +4646,7 @@ class rx:
             siblings.append(weakref.ref(new, siblings.remove))
         if copy:
             # The copy holds the value the source had settled to just now.
-            new._adopted_settle_count = self._settle_count
+            new._adopted_settle_count = self._settle_count or self._adopted_settle_count
         return new
 
     def __dir__(self):

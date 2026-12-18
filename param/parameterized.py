@@ -236,13 +236,6 @@ def transform_reference(arg):
     return arg
 
 
-def _resolve_ref_value(ref, recursive):
-    if recursive and isinstance(ref, (list, tuple, dict, slice)):
-        from .reactive import _resolve_operand  # reactive imports parameterized
-        return _resolve_operand(ref, as_input=True)
-    return resolve_value(ref, recursive)
-
-
 _watcher_lock = threading.Lock()
 
 # Rewiring also removes and installs watchers on other objects. Serialize
@@ -345,14 +338,11 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
         if isinstance(dinfo, _LiveDependencyInfo):
             arg_deps, kw_deps = dinfo.args, dinfo.refs.raw
             if get_method_owner(function) is None:
+                args = tuple(resolve_value(dep) for dep in arg_deps)
                 # Async binds capture Parameters now but evaluate nested functions when run.
-                if hasattr(function, '__bound_function__'):
-                    args = tuple(resolve_value(dep) for dep in arg_deps)
-                    kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items() if isinstance(dep, Parameter)}
-                else:
-                    from .reactive import _resolve_dependency  # reactive imports parameterized
-                    args = tuple(_resolve_dependency(dep) for dep in arg_deps)
-                    kwargs = {key: _resolve_dependency(dep) for key, dep in kw_deps.items()}
+                bound = hasattr(function, '__bound_function__')
+                kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items()
+                          if not bound or isinstance(dep, Parameter)}
                 return function(*args, **kwargs)
             # On methods only explicit Parameters are arguments, not references or names.
         else:
@@ -3466,7 +3456,7 @@ class Parameters:
             if not private.pending_refs or private.pending_refs.get(name) is not pending:
                 return
             try:
-                val = _resolve_ref_value(ref, pobj.nested_refs)
+                val = resolve_value(ref, pobj.nested_refs)
             except Skip:
                 val = Undefined
             write = not is_async and val is not Undefined
@@ -3523,9 +3513,9 @@ class Parameters:
                     private.ref_generations[name] += 1
                     generations[name] = private.ref_generations[name]
         if generations:
-            self_._sync_ref_values(refs, generations, events)
+            self_._sync_ref_values(refs, generations)
 
-    def _sync_ref_values(self_, refs, generations, events=()):
+    def _sync_ref_values(self_, refs, generations):
         obj = t.cast("Parameterized", self_.self)
         scheduled = []
         updates = {}
@@ -3533,13 +3523,7 @@ class Parameters:
             ref = refs[pname]
             recursive = self_[pname].nested_refs
             try:
-                if (
-                    (recursive or isinstance(getattr(ref, '_dinfo', None), _LiveDependencyInfo))
-                    and any(e.what == 'rx' for e in events)
-                ):
-                    from .reactive import _check_bind_events  # reactive imports parameterized
-                    _check_bind_events(resolve_ref(ref, recursive, flat=False), events)
-                new_val = _resolve_ref_value(ref, recursive)
+                new_val = resolve_value(ref, recursive)
             except Skip:
                 new_val = Undefined
             if new_val is Skip or new_val is Undefined:
@@ -3569,7 +3553,7 @@ class Parameters:
             return None, None, value, False, False
         ref = value
         try:
-            value = _resolve_ref_value(value, pobj.nested_refs)
+            value = resolve_value(value, recursive=pobj.nested_refs)
         except Skip:
             value = Undefined
         if is_async and pobj.name:

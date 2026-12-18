@@ -7,9 +7,9 @@ from functools import wraps
 
 from .parameterized import (
     Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, watch_ref,
-    resolve_ref, resolve_value, transform_reference, _LiveDependencyInfo,
+    resolve_value, transform_reference, _LiveDependencyInfo,
 )
-from ._utils import Skip, iscoroutinefunction
+from ._utils import iscoroutinefunction
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -207,57 +207,47 @@ def _depends_impl(
         # nested functions twice on each event.
         param_kwargs = {n: dep for n, dep in param_kwargs.items() if isinstance(dep, Parameter)}
 
-    inputs = resolve_ref(param_deps, recursive=True, flat=False) if live else ()
-
-    def _resolve_args(events) -> tuple[tuple[t.Any, ...], dict[str, t.Any]]:
-        resolve: Callable[[t.Any], t.Any] = resolve_value
-        if inputs:
-            from .reactive import _check_bind_events, _resolve_dependency  # reactive imports _depends_impl
-            _check_bind_events(inputs, events)
-            resolve = _resolve_dependency
+    def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []
         for dep in param_args:
             if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
                 continue
-            args.append(resolve(dep))
+            args.append(resolve_value(dep))
+        return tuple(args)
+
+    def _resolve_kwargs() -> dict[str, t.Any]:
         dep_kwargs: dict[str, t.Any] = {}
         for key, dep in param_kwargs.items():
             if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
                 continue
-            dep_kwargs[key] = resolve(dep)
-        return tuple(args), dep_kwargs
+            dep_kwargs[key] = resolve_value(dep)
+        return dep_kwargs
 
-    # Deferred callbacks resolve their inputs outside the watcher's Skip handler.
     if inspect.isgeneratorfunction(func):
         def cb_gen(*events: Event):
-            try:
-                args, dep_kwargs = _resolve_args(events)
-            except Skip:
-                return
+            args = _resolve_args()
+            dep_kwargs = _resolve_kwargs()
             for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_gen
     elif inspect.isasyncgenfunction(func):
         async def cb_async_gen(*events: Event):
-            try:
-                args, dep_kwargs = _resolve_args(events)
-            except Skip:
-                return
+            args = _resolve_args()
+            dep_kwargs = _resolve_kwargs()
             async for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_async_gen
     elif iscoroutinefunction(func):
         async def cb_coro(*events: Event):
-            try:
-                args, dep_kwargs = _resolve_args(events)
-            except Skip:
-                return
+            args = _resolve_args()
+            dep_kwargs = _resolve_kwargs()
             func_coro = t.cast("Callable[_FullP, t.Awaitable[t.Any]]", func)
             await func_coro(*args, **dep_kwargs)
         cb = cb_coro
     else:
         def cb_sync(*events: Event):
-            args, dep_kwargs = _resolve_args(events)
+            args = _resolve_args()
+            dep_kwargs = _resolve_kwargs()
             return func(*args, **dep_kwargs)
         cb = cb_sync
 

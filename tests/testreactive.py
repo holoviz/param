@@ -7976,6 +7976,59 @@ class TestSkipSiblingArguments:
         assert out.rx.value == (True, 10)
 
     @pytest.mark.parametrize('lazy', [False, True])
+    @pytest.mark.parametrize('parameter', [False, True])
+    def test_bound_branches_share_sibling_updates(self, lazy, parameter):
+        price, source = rx(5), _Source()
+        qty = source.param.x if parameter else rx(source.param.x)
+        calls = []
+
+        def show(flags, qty):
+            calls.append(qty)
+            return qty if flags.args[0] else 0
+
+        out = rx(bind(show, collect(price > 0), qty), lazy=lazy)
+        plus_one, negative, real = out + 1, out.rx.pipe(operator.neg), out.real
+        assert (plus_one.rx.value, negative.rx.value, real.rx.value) == (2, -1, 1)
+        price.rx.value = 6
+        source.x = 10
+        assert (plus_one.rx.value, negative.rx.value, real.rx.value) == (11, -10, 10)
+        assert out.rx.value == 10
+        assert calls == [1, 10]
+
+    def test_bound_branch_watcher_receives_new_value(self):
+        price, qty = rx(5), rx(1)
+        out = rx(bind(lambda flags, qty: qty if flags.args[0] else 0, collect(price > 0), qty))
+        branch = out + 1
+        values, derived = [], []
+        out.rx.watch(values.append)
+        branch.rx.watch(derived.append)
+        assert branch.rx.value == 2
+        price.rx.value = 6
+        assert values == derived == []
+        qty.rx.value = 10
+        assert values == [10]
+        assert derived == [11]
+
+    def test_bound_copy_keeps_adopted_generation_on_skip(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        calls, events = [], []
+
+        def show(flag, value):
+            calls.append((flag, value))
+            return flag, value
+
+        out = rx(bind(show, positive._clone(copy=True), y))
+        out.rx.watch(events.append, onlychanged=False)
+        assert out.rx.value == (True, 10)
+        x.rx.value = 2
+        assert calls == [(True, 10)]
+        assert events == []
+        y.rx.value = 20
+        assert events == [(True, 20)]
+
+    @pytest.mark.parametrize('lazy', [False, True])
     def test_bound_readers_skip_independently(self, lazy):
         x, y = rx(1), rx(10)
         positive = (x > 0).rx.distinct()
@@ -8052,13 +8105,16 @@ class TestSkipSiblingArguments:
 
         qty = y.param.x if parameter else rx(y.param.x)
         out = rx(bind(show, (x > 0).rx.distinct(), qty), error_mode='propagate')
-        assert out.rx.value == 10
+        branch = out + 1
+        assert branch.rx.value == 11
         y.x = 20
         result = out.rx.value
         if failure is Skip:
             assert result == 10
+            assert branch.rx.value == 11
         else:
             assert isinstance(result, param.ReactiveError)
+            assert branch.rx.value is result
         x.rx.value = 2
         assert out.rx.value is result
         assert calls == [10, 20]

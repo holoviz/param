@@ -2604,7 +2604,7 @@ def bind(
         if node is not None:
             # Consume changes before calling user code, even if it raises Skip.
             inputs = [dep for dep in node._fn_inputs if isinstance(dep, rx)]
-            counts = [dep._settle_count for dep in inputs]
+            counts = [_settle_state(dep)[0] for dep in inputs]
             if counts == node._bound_counts and any(dep._skipped for dep in inputs):
                 raise Skip
             node._bound_counts = counts
@@ -3321,8 +3321,8 @@ class rx:
             token = _current_node.set(self)
             try:
                 self._obj = eval_function_with_deps(self._fn)
-                self._dirty_obj = False
             finally:
+                self._dirty_obj = False
                 _current_node.reset(token)
         elif self._shared_obj[0] is _UNEVALUATED or self._root._dirty_obj:
             root = self._root
@@ -3330,8 +3330,9 @@ class rx:
             try:
                 root._shared_obj[0] = eval_function_with_deps(root._fn)
             finally:
+                # A skip or propagated error also consumes the invalidation.
+                t.cast('t.Any', root)._dirty_obj = False
                 _current_node.reset(token)
-            t.cast('t.Any', root)._dirty_obj = False
         shared_obj = self._shared_obj
         if shared_obj is None:
             raise RuntimeError("Reactive shared object could not be initialized.")
@@ -3853,7 +3854,7 @@ class rx:
                 current.rx_values.setdefault(node, node._current_)
             if redefined and not node._dirty and node._error_state is None:
                 node._redefined = True
-            if node._prev is None and node._operation is None:
+            if node._prev is None and node._operation is None and node._shared is None:
                 node._dirty_obj = True
             node._dirty = True
             node._error_state = None
@@ -4433,9 +4434,18 @@ class rx:
             try:
                 operation = self._operation
                 masked = _source_masked(operation)
+                shared = self._shared
+                mirror = shared if shared is not None and self._method is shared._method is None else None
                 if masked:
                     operation = t.cast('dict', operation)
                     obj = self._resolve_input(operation['overrides'][_source_key(operation)])
+                elif self._prev is None and shared is not None:
+                    # Only the original root tracks bound inputs and receives
+                    # Parameter invalidations. Copies can have their own accessor.
+                    shared._resolve()
+                    obj = shared._current_
+                    if shared._skipped and mirror is None:
+                        raise Skip
                 elif self._prev is None:
                     obj = self._obj
                 else:
@@ -4444,11 +4454,7 @@ class rx:
                     isinstance(obj, ReactiveError)
                     and not (operation or {}).get('process_failures')
                     # Must adopt the shared settle count, or downstream skips the error
-                    and not (
-                        self._shared is not None and
-                        self._method is None and
-                        self._shared._method is None
-                    )
+                    and mirror is None
                 ):
                     self._current_ = obj
                     self._skipped = False
@@ -4464,18 +4470,10 @@ class rx:
                     and _settle_state(self._prev)[1] and _settle_state(self._prev)[0] == 0
                 ):
                     raise Skip
-                elif (
-                    self._shared is not None and
-                    self._method is None and
-                    self._shared._method is None
-                ):
-                    # If this rx is cloned from an shared input then we make use
-                    # of the shared.rx.value to ensure branching pipelines do
-                    # not have to recompute the inputs multiple times.
-                    shared = self._shared
-                    value = shared.rx.value # triggers async resolve
+                elif mirror is not None:
+                    value = obj if self._prev is None else mirror.rx.value
                     if self._is_async and (
-                        shared._awaiting or shared._current_task is not None
+                        mirror._awaiting or mirror._current_task is not None
                     ):
                         # The shared node is still processing, resolve when finished
                         self._lazy_resolve()
@@ -4484,8 +4482,8 @@ class rx:
                     # resolve to a value, so it must mirror the shared node's
                     # skip state rather than be marked skipped by the handler.
                     self._current_ = value
-                    self._skipped = shared._skipped
-                    self._settle_count = self._adopted_settle_count = shared._settle_count
+                    self._skipped = mirror._skipped
+                    self._settle_count = self._adopted_settle_count = mirror._settle_count
                     if self._is_async:
                         # The value was adopted without scheduling a task, so
                         # claim a generation for it. This supersedes a task an

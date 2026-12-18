@@ -9,7 +9,7 @@ from .parameterized import (
     Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, watch_ref,
     resolve_ref, resolve_value, transform_reference, _LiveDependencyInfo,
 )
-from ._utils import iscoroutinefunction
+from ._utils import Skip, iscoroutinefunction
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Collection, Mapping
@@ -227,21 +227,31 @@ def _depends_impl(
             dep_kwargs[key] = resolve(dep)
         return tuple(args), dep_kwargs
 
+    # Deferred callbacks resolve their inputs outside the watcher's Skip handler.
     if inspect.isgeneratorfunction(func):
         def cb_gen(*events: Event):
-            args, dep_kwargs = _resolve_args(events)
+            try:
+                args, dep_kwargs = _resolve_args(events)
+            except Skip:
+                return
             for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_gen
     elif inspect.isasyncgenfunction(func):
         async def cb_async_gen(*events: Event):
-            args, dep_kwargs = _resolve_args(events)
+            try:
+                args, dep_kwargs = _resolve_args(events)
+            except Skip:
+                return
             async for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_async_gen
     elif iscoroutinefunction(func):
         async def cb_coro(*events: Event):
-            args, dep_kwargs = _resolve_args(events)
+            try:
+                args, dep_kwargs = _resolve_args(events)
+            except Skip:
+                return
             func_coro = t.cast("Callable[_FullP, t.Awaitable[t.Any]]", func)
             await func_coro(*args, **dep_kwargs)
         cb = cb_coro

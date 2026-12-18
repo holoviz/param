@@ -2358,26 +2358,16 @@ class reactive_ops:
         bound = hasattr(reactive, '__bound_function__')
         resolve = eval_function_with_deps if bound else resolve_value
         inputs = resolve_ref(reactive, flat=False) if bound else ()
-        unread_operands = (
-            isinstance(reactive, rx) and not reactive._settle_count
-            and reactive._operation and reactive._operation.get('bound_inputs')
-        )
 
         def notify(*events):
             from .parameterized import async_executor
             if inputs:
                 _check_bind_events(inputs, events)
-            elif unread_operands and not reactive._settle_count:
-                # Until the first read there are no operand generations to
-                # compare. Only a source that woke the watcher can be fresh.
-                if not any(e.obj is reactive._override_channel for e in events):
-                    _check_bind_events(list(reactive._bound_operands()), events)
-            elif (
-                isinstance(reactive, rx) and not reactive._settle_count and reactive._bound_counts
-                and reactive._root_inputs_skipped(reactive._bound_counts, watching=True)
-            ):
-                return
-            value = resolve(reactive)
+            token = _watching.set(True)
+            try:
+                value = resolve(reactive)
+            finally:
+                _watching.reset(token)
             if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
             if gate is not None and not gate.changed(value):
@@ -2387,7 +2377,7 @@ class reactive_ops:
             else:
                 fn(value)
 
-        if isinstance(reactive, rx) and not unread_operands:
+        if isinstance(reactive, rx):
             return [reactive._subscribe(notify, precedence=precedence, queued=queued)]
         return watch_ref(reactive, notify, precedence=precedence, queued=queued)
 
@@ -2692,13 +2682,24 @@ def bind(
     return wrapped
 
 
+_watching = contextvars.ContextVar('_watching', default=False)
+
+
+class _SkipWatch(Skip):
+    """Leave an unread branch dirty for its first explicit read."""
+
+
 def _check_bind_events(inputs, events):
     """Skip a watched call only if every input that woke it skipped."""
     skipped = False
-    for dep in inputs:
-        if isinstance(dep, rx):
-            dep._resolve_as_input()
-            skipped = skipped or _settle_state(dep)[1]
+    token = _watching.set(True)
+    try:
+        for dep in inputs:
+            if isinstance(dep, rx):
+                dep._resolve_as_input()
+                skipped = skipped or _settle_state(dep)[1]
+    finally:
+        _watching.reset(token)
     if not skipped:
         return
     # Reference relays report the node itself, whereas watch_ref passes
@@ -2718,14 +2719,23 @@ def _check_bind_events(inputs, events):
 
 
 def _bind_event_sources(dep):
-    yield from dep._params
-    # Overrides can change after the watcher was registered. Their sources
-    # and trigger channels are deliberately absent from the static params.
-    for node in dep._upstream():
+    # The static params include masked sources and omit active overrides.
+    seen = set()
+    stack = [dep]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
         if node._override_channel is not None:
             yield node._override_channel.param.value
-        if node._operation and (overrides := node._operation.get('overrides')):
-            yield from resolve_ref(overrides, recursive=True)
+        if node._trigger is not None:
+            yield node._trigger.param.value
+        for source in node._active_inputs():
+            if isinstance(source, rx):
+                stack.append(source)
+            else:
+                yield source
 
 
 def _resolve_dependency(dep):
@@ -3396,19 +3406,21 @@ class rx:
         else:
             self._shared_obj[0] = obj
 
-    def _root_inputs_skipped(self, counts, *, watching=False):
-        # An explicit first read can use an untouched sibling. A watcher
-        # should only consider inputs that actually woke it.
-        first_read = not watching and not self._settle_count
-        changed = self._bound_param_changed
-        for dep in self._fn_inputs:
-            if isinstance(dep, Parameter):
-                changed |= first_read
-            elif first_read or dep in counts:
-                dep._resolve_as_input()
-                count, skipped = _settle_state(dep)
-                changed |= not skipped or count != counts.get(dep, count)
-        return not changed
+    def _check_bound_inputs(self):
+        # Before the first read, only inputs that woke a watcher can be
+        # fresh. An explicit read can use any settled input's held value.
+        changed = self._bound_param_changed or (not self._settle_count and not _watching.get())
+        for dep, previous in (self._bound_counts or {}).items():
+            dep._resolve_as_input()
+            count, skipped = _settle_state(dep)
+            changed |= not skipped or count != previous
+        if not changed and not self._settle_count:
+            raise _SkipWatch
+        self._bound_counts = None
+        self._bound_param_changed = False
+        if not changed:
+            self._dirty_obj = False
+            raise Skip
 
     def _eval_root(self):
         if self._shared is not None:
@@ -3421,11 +3433,8 @@ class rx:
         if self._bound_counts is not None or self._bound_param_changed:
             # Keep invalidations while an input is pending, but consume them
             # before calling user code, which can itself skip or raise.
-            skipped = self._root_inputs_skipped(self._bound_counts or {})
-            self._bound_counts = None
-            self._bound_param_changed = self._dirty_obj = False
-            if skipped:
-                raise Skip
+            self._check_bound_inputs()
+            self._dirty_obj = False
         return eval_function_with_deps(self._fn)
 
     def _cut_from_root(self) -> bool:
@@ -3612,25 +3621,32 @@ class rx:
                     continue
                 stack.append(reader)
 
+    def _record_bound_input(self, dep):
+        # Keep the earliest generation: a lazy reader can miss a change
+        # followed by a skip before it next evaluates the function.
+        if self._bound_counts is None:
+            self._bound_counts = {}
+        self._bound_counts.setdefault(dep, _settle_state(dep)[0])
+
     def _reader_nodes(self, include_binds, structure=False):
         for ref in tuple(self._readers or ()):
             reader = ref()
             if reader is not None and not (include_binds and reader._disposed):
+                if (
+                    include_binds and not structure and not reader._settle_count
+                    and reader._operation and reader._operation.get('bound_inputs')
+                ):
+                    reader._record_bound_input(self)
                 yield reader
         if include_binds and self._bind_readers:
             for (_, key), reader in tuple(self._bind_readers.items()):
                 if not structure and key is not None and key in reader._operation.get('overrides', {}):
                     continue
-                if (
-                    not structure and key is None and reader._prev is None
-                    and not getattr(reader._fn, '_trigger_only', False)
+                if not structure and (
+                    (reader._prev is None and key is None and not getattr(reader._fn, '_trigger_only', False))
+                    or (not reader._settle_count and reader._operation and reader._operation.get('bound_inputs'))
                 ):
-                    # Remember only inputs that invalidated this reader. A lazy
-                    # reader can miss several writes, including a change followed
-                    # by a skip, before it next evaluates the function.
-                    if reader._bound_counts is None:
-                        reader._bound_counts = {}
-                    reader._bound_counts.setdefault(self, _settle_state(self)[0])
+                    reader._record_bound_input(self)
                 yield reader
 
     def _operation_siblings(self) -> Iterator[t.Any]:
@@ -3807,7 +3823,7 @@ class rx:
                     self._operation_inputs.append((key, arg))
                     continue
                 for dep in _dependency_inputs(arg):
-                    if key is not None and isinstance(dep, rx) and self._operation['fn'] is not _collect_marker:
+                    if isinstance(dep, rx) and self._operation['fn'] is not _collect_marker:
                         self._operation['bound_inputs'] = True
                     self._operation_inputs.append((key, dep))
                     connect(dep, key)
@@ -3911,7 +3927,7 @@ class rx:
                 if not isinstance(reader, _RxWatcher):
                     stack.append(reader)
                 elif isinstance(reader.fn, _WeakInvalidator) and reader.fn._unbatched:
-                    reader.fn(None, invalidation)
+                    reader.fn(node, invalidation)
                 else:
                     invalidation.subscribers.append(reader)
 
@@ -3935,6 +3951,7 @@ class rx:
             self._bound_param_changed = True
         elif self._operation and self._operation.get('bound_inputs'):
             self._input_generations = None
+            self._bound_param_changed = not self._settle_count
         self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
@@ -4060,6 +4077,7 @@ class rx:
                 for parent in self._subscription_parents():
                     parent._update_subscribers(self, False)
             self._trigger = self._operation = self._input_generations = self._bound_counts = None
+            self._bound_param_changed = False
             self._operation_inputs = []
             self._prev = new
             self._shared = shared
@@ -4297,8 +4315,12 @@ class rx:
         return seeds, list(self._downstream(*seeds))
 
     def _dirty_overrides(self, event, invalidation: _Invalidation):
-        if event is not None:
+        if isinstance(event, rx):
+            if not self._settle_count and self._operation and self._operation.get('bound_inputs'):
+                self._record_bound_input(event)
+        elif event is not None:
             self._input_generations = None
+            self._bound_param_changed = not self._settle_count
         self._collect_subscribers(invalidation)
         if self._shared is None:
             self._mark_dirty(invalidation.dirty)
@@ -4319,7 +4341,7 @@ class rx:
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""
         invalidation = _Invalidation()
-        self._input_generations = None
+        self._input_generations = self._bound_counts = None
         self._dirty_overrides(None, invalidation)
         self._notify_overrides()
         if invalidation.subscribers:
@@ -4626,6 +4648,8 @@ class rx:
                     raise Skip
                 else:
                     self._input_generations = generations
+            except _SkipWatch:
+                raise
             except Skip:
                 # An async replacement can publish later, after the redefine
                 # dispatch. Keep comparing with the last settled value until then.
@@ -5085,10 +5109,14 @@ class rx:
             raise Skip
         return val
 
-    def _bound_operands(self):
-        operation = t.cast('dict', self._operation)
-        if not _source_masked(operation):
+    def _active_inputs(self):
+        operation = self._operation
+        if self._prev is None:
+            yield from self._fn_inputs
+        elif not _source_masked(operation):
             yield self._prev
+        if operation is None:
+            return
         overrides = operation.get('overrides') or {}
         yield from (dep for key, dep in self._operation_inputs if key not in overrides)
         if overrides:
@@ -5097,8 +5125,10 @@ class rx:
     def _check_bound_operands(self):
         # Resolving an operand can call user code. Compare its inputs before
         # making that call, including siblings outside the bound function.
+        if self._bound_counts is not None or self._bound_param_changed:
+            self._check_bound_inputs()
         counts = {}
-        for dep in self._bound_operands():
+        for dep in self._active_inputs():
             if isinstance(dep, rx):
                 dep._resolve_as_input()
                 counts[id(dep)] = _settle_state(dep)[0]

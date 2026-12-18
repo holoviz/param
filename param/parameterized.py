@@ -3532,7 +3532,11 @@ class Parameters:
                 ):
                     from .reactive import _check_bind_events  # reactive imports parameterized
                     _check_bind_events(resolve_ref(ref, recursive, flat=False), events)
-                new_val = resolve_value(ref, recursive)
+                if recursive and isinstance(ref, (list, tuple, dict, slice)):
+                    from .reactive import _resolve_operand  # reactive imports parameterized
+                    new_val = _resolve_operand(ref, as_input=True)
+                else:
+                    new_val = resolve_value(ref, recursive)
             except Skip:
                 new_val = Undefined
             if new_val is Skip or new_val is Undefined:

@@ -119,7 +119,7 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    Event as _ParameterEvent, watch_ref, _watch_inputs,
+    Event as _ParameterEvent, watch_ref, _watch_inputs, _eval_function_with_deps,
     _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher, _param_batch
 )
 from .parameters import Boolean, Event, String
@@ -2699,6 +2699,14 @@ def _check_bind_events(inputs, events):
     raise Skip
 
 
+def _resolve_dependency(dep):
+    # depends stores the transformed reference, not the original rx argument.
+    info = getattr(dep, '_dinfo', None)
+    if isinstance(info, _LiveDependencyInfo) and isinstance(info.refs, _RxRefs):
+        return info.refs.raw['__node']._resolve_as_input()
+    return resolve_value(dep)
+
+
 def _resolve_bound_arg(arg):
     if isinstance(arg, rx):
         return arg._resolve_as_input()
@@ -3359,21 +3367,39 @@ class rx:
         else:
             self._shared_obj[0] = obj
 
+    def _root_inputs_skipped(self, counts):
+        # On the first lazy read even an untouched sibling can be fresh.
+        inputs = self._fn_inputs if self._lazy and not self._settle_count else counts
+        for dep in inputs:
+            if isinstance(dep, Parameter):
+                return False
+            dep._resolve_as_input()
+            count, skipped = _settle_state(dep)
+            if not skipped or count != counts.get(dep, count):
+                return False
+        return True
+
     def _eval_root(self):
+        if self._shared is not None:
+            # A copied root shares the function result and its skip decision.
+            self._shared._resolve()
+            if self._shared._skipped:
+                self._dirty_obj = False
+                raise Skip
+            return self._shared_obj[0]
         counts = self._bound_counts
+        if counts is not None and not self._bound_param_changed and self._root_inputs_skipped(counts):
+            self._dirty_obj = False
+            self._bound_counts = None
+            raise Skip
+        # An input may still be settling. Keep the invalidations until the
+        # function has actually consumed them.
+        result = _eval_function_with_deps(self._fn, _resolve_dependency)
+        if counts is not None:
+            self._bound_counts = None
         if self._bound_param_changed:
             self._bound_param_changed = False
-            self._bound_counts = None
-        elif counts is not None:
-            for dep, previous in counts.items():
-                dep._resolve_as_input()
-                count, skipped = _settle_state(dep)
-                if not skipped or count != previous:
-                    break
-            else:
-                raise Skip
-            self._bound_counts = None
-        return eval_function_with_deps(self._fn)
+        return result
 
     def _cut_from_root(self) -> bool:
         """Whether a masked source on this node's chain hides the root from it."""
@@ -3570,11 +3596,11 @@ class rx:
                     continue
                 if (
                     not structure and key is None and reader._prev is None
-                    and hasattr(reader._fn, '__bound_function__') and not getattr(reader._fn, '_trigger_only', False)
+                    and not getattr(reader._fn, '_trigger_only', False)
                 ):
                     # Remember only inputs that invalidated this reader. A lazy
                     # reader can miss several writes, including a change followed
-                    # by a skip, before it next evaluates the bound function.
+                    # by a skip, before it next evaluates the function.
                     if reader._bound_counts is None:
                         reader._bound_counts = {}
                     reader._bound_counts.setdefault(self, _settle_state(self)[0])
@@ -3876,7 +3902,7 @@ class rx:
             )
             if not any(p.owner is event.obj and p.name == event.name for p in _expand_inputs(inputs)):
                 return
-        if len(self._fn_inputs) > 1 and hasattr(self._fn, '__bound_function__'):
+        if self._root is self and len(self._fn_inputs) > 1:
             self._bound_param_changed = True
         self._mark_dirty(invalidation.dirty)
 

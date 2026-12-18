@@ -13,7 +13,7 @@ import weakref
 import param
 import pytest
 
-from param.parameterized import Comparator, Skip, batch
+from param.parameterized import Comparator, Skip, batch, resolve_ref
 from param.reactive import Collected, bind, collect, current_node, rx, _upstream_awaiting
 from typing import Any, Callable
 
@@ -5405,7 +5405,23 @@ def _rx_from_bound_method():
     return Owner()
 
 class TestFunctionRootedNodes:
-    """A node rooted on a function or bound method does not pin its owner."""
+    """Evaluation and lifetime of nodes rooted on functions and bound methods."""
+
+    def test_change_before_first_read_evaluates_function_once(self):
+        source = _Source()
+        calls = []
+
+        @param.depends(source.param.x)
+        def show(x):
+            calls.append(x)
+            return x
+
+        out = rx(show)
+        source.x = 3
+        assert calls == []
+        for _ in range(3):
+            assert out.rx.value == 3
+            assert calls == [3]
 
     @pytest.mark.parametrize('factory', [_rx_from_closure, _rx_from_bound_method])
     def test_reactive_function_rooted_node_does_not_pin_its_owner(self, factory):
@@ -7955,6 +7971,95 @@ class TestSkipSiblingArguments:
             qty.rx.value = 10
         assert out.rx.value == (True, 10)
 
+    @pytest.mark.parametrize('batched', [False, True])
+    @pytest.mark.parametrize('form', ['positional', 'keyword', 'nonflat'])
+    def test_depends_uses_unchanged_collection_when_sibling_changes(self, form, batched):
+        price, qty = rx(5), rx(1)
+        flags = collect(price > 0)
+        calls = []
+
+        def show(flags, qty):
+            calls.append((flags.args[0], qty))
+            return calls[-1]
+
+        if form == 'nonflat':
+            deps = resolve_ref([flags, qty], recursive=True, flat=False)
+            fn = param.depends(*deps)(lambda *_: show(flags.rx.value, qty.rx.value))
+        elif form == 'keyword':
+            fn = param.depends(qty=qty, flags=flags)(show)
+        else:
+            fn = param.depends(flags, qty)(show)
+        out = rx(fn)
+        assert out.rx.value == (True, 1)
+        with batch() if batched else contextlib.nullcontext():
+            price.rx.value = 6
+            qty.rx.value = 10
+        assert out.rx.value == (True, 10)
+        assert calls == [(True, 1), (True, 10)]
+
+    @pytest.mark.parametrize('use_bind', [False, True])
+    def test_skipped_function_root_can_be_extended(self, use_bind):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        calls = []
+
+        def show(flag, qty):
+            calls.append(qty)
+            return str(qty)
+
+        out = rx(bind(show, positive, y) if use_bind else param.depends(positive, y)(show))
+        assert out.rx.value == '10'
+        upper = out.upper()
+        assert upper.rx.value == '10'
+        x.rx.value = 2
+        assert upper.rx.value == '10'
+        assert out.rx.value == '10'
+        length = out.rx.pipe(len)
+        assert calls == [10]
+        y.rx.value = 200
+        assert length.rx.value == 3
+        assert upper.rx.value == '200'
+        assert calls == [10, 200]
+
+    @pytest.mark.parametrize('use_bind', [False, True])
+    def test_lazy_function_root_reads_fresh_sibling_after_skip(self, use_bind):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        fn = bind(operator.add, positive, y) if use_bind else param.depends(positive, y)(operator.add)
+        out = rx(fn, lazy=True)
+        x.rx.value = 2
+        assert out.rx.value == 11
+
+    @pytest.mark.parametrize('use_bind', [False, True])
+    async def test_parameter_change_survives_settling_sibling_skip(self, use_bind):
+        ready = asyncio.Event()
+        ready.set()
+
+        async def magnitude(value):
+            await ready.wait()
+            return abs(value)
+
+        x, source = rx(1), _Source(x=10)
+        pending = x.rx.pipe(magnitude).rx.distinct()
+        if use_bind:
+            out = rx(bind(operator.add, pending, source.param.x))
+        else:
+            out = rx(param.depends(pending, source.param.x)(operator.add))
+        events = []
+        out.rx.watch(events.append, onlychanged=False)
+        await async_wait_until(lambda: out.rx.value == 11)
+        events.clear()
+        ready.clear()
+        x.rx.value = -1
+        source.x = 20
+        assert out.rx.value == 11
+        assert events == []
+        ready.set()
+        await async_wait_until(lambda: not pending.rx.awaiting)
+        assert out.rx.value == 21
+        assert events == [21]
+
     def test_bound_keyword_uses_held_value_after_skip(self):
         x, y = rx(1), rx(10)
         positive = (x > 0).rx.distinct()
@@ -8063,11 +8168,15 @@ class TestSkipSiblingArguments:
         y.rx.value = 20
         assert out.rx.value == (True,) * 20
 
-    def test_bound_parameter_change_after_skipped_input(self):
+    @pytest.mark.parametrize('use_bind', [False, True])
+    def test_bound_parameter_change_after_skipped_input(self, use_bind):
         source = _Source(x=10)
         x = rx(1)
         positive = (x > 0).rx.distinct()
-        out = rx(bind(operator.add, positive, source.param.x))
+        if use_bind:
+            out = rx(bind(operator.add, positive, source.param.x))
+        else:
+            out = rx(param.depends(positive, source.param.x)(operator.add))
         events = []
         out.rx.watch(events.append, onlychanged=False)
         assert out.rx.value == 11

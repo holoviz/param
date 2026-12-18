@@ -331,6 +331,10 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     stored on the _dinfo attribute and passing the resolved values
     as arguments.
     """
+    return _eval_function_with_deps(function, resolve_value)
+
+
+def _eval_function_with_deps(function: Callable[..., t.Any], resolve: Callable[[t.Any], t.Any]) -> t.Any:
     args: tuple[t.Any, ...] = ()
     kwargs: dict[str, t.Any] = {}
     dinfo: dict[str, t.Any] = getattr(function, "_dinfo", {})
@@ -338,11 +342,12 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
         if isinstance(dinfo, _LiveDependencyInfo):
             arg_deps, kw_deps = dinfo.args, dinfo.refs.raw
             if get_method_owner(function) is None:
-                args = tuple(resolve_value(dep) for dep in arg_deps)
+                args = tuple(resolve(dep) for dep in arg_deps)
                 # Async binds capture Parameters now but evaluate nested functions when run.
-                bound = hasattr(function, '__bound_function__')
-                kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items()
-                          if not bound or isinstance(dep, Parameter)}
+                if hasattr(function, '__bound_function__'):
+                    kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items() if isinstance(dep, Parameter)}
+                else:
+                    kwargs = {key: resolve(dep) for key, dep in kw_deps.items()}
                 return function(*args, **kwargs)
             # On methods only explicit Parameters are arguments, not references or names.
         else:

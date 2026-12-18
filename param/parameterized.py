@@ -3513,9 +3513,9 @@ class Parameters:
                     private.ref_generations[name] += 1
                     generations[name] = private.ref_generations[name]
         if generations:
-            self_._sync_ref_values(refs, generations)
+            self_._sync_ref_values(refs, generations, events)
 
-    def _sync_ref_values(self_, refs, generations):
+    def _sync_ref_values(self_, refs, generations, events=()):
         obj = t.cast("Parameterized", self_.self)
         scheduled = []
         updates = {}
@@ -3523,6 +3523,9 @@ class Parameters:
             ref = refs[pname]
             recursive = self_[pname].nested_refs
             try:
+                if hasattr(ref, '__bound_function__') and any(e.what == 'rx' for e in events):
+                    from .reactive import _check_bind_events  # reactive imports parameterized
+                    _check_bind_events(resolve_ref(ref, flat=False), events)
                 new_val = resolve_value(ref, recursive)
             except Skip:
                 new_val = Undefined

@@ -2351,10 +2351,14 @@ class reactive_ops:
         gate = _EqualityGate() if onlychanged else None
         reactive = self._reactive
         # Like bind, pass a bound generator through without converting it to async.
-        resolve = eval_function_with_deps if hasattr(reactive, '__bound_function__') else resolve_value
+        bound = hasattr(reactive, '__bound_function__')
+        resolve = eval_function_with_deps if bound else resolve_value
+        inputs = resolve_ref(reactive, flat=False) if bound else ()
 
         def notify(*events):
             from .parameterized import async_executor
+            if inputs:
+                _check_bind_events(inputs, events)
             value = resolve(reactive)
             if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
@@ -2576,35 +2580,10 @@ def bind(
         elif isinstance(arg, rx) or hasattr(arg, '_dinfo'):
             dependencies[f'__kwarg_{kw}'] = arg
 
-    n_deps = len(dependencies)
-    watched_counts = () if watch else None
-
     def combine_arguments(wargs, wkwargs, asynchronous=False):
-        nonlocal watched_counts
-        inputs = []
-        combined_args = [_resolve_bound_arg(arg, inputs) for arg in args]
+        combined_args = [_resolve_bound_arg(arg) for arg in args]
         combined_args.extend(wargs)
-        combined_kwargs = {kw: _resolve_bound_arg(arg, inputs) for kw, arg in kwargs.items()}
-        if inputs and len(inputs) == n_deps:
-            # Only rx inputs have settle counts. Each rx(bound) reader must
-            # see a sibling change even if another reader got there first.
-            if n_deps == 1:
-                skip = inputs[0]._skipped
-            else:
-                counts = tuple(arg._settle_count for arg in inputs)
-                node = _current_node.get()
-                if node is not None and node._fn is wrapped:
-                    previous, node._bound_counts = node._bound_counts, counts
-                elif watched_counts is not None:
-                    previous, watched_counts = watched_counts, counts
-                else:
-                    previous = None
-                if previous:
-                    skip = counts == previous and any(arg._skipped for arg in inputs)
-                else:
-                    skip = all(arg._skipped for arg in inputs)
-            if skip:
-                raise Skip
+        combined_kwargs = {kw: _resolve_bound_arg(arg) for kw, arg in kwargs.items()}
         for kw, arg in wkwargs.items():
             if asynchronous:
                 if kw.startswith('__arg'):
@@ -2695,9 +2674,33 @@ def bind(
     return wrapped
 
 
-def _resolve_bound_arg(arg, inputs):
+def _check_bind_events(inputs, events):
+    """Skip a watched call only if every input that woke it skipped."""
+    skipped = False
+    for dep in inputs:
+        if isinstance(dep, rx):
+            dep._resolve_as_input()
+            skipped = skipped or _settle_state(dep)[1]
+    if not skipped:
+        return
+    # Reference relays report the node itself, whereas watch_ref passes
+    # source events. Expand only when a skipped input has a live sibling.
+    for dep in inputs:
+        if isinstance(dep, rx):
+            if _settle_state(dep)[1]:
+                continue
+            if any(e.obj is dep for e in events):
+                return
+            sources = dep._params
+        else:
+            sources = (dep,)
+        if any(e.obj is p.owner and e.name == p.name for p in sources for e in events):
+            return
+    raise Skip
+
+
+def _resolve_bound_arg(arg):
     if isinstance(arg, rx):
-        inputs.append(arg)
         return arg._resolve_as_input()
     if hasattr(arg, '_dinfo'):
         return eval_function_with_deps(arg)
@@ -2709,7 +2712,9 @@ def _resolve_bound_arg(arg, inputs):
 def _bind_trigger(fn, inputs):
     # These inputs only wake the callback. Reading their values here would
     # eagerly evaluate a gate or let a skipped input suppress the callback.
-    return _depends_impl(bind(fn), **{f'__arg{i}': dep for i, dep in enumerate(inputs)})
+    trigger = _depends_impl(bind(fn), **{f'__arg{i}': dep for i, dep in enumerate(inputs)})
+    t.cast('t.Any', trigger)._trigger_only = True
+    return trigger
 
 
 def _remove_watchers(invalidator_ref: weakref.ref[_WeakInvalidator]) -> None:
@@ -3095,7 +3100,8 @@ class rx:
     _params_cache: list[Parameter] | None = None
 
     _adopted_settle_count: int = 0
-    _bound_counts: tuple[int, ...] | None = None
+    _bound_counts: dict[Self, int] | None = None
+    _bound_param_changed = False
 
     _ref_binding: Callable[..., t.Any] | None = None
 
@@ -3329,14 +3335,15 @@ class rx:
         if self._shared_obj is None:
             token = _current_node.set(self)
             try:
-                self._obj = eval_function_with_deps(self._fn)
+                self._obj = self._eval_root()
+                self._dirty_obj = False
             finally:
                 _current_node.reset(token)
         elif self._shared_obj[0] is _UNEVALUATED or self._root._dirty_obj:
             root = self._root
             token = _current_node.set(root)
             try:
-                root._shared_obj[0] = eval_function_with_deps(root._fn)
+                root._shared_obj[0] = root._eval_root()
             finally:
                 _current_node.reset(token)
             t.cast('t.Any', root)._dirty_obj = False
@@ -3351,6 +3358,22 @@ class rx:
             self._shared_obj: t.Any = [obj]
         else:
             self._shared_obj[0] = obj
+
+    def _eval_root(self):
+        counts = self._bound_counts
+        if self._bound_param_changed:
+            self._bound_param_changed = False
+            self._bound_counts = None
+        elif counts is not None:
+            for dep, previous in counts.items():
+                dep._resolve_as_input()
+                count, skipped = _settle_state(dep)
+                if not skipped or count != previous:
+                    break
+            else:
+                raise Skip
+            self._bound_counts = None
+        return eval_function_with_deps(self._fn)
 
     def _cut_from_root(self) -> bool:
         """Whether a masked source on this node's chain hides the root from it."""
@@ -3545,6 +3568,16 @@ class rx:
             for (_, key), reader in tuple(self._bind_readers.items()):
                 if not structure and key is not None and key in reader._operation.get('overrides', {}):
                     continue
+                if (
+                    not structure and key is None and reader._prev is None
+                    and hasattr(reader._fn, '__bound_function__') and not getattr(reader._fn, '_trigger_only', False)
+                ):
+                    # Remember only inputs that invalidated this reader. A lazy
+                    # reader can miss several writes, including a change followed
+                    # by a skip, before it next evaluates the bound function.
+                    if reader._bound_counts is None:
+                        reader._bound_counts = {}
+                    reader._bound_counts.setdefault(self, _settle_state(self)[0])
                 yield reader
 
     def _operation_siblings(self) -> Iterator[t.Any]:
@@ -3843,6 +3876,8 @@ class rx:
             )
             if not any(p.owner is event.obj and p.name == event.name for p in _expand_inputs(inputs)):
                 return
+        if len(self._fn_inputs) > 1 and hasattr(self._fn, '__bound_function__'):
+            self._bound_param_changed = True
         self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
@@ -3967,7 +4002,7 @@ class rx:
             if self._subscribers:
                 for parent in self._subscription_parents():
                     parent._update_subscribers(self, False)
-            self._trigger = self._operation = self._input_generations = None
+            self._trigger = self._operation = self._input_generations = self._bound_counts = None
             self._operation_inputs = []
             self._prev = new
             self._shared = shared
@@ -4964,33 +4999,38 @@ class rx:
         A sibling may have changed. Leave it to the caller to decide whether
         to skip the whole operation, but never pass on an in-flight value.
         """
-        if self._settling or _upstream_awaiting(self):
+        if (_awaiting_nodes or self._settle_ref_params) and (self._settling or _upstream_awaiting(self)):
             raise Skip
-        value = self.rx.value
-        if value is Skip or value is Undefined or self._settling or _upstream_awaiting(self):
+        value = self._resolve()
+        if value is Skip or value is Undefined:
             raise Skip
-        if self._skipped and self._settle_count == 0:
+        if (_awaiting_nodes or self._settle_ref_params) and (self._settling or _upstream_awaiting(self)):
             raise Skip
+        if self._skipped:
+            if self._settle_count == self._adopted_settle_count == 0:
+                raise Skip
+            if self._method:
+                return getattr(self._current_, self._method)
         return value
 
     def _resolve_input(self, arg):
+        if isinstance(arg, rx):
+            return arg._resolve_as_input()
+        if any(ref._settling or _upstream_awaiting(ref) for ref in _iter_rx(arg)):
+            raise Skip
         val = _resolve_operand(arg, as_input=True)
         if val is Skip or val is Undefined:
             raise Skip
         return val
 
-    def _track_argument(self, target, key, generations, fresh):
-        if isinstance(target, rx):
-            count, skipped = _settle_state(target)
-            generations[key] = count
-            fresh = fresh or not skipped
-        elif isinstance(target, (list, tuple, dict, slice)):
-            for i, leaf in enumerate(_iter_leaves(target)):
-                generations, fresh = self._track_argument(leaf, (key, i), generations, fresh)
-                if generations is None:
-                    break
-        elif _untracked_reference(target):
-            return None, fresh
+    def _track_container(self, target, key, generations, fresh):
+        for i, leaf in enumerate(_iter_leaves(target, include_sets=False)):
+            if isinstance(leaf, rx):
+                count, skipped = _settle_state(leaf)
+                generations[key, i] = count
+                fresh = fresh or not skipped
+            elif isinstance(leaf, set) or _untracked_reference(leaf):
+                return None, fresh
         return generations, fresh
 
     def _nothing_new(self, generations, fresh):
@@ -5021,8 +5061,14 @@ class rx:
             if generations is not None:
                 if overridden:
                     generations = None
-                else:
-                    generations, fresh = self._track_argument(target, i, generations, fresh)
+                elif isinstance(target, rx):
+                    count, skipped = _settle_state(target)
+                    generations[i] = count
+                    fresh = fresh or not skipped
+                elif isinstance(target, (list, tuple, dict, slice)):
+                    generations, fresh = self._track_container(target, i, generations, fresh)
+                elif _untracked_reference(target):
+                    generations = None
             resolved_args.append(val)
         resolved_kwargs = {}
         for k, arg in kwargs.items():
@@ -5035,8 +5081,14 @@ class rx:
             if generations is not None:
                 if overridden:
                     generations = None
-                else:
-                    generations, fresh = self._track_argument(target, k, generations, fresh)
+                elif isinstance(target, rx):
+                    count, skipped = _settle_state(target)
+                    generations[k] = count
+                    fresh = fresh or not skipped
+                elif isinstance(target, (list, tuple, dict, slice)):
+                    generations, fresh = self._track_container(target, k, generations, fresh)
+                elif _untracked_reference(target):
+                    generations = None
             resolved_kwargs[k] = val
         if generations and self._nothing_new(generations, fresh):
             raise Skip
@@ -5219,16 +5271,16 @@ def _warn_bare_async_inputs(*values: t.Any) -> None:
             _warn_bare_async_ref(value, operand=True)
 
 
-def _iter_leaves(value: t.Any) -> Iterator[t.Any]:
+def _iter_leaves(value: t.Any, include_sets: bool = True) -> Iterator[t.Any]:
     if isinstance(value, dict):
         value = chain.from_iterable(value.items())
     elif isinstance(value, slice):
         value = (value.start, value.stop, value.step)
-    elif not isinstance(value, (list, tuple, set)):
+    elif not isinstance(value, (list, tuple)) and not (include_sets and isinstance(value, set)):
         yield value
         return
     for item in value:
-        yield from _iter_leaves(item)
+        yield from _iter_leaves(item, include_sets)
 
 
 def _operation_values(operation: dict) -> Iterator[tuple[int | str | None, t.Any]]:

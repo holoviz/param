@@ -7,7 +7,7 @@ from functools import wraps
 
 from .parameterized import (
     Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, watch_ref,
-    resolve_value, transform_reference, _LiveDependencyInfo,
+    resolve_ref, resolve_value, transform_reference, _LiveDependencyInfo,
 )
 from ._utils import iscoroutinefunction
 
@@ -207,7 +207,14 @@ def _depends_impl(
         # nested functions twice on each event.
         param_kwargs = {n: dep for n, dep in param_kwargs.items() if isinstance(dep, Parameter)}
 
-    def _resolve_args() -> tuple[t.Any, ...]:
+    inputs = None
+    if bound or any(hasattr(dep, '__bound_function__') for dep in param_deps):
+        inputs = resolve_ref(param_deps, recursive=True, flat=False)
+
+    def _resolve_args(events) -> tuple[t.Any, ...]:
+        if inputs:
+            from .reactive import _check_bind_events  # reactive imports _depends_impl
+            _check_bind_events(inputs, events)
         args: list[t.Any] = []
         for dep in param_args:
             if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
@@ -225,28 +232,28 @@ def _depends_impl(
 
     if inspect.isgeneratorfunction(func):
         def cb_gen(*events: Event):
-            args = _resolve_args()
+            args = _resolve_args(events)
             dep_kwargs = _resolve_kwargs()
             for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_gen
     elif inspect.isasyncgenfunction(func):
         async def cb_async_gen(*events: Event):
-            args = _resolve_args()
+            args = _resolve_args(events)
             dep_kwargs = _resolve_kwargs()
             async for val in func(*args, **dep_kwargs):
                 yield val
         cb = cb_async_gen
     elif iscoroutinefunction(func):
         async def cb_coro(*events: Event):
-            args = _resolve_args()
+            args = _resolve_args(events)
             dep_kwargs = _resolve_kwargs()
             func_coro = t.cast("Callable[_FullP, t.Awaitable[t.Any]]", func)
             await func_coro(*args, **dep_kwargs)
         cb = cb_coro
     else:
         def cb_sync(*events: Event):
-            args = _resolve_args()
+            args = _resolve_args(events)
             dep_kwargs = _resolve_kwargs()
             return func(*args, **dep_kwargs)
         cb = cb_sync

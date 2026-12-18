@@ -7970,12 +7970,113 @@ class TestSkipSiblingArguments:
         positive = (x > 0).rx.distinct()
         calls, direct = [], []
         positive.rx.watch(direct.append, onlychanged=False)
-        bound = bind(lambda a, b: calls.append((a, b)), positive, y, watch=True)
-        bound()
+        assert positive.rx.value is True
+        bind(lambda a, b: calls.append((a, b)), positive, y, watch=True)
         x.rx.value = 2
         y.rx.value = 20
         assert direct == []
-        assert calls == [(True, 10), (True, 20)]
+        assert calls == [(True, 20)]
+
+    @pytest.mark.parametrize('consumer', ['watch', 'depends', 'ref', 'nested', 'unread', 'clone'])
+    def test_bound_consumers_ignore_skipped_updates(self, consumer):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        if consumer == 'clone':
+            positive = positive._clone(copy=True)
+        calls, events = [], []
+
+        def show(flag, qty):
+            calls.append((flag, qty))
+            return flag, qty
+
+        bound = bind(show, positive, y)
+        if consumer == 'watch':
+            bound.rx.watch(events.append, onlychanged=False)
+        elif consumer == 'depends':
+            param.depends(bound, watch=True)(events.append)
+        elif consumer == 'ref':
+            class Target(param.Parameterized):
+                value = param.Parameter(allow_refs=True)
+
+            target = Target(value=bound)
+            target.param.watch(lambda e: events.append(e.new), 'value', onlychanged=False)
+        else:
+            out = rx(bind(tuple, bound)) if consumer == 'nested' else rx(bound)
+            out.rx.watch(events.append, onlychanged=False)
+            if consumer != 'unread':
+                assert out.rx.value == (True, 10)
+        calls.clear()
+        x.rx.value = 2
+        assert calls == events == []
+        y.rx.value = 20
+        assert calls == events == [(True, 20)]
+
+    def test_watched_bind_direct_calls_do_not_consume_updates(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        calls = []
+        bound = bind(lambda a, b, c=0: calls.append((a, b, c)), positive, y, watch=True)
+        bound(1)
+        x.rx.value = 2
+        bound(2)
+        bound()
+        with batch():
+            x.rx.value = 3
+            y.rx.value = 20
+            bound(c=3)
+        assert calls == [(True, 10, 1), (True, 10, 2), (True, 10, 0), (True, 20, 3), (True, 20, 0)]
+
+    async def test_async_bind_ignores_skipped_updates(self):
+        x, y = rx(1), rx(10)
+        calls = []
+
+        async def show(flags, qty):
+            calls.append(qty)
+            return flags.args[0], qty
+
+        out = rx(bind(show, collect(x > 0), y))
+        await async_wait_until(lambda: out.rx.value == (True, 10))
+        x.rx.value = 2
+        await async_wait_until(lambda: not out.rx.awaiting)
+        y.rx.value = 20
+        await async_wait_until(lambda: out.rx.value == (True, 20))
+        assert calls == [10, 20]
+
+    @pytest.mark.parametrize('use_bind', [False, True])
+    def test_single_input_bind_with_changed_sibling(self, use_bind):
+        x, y = rx(1), rx(10)
+        inner = bind(bool, (x > 0).rx.distinct())
+        out = rx(bind(operator.add, inner, y)) if use_bind else rx(operator.add)(inner, y)
+        assert out.rx.value == 11
+        x.rx.value = 2
+        y.rx.value = 20
+        assert out.rx.value == 21
+
+    @pytest.mark.parametrize('use_bind', [False, True])
+    def test_collected_attribute_keeps_sibling_live(self, use_bind):
+        x, y = rx(1), rx(10)
+        args = collect(x > 0).args
+        out = rx(bind(operator.mul, args, y)) if use_bind else rx(operator.mul)(args, y)
+        assert out.rx.value == (True,) * 10
+        x.rx.value = 2
+        y.rx.value = 20
+        assert out.rx.value == (True,) * 20
+
+    def test_bound_parameter_change_after_skipped_input(self):
+        source = _Source(x=10)
+        x = rx(1)
+        positive = (x > 0).rx.distinct()
+        out = rx(bind(operator.add, positive, source.param.x))
+        events = []
+        out.rx.watch(events.append, onlychanged=False)
+        assert out.rx.value == 11
+        x.rx.value = 2
+        assert events == []
+        with batch():
+            x.rx.value = 3
+            source.x = 20
+        assert events == [21]
 
     def test_bound_readers_skip_independently(self):
         x, y = rx(1), rx(10)
@@ -8001,6 +8102,58 @@ class TestSkipSiblingArguments:
         x.rx.value = 2
         y.rx.value = 20
         assert events == [[True, 20]]
+
+    def test_nested_tuple_slice_and_dict_key(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        out = rx(dict)(data=({positive: slice(positive, y)},))
+        assert out.rx.value == {'data': ({True: slice(True, 10)},)}
+        x.rx.value = 2
+        y.rx.value = 20
+        assert out.rx.value == {'data': ({True: slice(True, 20)},)}
+
+    def test_nested_set_is_not_resolved_as_an_operand(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        items = {positive}
+        calls = []
+        out = rx(calls.append)([items, y])
+        out.rx.value
+        x.rx.value = 2
+        out.rx.value
+        assert calls == [[items, 10], [items, 10]]
+        assert calls[-1][0] is items
+
+    async def test_settling_container_input_blocks_earlier_bound_call(self):
+        ready = asyncio.Event()
+        calls = []
+
+        async def hold(value):
+            await ready.wait()
+            return value
+
+        pending = rx(1).rx.pipe(hold)
+        pending.rx.value
+        assert pending.rx.awaiting
+        out = rx(list)([bind(calls.append, 1), pending])
+        assert out.rx.value is None
+        assert calls == []
+        ready.set()
+        await async_wait_until(lambda: out.rx.value == [None, 1])
+        assert calls == [1]
+
+    def test_nested_never_settled_input_skips(self):
+        def skip(value):
+            raise Skip
+
+        calls = []
+        y = rx(10)
+        out = rx(calls.append)([rx(1).rx.pipe(skip), y])
+        out.rx.value
+        y.rx.value = 20
+        out.rx.value
+        assert calls == []
 
     def test_plain_skip_sibling_still_updates(self):
         # The same failure mode with no .rx.distinct() involved at all:

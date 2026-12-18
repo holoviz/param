@@ -3409,8 +3409,10 @@ class rx:
 
     def _skip_watch(self, deferred=None):
         """Defer an unread bound branch until an input changes or it is read explicitly."""
+        if self._settle_count:
+            return False
         counts = self._bound_counts
-        if self._settle_count or not counts or self._bound_param_changed:
+        if not counts or self._bound_param_changed:
             return False
         # Probe only invalidated edges, once per node in a diamond. An
         # untouched sibling cannot make a skipped update fresh.
@@ -4582,9 +4584,6 @@ class rx:
             redefined, self._redefined = self._redefined, False
             try:
                 operation = self._operation
-                if operation and not self._settle_count and not operation.get('bound_inputs'):
-                    self._bound_counts = None
-                    self._bound_param_changed = False
                 masked = _source_masked(operation)
                 if masked:
                     operation = t.cast('dict', operation)
@@ -4697,7 +4696,11 @@ class rx:
                 self._error_state = e
                 raise e
             if not redefined or not _safe_is_equal(self._current_, obj):
-                self._settle_count += 1
+                count = self._settle_count
+                if not count and operation and not operation.get('bound_inputs'):
+                    self._bound_counts = None
+                    self._bound_param_changed = False
+                self._settle_count = count + 1
                 self._skipped = False
             self._current_ = current = obj
         else:
@@ -5131,7 +5134,9 @@ class rx:
     def _resolve_input(self, arg):
         if isinstance(arg, rx):
             return arg._resolve_as_input()
-        if any(ref._settling or _upstream_awaiting(ref) for ref in _iter_rx(arg)):
+        if isinstance(arg, (list, tuple, dict, slice, set)) and any(
+            ref._settling or _upstream_awaiting(ref) for ref in _iter_rx(arg)
+        ):
             raise Skip
         val = _resolve_operand(arg, as_input=True)
         if val is Skip or val is Undefined:

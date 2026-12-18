@@ -473,6 +473,18 @@ class InputOverrides(MutableMapping):
             raise KeyError(key)
         return overrides[key]
 
+    def _refresh_bound_inputs(self):
+        operation = t.cast('dict', self._node._operation)
+        if operation['fn'] is _collect_marker:
+            return
+        overrides = operation['overrides']
+        inputs = (arg for key, arg in _operation_values(operation) if key not in overrides)
+        operation['bound_inputs'] = any(
+            isinstance(dep, rx)
+            for arg in chain(inputs, _iter_leaves(overrides)) if not isinstance(arg, rx)
+            for dep in _dependency_inputs(arg)
+        )
+
     def _set(self, key: t.Any, value: t.Any):
         """Mask a resolved ``key`` without invalidating the node."""
         _warn_bare_async_inputs(value)
@@ -490,13 +502,10 @@ class InputOverrides(MutableMapping):
                     target._register_bind_reader(reader, key)
         self._unwatch(key, siblings)
         overrides[key] = value
+        self._refresh_bound_inputs()
         self._relink(value, siblings, '_register_reader')
         refs = resolve_ref(value, recursive=True, flat=False)
         if refs:
-            if operation['fn'] is not _collect_marker and any(
-                not isinstance(leaf, rx) and hasattr(leaf, '_dinfo') for leaf in _iter_leaves(value)
-            ):
-                operation['bound_inputs'] = True
             watchers = operation.setdefault('override_watchers', {})
             watchers[key] = node._watch_override(refs)
 
@@ -516,6 +525,7 @@ class InputOverrides(MutableMapping):
         siblings = tuple(self._node._operation_siblings())
         self._unwatch(key, siblings)
         del t.cast('dict', self._overrides)[key]
+        self._refresh_bound_inputs()
         self._relink(raw, siblings, '_register_reader')
         for target in _iter_rx(raw):
             if target._bind_readers:
@@ -2363,11 +2373,9 @@ class reactive_ops:
             from .parameterized import async_executor
             if inputs:
                 _check_bind_events(inputs, events)
-            token = _watching.set(True)
-            try:
-                value = resolve(reactive)
-            finally:
-                _watching.reset(token)
+            elif isinstance(reactive, rx) and reactive._skip_watch():
+                return
+            value = resolve(reactive)
             if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
             if gate is not None and not gate.changed(value):
@@ -2682,31 +2690,24 @@ def bind(
     return wrapped
 
 
-_watching = contextvars.ContextVar('_watching', default=False)
-
-
-class _SkipWatch(Skip):
-    """Leave an unread branch dirty for its first explicit read."""
-
-
 def _check_bind_events(inputs, events):
     """Skip a watched call only if every input that woke it skipped."""
-    skipped = False
-    token = _watching.set(True)
-    try:
-        for dep in inputs:
-            if isinstance(dep, rx):
-                dep._resolve_as_input()
-                skipped = skipped or _settle_state(dep)[1]
-    finally:
-        _watching.reset(token)
+    skipped = set()
+    for dep in inputs:
+        if isinstance(dep, rx):
+            if dep._skip_watch():
+                skipped.add(id(dep))
+                continue
+            dep._resolve_as_input()
+            if _settle_state(dep)[1]:
+                skipped.add(id(dep))
     if not skipped:
         return
     # Reference relays report the node itself, whereas watch_ref passes
     # source events. Expand only when a skipped input has a live sibling.
     for dep in inputs:
         if isinstance(dep, rx):
-            if _settle_state(dep)[1]:
+            if id(dep) in skipped:
                 continue
             if any(e.obj is dep for e in events):
                 return
@@ -3406,16 +3407,38 @@ class rx:
         else:
             self._shared_obj[0] = obj
 
+    def _skip_watch(self, deferred=None):
+        """Defer an unread bound branch until an input changes or it is read explicitly."""
+        counts = self._bound_counts
+        if self._settle_count or not counts or self._bound_param_changed:
+            return False
+        # Probe only invalidated edges, once per node in a diamond. An
+        # untouched sibling cannot make a skipped update fresh.
+        if deferred is None:
+            deferred = {}
+        for dep in counts:
+            if dep not in deferred:
+                deferred[dep] = dep._skip_watch(deferred)
+        if (
+            self._operation and not self._operation.get('bound_inputs')
+            and not any(deferred[d] for d in counts)
+        ):
+            return False
+        for dep, previous in counts.items():
+            if deferred[dep]:
+                continue
+            dep._resolve()
+            count, skipped = _settle_state(dep)
+            if not skipped or count != previous:
+                return False
+        return True
+
     def _check_bound_inputs(self):
-        # Before the first read, only inputs that woke a watcher can be
-        # fresh. An explicit read can use any settled input's held value.
-        changed = self._bound_param_changed or (not self._settle_count and not _watching.get())
+        changed = self._bound_param_changed or not self._settle_count
         for dep, previous in (self._bound_counts or {}).items():
             dep._resolve_as_input()
             count, skipped = _settle_state(dep)
             changed |= not skipped or count != previous
-        if not changed and not self._settle_count:
-            raise _SkipWatch
         self._bound_counts = None
         self._bound_param_changed = False
         if not changed:
@@ -3634,7 +3657,10 @@ class rx:
             if reader is not None and not (include_binds and reader._disposed):
                 if (
                     include_binds and not structure and not reader._settle_count
-                    and reader._operation and reader._operation.get('bound_inputs')
+                    and (
+                        self._bound_counts or reader._operation_inputs
+                        or (reader._operation and reader._operation.get('overrides'))
+                    )
                 ):
                     reader._record_bound_input(self)
                 yield reader
@@ -3823,7 +3849,10 @@ class rx:
                     self._operation_inputs.append((key, arg))
                     continue
                 for dep in _dependency_inputs(arg):
-                    if isinstance(dep, rx) and self._operation['fn'] is not _collect_marker:
+                    if (
+                        isinstance(dep, rx) and self._operation['fn'] is not _collect_marker
+                        and key not in self._operation.get('overrides', {})
+                    ):
                         self._operation['bound_inputs'] = True
                     self._operation_inputs.append((key, dep))
                     connect(dep, key)
@@ -3949,8 +3978,9 @@ class rx:
                 return
         if self._root is self and len(self._fn_inputs) > 1:
             self._bound_param_changed = True
-        elif self._operation and self._operation.get('bound_inputs'):
-            self._input_generations = None
+        elif self._operation:
+            if self._operation.get('bound_inputs'):
+                self._input_generations = None
             self._bound_param_changed = not self._settle_count
         self._mark_dirty(invalidation.dirty)
 
@@ -4307,26 +4337,25 @@ class rx:
         """
         Return the nodes an override change on this node affects.
 
-        The seeds are this node and its shared node, if any; the second list
-        adds everything reading their result. Nodes reading the same *inputs*
-        without reading this node's result are deliberately left out.
+        Overrides belong to the operation, so every node sharing it and
+        everything reading those nodes must see the change.
         """
-        seeds = [self] if self._shared is None else [self, self._shared]
+        seeds = [self, *self._operation_siblings()]
         return seeds, list(self._downstream(*seeds))
 
     def _dirty_overrides(self, event, invalidation: _Invalidation):
-        if isinstance(event, rx):
-            if not self._settle_count and self._operation and self._operation.get('bound_inputs'):
-                self._record_bound_input(event)
-        elif event is not None:
-            self._input_generations = None
-            self._bound_param_changed = not self._settle_count
-        self._collect_subscribers(invalidation)
-        if self._shared is None:
-            self._mark_dirty(invalidation.dirty)
-        else:
-            self._shared._collect_subscribers(invalidation)
-            self._mark_dirty(invalidation.dirty, self, self._shared)
+        seeds = (self, *self._operation_siblings())
+        for node in seeds:
+            if isinstance(event, rx):
+                if not node._settle_count:
+                    node._record_bound_input(event)
+            else:
+                node._input_generations = None
+                node._bound_param_changed = event is not None and not node._settle_count
+                if event is None:
+                    node._bound_counts = None
+            node._collect_subscribers(invalidation)
+        self._mark_dirty(invalidation.dirty, *seeds)
 
     def _notify_overrides(self, *events):
         """Notify the consumers watching the override channels of this node and its readers."""
@@ -4341,7 +4370,6 @@ class rx:
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""
         invalidation = _Invalidation()
-        self._input_generations = self._bound_counts = None
         self._dirty_overrides(None, invalidation)
         self._notify_overrides()
         if invalidation.subscribers:
@@ -4554,6 +4582,9 @@ class rx:
             redefined, self._redefined = self._redefined, False
             try:
                 operation = self._operation
+                if operation and not self._settle_count and not operation.get('bound_inputs'):
+                    self._bound_counts = None
+                    self._bound_param_changed = False
                 masked = _source_masked(operation)
                 if masked:
                     operation = t.cast('dict', operation)
@@ -4648,8 +4679,6 @@ class rx:
                     raise Skip
                 else:
                     self._input_generations = generations
-            except _SkipWatch:
-                raise
             except Skip:
                 # An async replacement can publish later, after the redefine
                 # dispatch. Keep comparing with the last settled value until then.
@@ -5211,8 +5240,6 @@ class rx:
             resolved_kwargs[k] = val
         if generations and self._nothing_new(generations, fresh):
             raise Skip
-        if not bound_inputs:
-            self._input_generations = generations
         token = _current_node.set(self)
         try:
             if isinstance(fn, str):
@@ -5223,6 +5250,8 @@ class rx:
                 obj = fn(obj, *resolved_args, **resolved_kwargs)
         finally:
             _current_node.reset(token)
+        if not bound_inputs:
+            self._input_generations = generations
         return obj
 
     def _eval_collect(self, operation):

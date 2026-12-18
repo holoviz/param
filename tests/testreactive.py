@@ -8170,6 +8170,28 @@ class TestSkipSiblingArguments:
         y.rx.value = 20
         assert calls == [(True, 20)]
 
+    @pytest.mark.parametrize('asynchronous', [False, True])
+    async def test_skipped_generator_callback(self, asynchronous):
+        """Iterating a deferred callback after a skip should yield nothing."""
+        x = rx(1)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+
+        def generate(flag):
+            yield flag
+
+        async def generate_async(flag):
+            yield flag
+
+        fn = param.depends(positive, watch=True)(generate_async if asynchronous else generate)
+        watcher, = fn._watchers
+        watcher.remove()
+        for value, expected in [(2, []), (-1, [False])]:
+            x.rx.value = value
+            result = watcher.fn()
+            values = [v async for v in result] if asynchronous else list(result)
+            assert values == expected
+
     def test_watched_bind_direct_calls_do_not_consume_updates(self):
         x, y = rx(1), rx(10)
         positive = (x > 0).rx.distinct()
@@ -8272,6 +8294,119 @@ class TestSkipSiblingArguments:
         y.rx.value = 20
         assert calls == [True]
         assert events == ([21] if consumer in ('depends', 'copy') else [42])
+
+    @pytest.mark.parametrize('consumer', ['left', 'right', 'call', 'bind', 'depends', 'watch', 'root', 'collect'])
+    @pytest.mark.parametrize('operand', [False, True])
+    def test_unread_watched_sibling(self, consumer, operand):
+        """Only a sibling write should pull an unread branch whose own input skipped."""
+        x, y = rx(1), rx(10, lazy=True)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        calls, events = [], []
+
+        def show(flag):
+            calls.append(flag)
+            return int(flag)
+
+        bound = bind(show, positive)
+        a = rx(0, lazy=True) + bound if operand else rx(bound, lazy=True)
+        if consumer == 'bind':
+            bind(lambda v, w: events.append(v + w), a, y, watch=True)
+        elif consumer == 'depends':
+            param.depends(a, y, watch=True)(lambda v, w: events.append(v + w))
+        elif consumer == 'collect':
+            collect(a, y).rx.watch(lambda c: events.append(c.args), onlychanged=False)
+        else:
+            if consumer == 'left':
+                out = a + y
+            elif consumer == 'right':
+                out = y + a
+            elif consumer == 'call':
+                out = rx(operator.add)(a, y)
+            elif consumer == 'root':
+                out = rx(bind(operator.add, a, y))
+            else:
+                out = bind(operator.add, a, y)
+            out.rx.watch(events.append, onlychanged=False)
+        x.rx.value = 2
+        assert events == calls == []
+        y.rx.value = 20
+        y.rx.value = 30
+        assert events == ([(1, 20), (1, 30)] if consumer == 'collect' else [21, 31])
+        assert calls == [True]
+
+    @pytest.mark.parametrize('sibling_first', [False, True])
+    def test_unread_watched_sibling_in_batch(self, sibling_first):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        a = rx(bind(int, positive))
+        events = []
+        (y + a).rx.watch(events.append, onlychanged=False)
+        with batch():
+            if sibling_first:
+                y.rx.value = 20
+            x.rx.value = 2
+            if not sibling_first:
+                y.rx.value = 20
+        assert events == [21]
+
+    @pytest.mark.parametrize('form', ['pipe', 'bind', 'root'])
+    def test_explicit_read_in_watched_callback(self, form):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        a = rx(bind(int, positive))
+        x.rx.value = 2
+
+        def add(value):
+            return a.rx.value + value
+
+        out = y.rx.pipe(add) if form == 'pipe' else bind(add, y)
+        if form == 'root':
+            out = rx(out)
+        events = []
+        out.rx.watch(events.append, onlychanged=False)
+        y.rx.value = 20
+        assert events == [21]
+        assert out.rx.value == 21
+
+    @pytest.mark.parametrize('copy', [False, True])
+    @pytest.mark.parametrize('initial_bound', [False, True])
+    def test_shared_operation_override(self, copy, initial_bound):
+        positive = (rx(1) > 0).rx.distinct()
+        source = _Source(x=10)
+        a = rx(1) + (bind(int, positive) if initial_bound else 1)
+        b = a._clone(copy=True) if copy else a.real
+        overrides = b.rx.overrides if copy else a.rx.overrides
+        assert a.rx.value == b.rx.value == 2
+        overrides[1] = bind(operator.add, positive, source.param.x)
+        assert a.rx.value == b.rx.value == 12
+        source.x = 20
+        assert a.rx.value == b.rx.value == 22
+        for value in (5, 7):
+            overrides[1] = value
+            assert a.rx.value == b.rx.value == 1 + value
+        del overrides[1]
+        assert a.rx.value == b.rx.value == 2
+
+    @pytest.mark.parametrize('reassign', [False, True])
+    def test_nested_refs_bind_after_skip(self, reassign):
+        class Target(param.Parameterized):
+            value = param.Parameter(allow_refs=True, nested_refs=True)
+
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        x.rx.value = 2
+        if reassign:
+            target = Target(value=[0, 0])
+            target.value = [positive, y]
+        else:
+            target = Target(value=[positive, y])
+        assert target.value == [True, 10]
+        y.rx.value = 20
+        assert target.value == [True, 20]
 
     @pytest.mark.parametrize('watched', [False, True])
     def test_explicit_first_read_after_skipped_bound_input(self, watched):

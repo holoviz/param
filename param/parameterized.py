@@ -236,6 +236,13 @@ def transform_reference(arg):
     return arg
 
 
+def _resolve_ref_value(ref, recursive):
+    if recursive and isinstance(ref, (list, tuple, dict, slice)):
+        from .reactive import _resolve_operand  # reactive imports parameterized
+        return _resolve_operand(ref, as_input=True)
+    return resolve_value(ref, recursive)
+
+
 _watcher_lock = threading.Lock()
 
 # Rewiring also removes and installs watchers on other objects. Serialize
@@ -3459,7 +3466,7 @@ class Parameters:
             if not private.pending_refs or private.pending_refs.get(name) is not pending:
                 return
             try:
-                val = resolve_value(ref, pobj.nested_refs)
+                val = _resolve_ref_value(ref, pobj.nested_refs)
             except Skip:
                 val = Undefined
             write = not is_async and val is not Undefined
@@ -3532,11 +3539,7 @@ class Parameters:
                 ):
                     from .reactive import _check_bind_events  # reactive imports parameterized
                     _check_bind_events(resolve_ref(ref, recursive, flat=False), events)
-                if recursive and isinstance(ref, (list, tuple, dict, slice)):
-                    from .reactive import _resolve_operand  # reactive imports parameterized
-                    new_val = _resolve_operand(ref, as_input=True)
-                else:
-                    new_val = resolve_value(ref, recursive)
+                new_val = _resolve_ref_value(ref, recursive)
             except Skip:
                 new_val = Undefined
             if new_val is Skip or new_val is Undefined:
@@ -3566,7 +3569,7 @@ class Parameters:
             return None, None, value, False, False
         ref = value
         try:
-            value = resolve_value(value, recursive=pobj.nested_refs)
+            value = _resolve_ref_value(value, pobj.nested_refs)
         except Skip:
             value = Undefined
         if is_async and pobj.name:

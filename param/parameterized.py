@@ -331,10 +331,6 @@ def eval_function_with_deps(function: Callable[..., t.Any]) -> t.Any:
     stored on the _dinfo attribute and passing the resolved values
     as arguments.
     """
-    return _eval_function_with_deps(function, resolve_value)
-
-
-def _eval_function_with_deps(function: Callable[..., t.Any], resolve: Callable[[t.Any], t.Any]) -> t.Any:
     args: tuple[t.Any, ...] = ()
     kwargs: dict[str, t.Any] = {}
     dinfo: dict[str, t.Any] = getattr(function, "_dinfo", {})
@@ -342,12 +338,14 @@ def _eval_function_with_deps(function: Callable[..., t.Any], resolve: Callable[[
         if isinstance(dinfo, _LiveDependencyInfo):
             arg_deps, kw_deps = dinfo.args, dinfo.refs.raw
             if get_method_owner(function) is None:
-                args = tuple(resolve(dep) for dep in arg_deps)
                 # Async binds capture Parameters now but evaluate nested functions when run.
                 if hasattr(function, '__bound_function__'):
+                    args = tuple(resolve_value(dep) for dep in arg_deps)
                     kwargs = {key: resolve_value(dep) for key, dep in kw_deps.items() if isinstance(dep, Parameter)}
                 else:
-                    kwargs = {key: resolve(dep) for key, dep in kw_deps.items()}
+                    from .reactive import _resolve_dependency  # reactive imports parameterized
+                    args = tuple(_resolve_dependency(dep) for dep in arg_deps)
+                    kwargs = {key: _resolve_dependency(dep) for key, dep in kw_deps.items()}
                 return function(*args, **kwargs)
             # On methods only explicit Parameters are arguments, not references or names.
         else:
@@ -3528,9 +3526,12 @@ class Parameters:
             ref = refs[pname]
             recursive = self_[pname].nested_refs
             try:
-                if hasattr(ref, '__bound_function__') and any(e.what == 'rx' for e in events):
+                if (
+                    (recursive or isinstance(getattr(ref, '_dinfo', None), _LiveDependencyInfo))
+                    and any(e.what == 'rx' for e in events)
+                ):
                     from .reactive import _check_bind_events  # reactive imports parameterized
-                    _check_bind_events(resolve_ref(ref, flat=False), events)
+                    _check_bind_events(resolve_ref(ref, recursive, flat=False), events)
                 new_val = resolve_value(ref, recursive)
             except Skip:
                 new_val = Undefined

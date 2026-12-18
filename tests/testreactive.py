@@ -8021,13 +8021,27 @@ class TestSkipSiblingArguments:
         assert upper.rx.value == '200'
         assert calls == [10, 200]
 
+    @pytest.mark.parametrize('method', [False, True])
+    def test_copied_function_root_propagates_error(self, method):
+        x = rx(1)
+        root = rx(bind(lambda n: 1 / n, x), error_mode='propagate')
+        out = root.conjugate() if method else root.real
+        assert out.rx.value == 1
+        x.rx.value = 0
+        error = out.rx.value
+        assert isinstance(error, param.ReactiveError)
+        assert isinstance(error.exception, ZeroDivisionError)
+        x.rx.value = 2
+        assert out.rx.value == 0.5
+
+    @pytest.mark.parametrize('lazy', [False, True])
     @pytest.mark.parametrize('use_bind', [False, True])
-    def test_lazy_function_root_reads_fresh_sibling_after_skip(self, use_bind):
+    def test_unread_function_root_reads_fresh_sibling_after_skip(self, use_bind, lazy):
         x, y = rx(1), rx(10)
         positive = (x > 0).rx.distinct()
         assert positive.rx.value is True
         fn = bind(operator.add, positive, y) if use_bind else param.depends(positive, y)(operator.add)
-        out = rx(fn, lazy=True)
+        out = rx(fn, lazy=lazy)
         x.rx.value = 2
         assert out.rx.value == 11
 
@@ -8082,7 +8096,7 @@ class TestSkipSiblingArguments:
         assert direct == []
         assert calls == [(True, 20)]
 
-    @pytest.mark.parametrize('consumer', ['watch', 'depends', 'ref', 'nested', 'unread', 'clone'])
+    @pytest.mark.parametrize('consumer', ['watch', 'depends', 'ref', 'nested', 'unread', 'lazy', 'clone'])
     def test_bound_consumers_ignore_skipped_updates(self, consumer):
         x, y = rx(1), rx(10)
         positive = (x > 0).rx.distinct()
@@ -8107,9 +8121,9 @@ class TestSkipSiblingArguments:
             target = Target(value=bound)
             target.param.watch(lambda e: events.append(e.new), 'value', onlychanged=False)
         else:
-            out = rx(bind(tuple, bound)) if consumer == 'nested' else rx(bound)
+            out = rx(bind(tuple, bound)) if consumer == 'nested' else rx(bound, lazy=consumer == 'lazy')
             out.rx.watch(events.append, onlychanged=False)
-            if consumer != 'unread':
+            if consumer not in ('unread', 'lazy'):
                 assert out.rx.value == (True, 10)
         calls.clear()
         x.rx.value = 2
@@ -8132,7 +8146,8 @@ class TestSkipSiblingArguments:
             bound(c=3)
         assert calls == [(True, 10, 1), (True, 10, 2), (True, 10, 0), (True, 20, 3), (True, 20, 0)]
 
-    async def test_async_bind_ignores_skipped_updates(self):
+    @pytest.mark.parametrize('form', ['bind', 'depends', 'generator'])
+    async def test_async_function_ignores_skipped_updates(self, form):
         x, y = rx(1), rx(10)
         calls = []
 
@@ -8140,7 +8155,15 @@ class TestSkipSiblingArguments:
             calls.append(qty)
             return flags.args[0], qty
 
-        out = rx(bind(show, collect(x > 0), y))
+        def generate(flags, qty):
+            calls.append(qty)
+            yield flags.args[0], qty
+
+        flags = collect(x > 0)
+        if form == 'bind':
+            out = rx(bind(show, flags, y))
+        else:
+            out = rx(param.depends(flags, y)(generate if form == 'generator' else show))
         await async_wait_until(lambda: out.rx.value == (True, 10))
         x.rx.value = 2
         await async_wait_until(lambda: not out.rx.awaiting)
@@ -8148,15 +8171,145 @@ class TestSkipSiblingArguments:
         await async_wait_until(lambda: out.rx.value == (True, 20))
         assert calls == [10, 20]
 
+    @pytest.mark.parametrize('outer', ['bind', 'depends', 'operation'])
     @pytest.mark.parametrize('use_bind', [False, True])
-    def test_single_input_bind_with_changed_sibling(self, use_bind):
+    def test_single_input_bind_with_changed_sibling(self, use_bind, outer):
         x, y = rx(1), rx(10)
-        inner = bind(bool, (x > 0).rx.distinct())
-        out = rx(bind(operator.add, inner, y)) if use_bind else rx(operator.add)(inner, y)
+        positive = (x > 0).rx.distinct()
+        calls, events = [], []
+
+        def show(flag):
+            calls.append(flag)
+            return flag
+
+        inner = bind(show, positive) if use_bind else param.depends(positive)(show)
+        if outer == 'bind':
+            out = rx(bind(operator.add, inner, y))
+        elif outer == 'depends':
+            out = rx(param.depends(y, inner)(operator.add))
+        else:
+            out = rx(operator.add)(inner, y)
         assert out.rx.value == 11
+        out.rx.watch(events.append, onlychanged=False)
         x.rx.value = 2
+        assert calls == [True]
+        assert events == []
         y.rx.value = 20
-        assert out.rx.value == 21
+        assert events == [21]
+        assert calls == [True, True]
+
+    @pytest.mark.parametrize('unread', [False, True])
+    @pytest.mark.parametrize('form', ['add', 'pipe', 'container', 'override', 'source'])
+    def test_skipped_bound_operand_does_not_run(self, form, unread):
+        x = rx(1)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        calls, events = [], []
+
+        def show(flag):
+            calls.append(flag)
+            return flag
+
+        bound = bind(show, positive)
+        if form == 'add':
+            out = rx(1) + bound
+        elif form == 'pipe':
+            out = rx(1).rx.pipe(lambda n, flag: n + flag, flag=bound)
+        elif form == 'container':
+            out = rx(sum)([1, bound])
+        else:
+            out = rx(1) + 1
+            out.rx.overrides[0 if form == 'source' else 1] = bound
+        if not unread:
+            assert out.rx.value == 2
+            calls.clear()
+        out.rx.watch(events.append, onlychanged=False)
+        x.rx.value = 2
+        assert calls == events == []
+        x.rx.value = -1
+        assert calls == [False]
+        assert events == [1]
+
+    @pytest.mark.parametrize('form', ['positional', 'keyword', 'ref', 'nested_ref', 'nested_bind'])
+    def test_watched_function_uses_unchanged_collection(self, form):
+        price, qty = rx(5), rx(1)
+        flags = collect(price > 0)
+        assert flags.rx.value.args == (True,)
+        calls, events = [], []
+
+        def show(flags, qty):
+            calls.append((flags.args[0], qty))
+            return calls[-1]
+
+        if form == 'positional':
+            param.depends(flags, qty, watch=True)(show)
+        elif form == 'keyword':
+            param.depends(flags=flags, qty=qty, watch=True)(show)
+        else:
+            nested = form != 'ref'
+
+            class Target(param.Parameterized):
+                value = param.Parameter(allow_refs=True, nested_refs=nested)
+
+            fn = bind(show, flags, qty) if form == 'nested_bind' else param.depends(flags, qty)(show)
+            target = Target(value=[fn] if nested else fn)
+            target.param.watch(lambda e: events.append(e.new), 'value', onlychanged=False)
+            calls.clear()
+        price.rx.value = 6
+        assert calls == events == []
+        qty.rx.value = 10
+        assert calls == [(True, 10)]
+        if form == 'ref':
+            assert events == [(True, 10)]
+        elif form in ('nested_ref', 'nested_bind'):
+            assert events == [[(True, 10)]]
+
+    @pytest.mark.parametrize('watch', [False, True])
+    def test_bound_watcher_sees_sibling_overrides_after_skip(self, watch):
+        x, y, z = rx(1), rx(10), rx(20)
+        positive, sibling = (x > 0).rx.distinct(), y + 0
+        calls = []
+        assert positive.rx.value is True
+        assert sibling.rx.value == 10
+        if watch:
+            bind(lambda a, b: calls.append((a, b)), positive, sibling, watch=True)
+        else:
+            bind(lambda a, b: (a, b), positive, sibling).rx.watch(calls.append, onlychanged=False)
+        x.rx.value = 2
+        assert calls == []
+        sibling.rx.overrides[0] = 15
+        sibling.rx.overrides[0] = z
+        z.rx.value = 30
+        assert calls == [(True, 15), (True, 20), (True, 30)]
+
+    def test_skipped_attribute_keeps_the_same_fallback_as_a_read(self):
+        x, y = rx(1), rx(10)
+        attr = x.rx.pipe(lambda n: 1 if n == 1 else 'missing').rx.distinct().real
+        out = rx(bind(lambda value, qty: (value, qty), attr, y))
+        assert out.rx.value == (1, 10)
+        x.rx.value = 2
+        assert out.rx.value == ('missing', 10)
+        x.rx.value = 3
+        y.rx.value = 20
+        assert out.rx.value == ('missing', 20)
+
+    def test_function_skip_consumes_parameter_change(self):
+        source, x = _Source(x=10), rx(1)
+        calls = []
+
+        def show(flag, qty):
+            calls.append(qty)
+            if qty == 20:
+                raise Skip
+            return qty
+
+        out = rx(bind(show, (x > 0).rx.distinct(), source.param.x))
+        assert out.rx.value == 10
+        source.x = 20
+        assert out.rx.value == 10
+        x.rx.value = 2
+        assert out.rx.value == 10
+        assert calls == [10, 20]
 
     @pytest.mark.parametrize('use_bind', [False, True])
     def test_collected_attribute_keeps_sibling_live(self, use_bind):

@@ -119,7 +119,7 @@ from .parameterized import (
     get_method_owner, register_reference_transform, resolve_ref, resolve_value,
     transform_reference, _is_async_fn, _is_bare_async_ref, _notify_weak_listeners,
     _register_weak_listener, _warn_bare_async_ref, _ref_epoch, _watch_async_ref_settle_change,
-    Event as _ParameterEvent, watch_ref, _watch_inputs, _eval_function_with_deps,
+    Event as _ParameterEvent, watch_ref, _watch_inputs,
     _watch_ref_change, _WeakInvalidator, _FlatRefs, _Invalidation, _RxWatcher, _param_batch
 )
 from .parameters import Boolean, Event, String
@@ -493,6 +493,10 @@ class InputOverrides(MutableMapping):
         self._relink(value, siblings, '_register_reader')
         refs = resolve_ref(value, recursive=True, flat=False)
         if refs:
+            if operation['fn'] is not _collect_marker and any(
+                not isinstance(leaf, rx) and hasattr(leaf, '_dinfo') for leaf in _iter_leaves(value)
+            ):
+                operation['bound_inputs'] = True
             watchers = operation.setdefault('override_watchers', {})
             watchers[key] = node._watch_override(refs)
 
@@ -2354,11 +2358,25 @@ class reactive_ops:
         bound = hasattr(reactive, '__bound_function__')
         resolve = eval_function_with_deps if bound else resolve_value
         inputs = resolve_ref(reactive, flat=False) if bound else ()
+        unread_operands = (
+            isinstance(reactive, rx) and not reactive._settle_count
+            and reactive._operation and reactive._operation.get('bound_inputs')
+        )
 
         def notify(*events):
             from .parameterized import async_executor
             if inputs:
                 _check_bind_events(inputs, events)
+            elif unread_operands and not reactive._settle_count:
+                # Until the first read there are no operand generations to
+                # compare. Only a source that woke the watcher can be fresh.
+                if not any(e.obj is reactive._override_channel for e in events):
+                    _check_bind_events(list(reactive._bound_operands()), events)
+            elif (
+                isinstance(reactive, rx) and not reactive._settle_count and reactive._bound_counts
+                and reactive._root_inputs_skipped(reactive._bound_counts, watching=True)
+            ):
+                return
             value = resolve(reactive)
             if fn is None or (not process_failures and isinstance(value, ReactiveError)):
                 return
@@ -2369,7 +2387,7 @@ class reactive_ops:
             else:
                 fn(value)
 
-        if isinstance(reactive, rx):
+        if isinstance(reactive, rx) and not unread_operands:
             return [reactive._subscribe(notify, precedence=precedence, queued=queued)]
         return watch_ref(reactive, notify, precedence=precedence, queued=queued)
 
@@ -2691,12 +2709,23 @@ def _check_bind_events(inputs, events):
                 continue
             if any(e.obj is dep for e in events):
                 return
-            sources = dep._params
+            sources = _bind_event_sources(dep)
         else:
             sources = (dep,)
         if any(e.obj is p.owner and e.name == p.name for p in sources for e in events):
             return
     raise Skip
+
+
+def _bind_event_sources(dep):
+    yield from dep._params
+    # Overrides can change after the watcher was registered. Their sources
+    # and trigger channels are deliberately absent from the static params.
+    for node in dep._upstream():
+        if node._override_channel is not None:
+            yield node._override_channel.param.value
+        if node._operation and (overrides := node._operation.get('overrides')):
+            yield from resolve_ref(overrides, recursive=True)
 
 
 def _resolve_dependency(dep):
@@ -3367,17 +3396,19 @@ class rx:
         else:
             self._shared_obj[0] = obj
 
-    def _root_inputs_skipped(self, counts):
-        # On the first lazy read even an untouched sibling can be fresh.
-        inputs = self._fn_inputs if self._lazy and not self._settle_count else counts
-        for dep in inputs:
+    def _root_inputs_skipped(self, counts, *, watching=False):
+        # An explicit first read can use an untouched sibling. A watcher
+        # should only consider inputs that actually woke it.
+        first_read = not watching and not self._settle_count
+        changed = self._bound_param_changed
+        for dep in self._fn_inputs:
             if isinstance(dep, Parameter):
-                return False
-            dep._resolve_as_input()
-            count, skipped = _settle_state(dep)
-            if not skipped or count != counts.get(dep, count):
-                return False
-        return True
+                changed |= first_read
+            elif first_read or dep in counts:
+                dep._resolve_as_input()
+                count, skipped = _settle_state(dep)
+                changed |= not skipped or count != counts.get(dep, count)
+        return not changed
 
     def _eval_root(self):
         if self._shared is not None:
@@ -3386,20 +3417,16 @@ class rx:
             if self._shared._skipped:
                 self._dirty_obj = False
                 raise Skip
-            return self._shared_obj[0]
-        counts = self._bound_counts
-        if counts is not None and not self._bound_param_changed and self._root_inputs_skipped(counts):
-            self._dirty_obj = False
+            return self._shared._current_
+        if self._bound_counts is not None or self._bound_param_changed:
+            # Keep invalidations while an input is pending, but consume them
+            # before calling user code, which can itself skip or raise.
+            skipped = self._root_inputs_skipped(self._bound_counts or {})
             self._bound_counts = None
-            raise Skip
-        # An input may still be settling. Keep the invalidations until the
-        # function has actually consumed them.
-        result = _eval_function_with_deps(self._fn, _resolve_dependency)
-        if counts is not None:
-            self._bound_counts = None
-        if self._bound_param_changed:
-            self._bound_param_changed = False
-        return result
+            self._bound_param_changed = self._dirty_obj = False
+            if skipped:
+                raise Skip
+        return eval_function_with_deps(self._fn)
 
     def _cut_from_root(self) -> bool:
         """Whether a masked source on this node's chain hides the root from it."""
@@ -3780,6 +3807,8 @@ class rx:
                     self._operation_inputs.append((key, arg))
                     continue
                 for dep in _dependency_inputs(arg):
+                    if key is not None and isinstance(dep, rx) and self._operation['fn'] is not _collect_marker:
+                        self._operation['bound_inputs'] = True
                     self._operation_inputs.append((key, dep))
                     connect(dep, key)
         self._refresh_settle_refs()
@@ -3904,6 +3933,8 @@ class rx:
                 return
         if self._root is self and len(self._fn_inputs) > 1:
             self._bound_param_changed = True
+        elif self._operation and self._operation.get('bound_inputs'):
+            self._input_generations = None
         self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
@@ -4266,6 +4297,8 @@ class rx:
         return seeds, list(self._downstream(*seeds))
 
     def _dirty_overrides(self, event, invalidation: _Invalidation):
+        if event is not None:
+            self._input_generations = None
         self._collect_subscribers(invalidation)
         if self._shared is None:
             self._mark_dirty(invalidation.dirty)
@@ -4286,6 +4319,7 @@ class rx:
     def _invalidate_overrides(self, *events):
         """Invalidate this node and its readers, then notify their consumers."""
         invalidation = _Invalidation()
+        self._input_generations = None
         self._dirty_overrides(None, invalidation)
         self._notify_overrides()
         if invalidation.subscribers:
@@ -4501,6 +4535,8 @@ class rx:
                 masked = _source_masked(operation)
                 if masked:
                     operation = t.cast('dict', operation)
+                    if operation.get('bound_inputs'):
+                        self._check_bound_operands()
                     obj = self._resolve_input(operation['overrides'][_source_key(operation)])
                 elif self._prev is None:
                     obj = self._obj
@@ -5036,7 +5072,7 @@ class rx:
             if self._settle_count == self._adopted_settle_count == 0:
                 raise Skip
             if self._method:
-                return getattr(self._current_, self._method)
+                return getattr(self._current_, self._method, self._current_)
         return value
 
     def _resolve_input(self, arg):
@@ -5048,6 +5084,27 @@ class rx:
         if val is Skip or val is Undefined:
             raise Skip
         return val
+
+    def _bound_operands(self):
+        operation = t.cast('dict', self._operation)
+        if not _source_masked(operation):
+            yield self._prev
+        overrides = operation.get('overrides') or {}
+        yield from (dep for key, dep in self._operation_inputs if key not in overrides)
+        if overrides:
+            yield from resolve_ref(overrides, recursive=True, flat=False)
+
+    def _check_bound_operands(self):
+        # Resolving an operand can call user code. Compare its inputs before
+        # making that call, including siblings outside the bound function.
+        counts = {}
+        for dep in self._bound_operands():
+            if isinstance(dep, rx):
+                dep._resolve_as_input()
+                counts[id(dep)] = _settle_state(dep)[0]
+        if counts == self._input_generations:
+            raise Skip
+        self._input_generations = counts
 
     def _track_container(self, target, key, generations, fresh):
         for i, leaf in enumerate(_iter_leaves(target, include_sets=False)):
@@ -5069,7 +5126,13 @@ class rx:
         if operation['fn'] is _collect_marker:
             return self._eval_collect(operation)
         fn, args, kwargs = operation['fn'], operation['args'], operation['kwargs']
-        if generations is not None and _untracked_reference(fn):
+        bound_inputs = operation.get('bound_inputs')
+        if bound_inputs:
+            # A masked source was checked before resolving its override.
+            if generations is not None:
+                self._check_bound_operands()
+            generations = None
+        elif generations is not None and _untracked_reference(fn):
             generations = None
         # Resolving an override in its input's place is what lets it mask an
         # input that failed or never arrived (see .rx.overrides).
@@ -5118,7 +5181,8 @@ class rx:
             resolved_kwargs[k] = val
         if generations and self._nothing_new(generations, fresh):
             raise Skip
-        self._input_generations = generations
+        if not bound_inputs:
+            self._input_generations = generations
         token = _current_node.set(self)
         try:
             if isinstance(fn, str):

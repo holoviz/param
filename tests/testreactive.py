@@ -7943,6 +7943,65 @@ class TestSkipSiblingArguments:
         assert out.rx.value == 92.1
         assert calls == [(42.1, 46.0), (42.1, 50.0)]
 
+    @pytest.mark.parametrize('batched', [False, True])
+    def test_bind_uses_unchanged_collection_when_sibling_changes(self, batched):
+        price, qty = rx(5), rx(1)
+        flags = collect(price > 0)
+        out = rx(bind(lambda flags, qty: (flags.args[0], qty), flags, qty))
+        assert out.rx.value == (True, 1)
+
+        with batch() if batched else contextlib.nullcontext():
+            price.rx.value = 6
+            qty.rx.value = 10
+        assert out.rx.value == (True, 10)
+
+    def test_bound_keyword_uses_held_value_after_skip(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        bound = bind(lambda value, flag: (value, flag), y, flag=positive)
+        assert bound() == (10, True)
+
+        x.rx.value = 2
+        y.rx.value = 20
+        assert bound() == (20, True)
+
+    def test_bind_watch_only_calls_for_changed_sibling(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        calls, direct = [], []
+        positive.rx.watch(direct.append, onlychanged=False)
+        bound = bind(lambda a, b: calls.append((a, b)), positive, y, watch=True)
+        bound()
+        x.rx.value = 2
+        y.rx.value = 20
+        assert direct == []
+        assert calls == [(True, 10), (True, 20)]
+
+    def test_bound_readers_skip_independently(self):
+        x, y = rx(1), rx(10)
+        bound = bind(operator.add, (x > 0).rx.distinct(), y)
+        first, second = rx(bound), rx(bound)
+        events = []
+        first.rx.watch(events.append, onlychanged=False)
+        assert first.rx.value == second.rx.value == 11
+
+        x.rx.value = 2
+        y.rx.value = 20
+        assert second.rx.value == 21
+        assert events == [21]
+
+    def test_nested_skipped_reference_keeps_sibling_live(self):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        out = rx(lambda data: data['pair'])({'pair': [positive, y]})
+        events = []
+        out.rx.watch(events.append, onlychanged=False)
+        assert out.rx.value == [True, 10]
+
+        x.rx.value = 2
+        y.rx.value = 20
+        assert events == [[True, 20]]
+
     def test_plain_skip_sibling_still_updates(self):
         # The same failure mode with no .rx.distinct() involved at all:
         # a kernel raising Skip directly, once its own upstream crosses a

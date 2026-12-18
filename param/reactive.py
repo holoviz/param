@@ -2551,10 +2551,6 @@ def bind(
     >>> example.a = 1  # Triggers automatic evaluation
     1 2
     """
-    args, kwargs = (
-        tuple(transform_reference(arg) for arg in args),
-        {key: transform_reference(arg) for key, arg in kwargs.items()}
-    )
     dependencies = {}
 
     # If the wrapped function has a dependency add it
@@ -2562,34 +2558,53 @@ def bind(
     if isinstance(fn_dep, Parameter) or hasattr(fn_dep, '_dinfo'):
         dependencies['__fn'] = fn_dep
 
-    for i, p in enumerate(args):
-        if isinstance(p, Parameter) or hasattr(p, '_dinfo'):
-            dependencies[f'__arg{i}'] = p
-    for kw, v in kwargs.items():
-        if isinstance(v, Parameter):
-            dependencies[kw] = v
-        elif hasattr(v, '_dinfo'):
-            dependencies[f'__kwarg_{kw}'] = v
+    # Keep rx inputs for value resolution. _depends_impl transforms them
+    # into references for dependency tracking.
+    bound_args = []
+    for i, arg in enumerate(args):
+        if not isinstance(arg, rx):
+            arg = transform_reference(arg)
+        bound_args.append(arg)
+        if isinstance(arg, (Parameter, rx)) or hasattr(arg, '_dinfo'):
+            dependencies[f'__arg{i}'] = arg
+    args = tuple(bound_args)
+    for kw, arg in kwargs.items():
+        if not isinstance(arg, rx):
+            kwargs[kw] = arg = transform_reference(arg)
+        if isinstance(arg, Parameter):
+            dependencies[kw] = arg
+        elif isinstance(arg, rx) or hasattr(arg, '_dinfo'):
+            dependencies[f'__kwarg_{kw}'] = arg
+
+    n_deps = len(dependencies)
+    watched_counts = () if watch else None
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
-        combined_args = []
-        for arg in args:
-            if hasattr(arg, '_dinfo'):
-                arg = eval_function_with_deps(arg)  # type: ignore[arg-type]
-            elif isinstance(arg, Parameter):
-                if arg.owner is not None and arg.name is not None:
-                    arg = getattr(arg.owner, arg.name)
-            combined_args.append(arg)
-        combined_args += list(wargs)
-
-        combined_kwargs = {}
-        for kw, arg in kwargs.items():
-            if hasattr(arg, '_dinfo'):
-                arg = eval_function_with_deps(arg)  # type: ignore[arg-type]
-            elif isinstance(arg, Parameter):
-                if arg.owner is not None and arg.name is not None:
-                    arg = getattr(arg.owner, arg.name)
-            combined_kwargs[kw] = arg
+        nonlocal watched_counts
+        inputs = []
+        combined_args = [_resolve_bound_arg(arg, inputs) for arg in args]
+        combined_args.extend(wargs)
+        combined_kwargs = {kw: _resolve_bound_arg(arg, inputs) for kw, arg in kwargs.items()}
+        if inputs and len(inputs) == n_deps:
+            # Only rx inputs have settle counts. Each rx(bound) reader must
+            # see a sibling change even if another reader got there first.
+            if n_deps == 1:
+                skip = inputs[0]._skipped
+            else:
+                counts = tuple(arg._settle_count for arg in inputs)
+                node = _current_node.get()
+                if node is not None and node._fn is wrapped:
+                    previous, node._bound_counts = node._bound_counts, counts
+                elif watched_counts is not None:
+                    previous, watched_counts = watched_counts, counts
+                else:
+                    previous = None
+                if previous:
+                    skip = counts == previous and any(arg._skipped for arg in inputs)
+                else:
+                    skip = all(arg._skipped for arg in inputs)
+            if skip:
+                raise Skip
         for kw, arg in wkwargs.items():
             if asynchronous:
                 if kw.startswith('__arg'):
@@ -2678,6 +2693,18 @@ def bind(
     for name, accessor in _display_accessors.items():
         setattr(wrapped, name, t.cast('Callable', accessor)(wrapped))
     return wrapped
+
+
+def _resolve_bound_arg(arg, inputs):
+    if isinstance(arg, rx):
+        inputs.append(arg)
+        return arg._resolve_as_input()
+    if hasattr(arg, '_dinfo'):
+        return eval_function_with_deps(arg)
+    if isinstance(arg, Parameter) and arg.owner is not None and arg.name is not None:
+        return getattr(arg.owner, arg.name)
+    return arg
+
 
 def _bind_trigger(fn, inputs):
     # These inputs only wake the callback. Reading their values here would
@@ -3068,6 +3095,7 @@ class rx:
     _params_cache: list[Parameter] | None = None
 
     _adopted_settle_count: int = 0
+    _bound_counts: tuple[int, ...] | None = None
 
     _ref_binding: Callable[..., t.Any] | None = None
 
@@ -4930,36 +4958,40 @@ class rx:
             'expression value.'
         )
 
-    def _resolve_input(self, arg):
-        """
-        Resolve one input of an operation, or the override standing in for it.
+    def _resolve_as_input(self):
+        """Return a settled input's held value even if its last update was skipped.
 
-        Raises ``Skip`` for an input that is settling or has never produced
-        a value, and returns a ``ReactiveError`` for the caller to propagate
-        or hand on.
-
-        A bare ``rx`` argument that is skipped but has settled before
-        resolves to its current value rather than raising: the general
-        ``resolve_value``/``_rx_transform`` path raises ``Skip`` for an
-        unchanged reference, correct for a direct watcher but wrong here,
-        where a sibling argument may have genuinely changed. Nested ``rx``
-        references inside a container argument are not covered yet.
+        A sibling may have changed. Leave it to the caller to decide whether
+        to skip the whole operation, but never pass on an in-flight value.
         """
-        if isinstance(arg, rx):
-            if arg._settling or _upstream_awaiting(arg):
-                raise Skip
-            value = arg.rx.value
-            if value is Skip or value is Undefined or arg._settling or _upstream_awaiting(arg):
-                raise Skip
-            if arg._skipped and arg._settle_count == 0:
-                raise Skip
-            return value
-        if any(ref._settling or _upstream_awaiting(ref) for ref in _iter_rx(arg)):
+        if self._settling or _upstream_awaiting(self):
             raise Skip
-        val = _resolve_operand(arg)
+        value = self.rx.value
+        if value is Skip or value is Undefined or self._settling or _upstream_awaiting(self):
+            raise Skip
+        if self._skipped and self._settle_count == 0:
+            raise Skip
+        return value
+
+    def _resolve_input(self, arg):
+        val = _resolve_operand(arg, as_input=True)
         if val is Skip or val is Undefined:
             raise Skip
         return val
+
+    def _track_argument(self, target, key, generations, fresh):
+        if isinstance(target, rx):
+            count, skipped = _settle_state(target)
+            generations[key] = count
+            fresh = fresh or not skipped
+        elif isinstance(target, (list, tuple, dict, slice)):
+            for i, leaf in enumerate(_iter_leaves(target)):
+                generations, fresh = self._track_argument(leaf, (key, i), generations, fresh)
+                if generations is None:
+                    break
+        elif _untracked_reference(target):
+            return None, fresh
+        return generations, fresh
 
     def _nothing_new(self, generations, fresh):
         """Avoid publishing an all-skipped first evaluation."""
@@ -4989,12 +5021,8 @@ class rx:
             if generations is not None:
                 if overridden:
                     generations = None
-                elif isinstance(target, rx):
-                    count, skipped = _settle_state(target)
-                    generations[i] = count
-                    fresh = fresh or not skipped
-                elif _untracked_reference(target):
-                    generations = None
+                else:
+                    generations, fresh = self._track_argument(target, i, generations, fresh)
             resolved_args.append(val)
         resolved_kwargs = {}
         for k, arg in kwargs.items():
@@ -5007,12 +5035,8 @@ class rx:
             if generations is not None:
                 if overridden:
                     generations = None
-                elif isinstance(target, rx):
-                    count, skipped = _settle_state(target)
-                    generations[k] = count
-                    fresh = fresh or not skipped
-                elif _untracked_reference(target):
-                    generations = None
+                else:
+                    generations, fresh = self._track_argument(target, k, generations, fresh)
             resolved_kwargs[k] = val
         if generations and self._nothing_new(generations, fresh):
             raise Skip
@@ -5155,20 +5179,22 @@ def _held_as_value(fn: t.Any) -> bool:
     )
 
 
-def _resolve_operand(value: t.Any) -> t.Any:
+def _resolve_operand(value: t.Any, as_input: bool = False) -> t.Any:
     """
     ``resolve_value`` for rx inputs, keeping functions that require
     arguments as values instead of calling them.
     """
+    if as_input and isinstance(value, rx):
+        return value._resolve_as_input()
     if isinstance(value, (list, tuple)):
-        return type(value)(_resolve_operand(v) for v in value)
+        return type(value)(_resolve_operand(v, as_input) for v in value)
     elif isinstance(value, dict):
-        return type(value)((_resolve_operand(k), _resolve_operand(v)) for k, v in value.items())
+        return type(value)((_resolve_operand(k, as_input), _resolve_operand(v, as_input)) for k, v in value.items())
     elif isinstance(value, slice):
         return slice(
-            _resolve_operand(value.start),
-            _resolve_operand(value.stop),
-            _resolve_operand(value.step)
+            _resolve_operand(value.start, as_input),
+            _resolve_operand(value.stop, as_input),
+            _resolve_operand(value.step, as_input)
         )
     if _held_as_value(transform_reference(value)):
         return value

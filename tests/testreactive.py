@@ -8020,17 +8020,23 @@ class TestSkipSiblingArguments:
 
     def test_bound_branch_watcher_receives_new_value(self):
         price, qty = rx(5), rx(1)
-        out = rx(bind(lambda flags, qty: qty if flags.args[0] else 0, collect(price > 0), qty))
+        bound = bind(lambda flags, qty: qty if flags.args[0] else 0, collect(price > 0), qty)
+        out = rx(bound)
         branch = out + 1
-        values, derived = [], []
+        nested = collect(bound, qty)
+        values, derived, attributes = [], [], []
         out.rx.watch(values.append)
         branch.rx.watch(derived.append)
+        out.real.rx.watch(attributes.append, onlychanged=False)
         assert branch.rx.value == 2
+        assert nested.rx.value.args == (1, 1)
         price.rx.value = 6
-        assert values == derived == []
+        assert values == derived == attributes == []
         qty.rx.value = 10
-        assert values == [10]
+        assert values == attributes == [10]
         assert derived == [11]
+        # A bind inside collect still skips independently of the other slot.
+        assert nested.rx.value.args == (1, 10)
 
     @pytest.mark.parametrize('copies', [1, 2])
     def test_bound_copy_keeps_adopted_generation_on_skip(self, copies):
@@ -8100,6 +8106,70 @@ class TestSkipSiblingArguments:
         y.rx.value = 20
         assert out.rx.value == 21
         assert calls == [1, -1]
+
+    @pytest.mark.parametrize('parameter', [False, True])
+    def test_unread_bound_watch_uses_settled_input(self, parameter):
+        price, source = rx(5), _Source()
+        flags = collect(price > 0)
+        assert flags.rx.value.args == (True,)
+        qty = source.param.x if parameter else rx(source.param.x)
+        out = rx(bind(lambda flags, qty: qty if flags.args[0] else 0, flags, qty))
+        events = []
+        out.rx.watch(events.append)
+        price.rx.value = 6
+        source.x = 10
+        assert events == [1, 10]
+        assert out.rx.value == 10
+
+    def test_unread_bound_watch_waits_if_all_inputs_skip(self):
+        x = rx(1)
+        positive, small = (x > 0).rx.distinct(), (x < 5).rx.distinct()
+        assert positive.rx.value is small.rx.value is True
+        out = rx(bind(operator.add, positive, small))
+        events = []
+        out.rx.watch(events.append)
+        x.rx.value = 2
+        assert events == []
+        x.rx.value = 10
+        assert events == [1]
+
+    @pytest.mark.parametrize('failure', [Skip, ZeroDivisionError])
+    def test_bound_input_recovers_after_initial_failure_and_sibling_skip(self, failure):
+        x, y = rx(1), rx(0)
+
+        def reciprocal(n):
+            if not n:
+                raise failure
+            return 1 / n
+
+        out = rx(bind(operator.add, (x > 0).rx.distinct(), y.rx.pipe(reciprocal)), error_mode='propagate')
+        if failure is Skip:
+            assert out.rx.value is None
+        else:
+            assert isinstance(out.rx.value.exception, ZeroDivisionError)
+        x.rx.value = 2
+        y.rx.value = 2
+        assert out.rx.value == 1.5
+
+    async def test_bound_async_input_settles_after_sibling_skip(self):
+        gate = asyncio.Event()
+
+        async def fetch_qty(n):
+            await gate.wait()
+            return n * 10
+
+        price, request = rx(5), rx(1)
+        qty = request.rx.pipe(fetch_qty)
+        out = rx(bind(lambda flags, qty: qty if flags.args[0] else 0, collect(price > 0), qty))
+        events = []
+        out.rx.watch(events.append)
+        assert out.rx.value is None
+        price.rx.value = 6
+        assert events == []
+        gate.set()
+        await async_wait_until(lambda: not qty.rx.awaiting)
+        assert events == [10]
+        assert out.rx.value == 10
 
     @pytest.mark.parametrize('process_failures', [False, True])
     def test_unread_bound_watch_propagates_upstream_error(self, process_failures):

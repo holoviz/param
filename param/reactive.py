@@ -2573,16 +2573,13 @@ def bind(
 
     # Only an rx rooted at this bind has a per-reader history. Other consumers
     # (including direct watchers) must still see Skip from the reference.
-    track_inputs = len(dependencies) > 1 and '__fn' not in dependencies and all(
-        isinstance(dep, Parameter) or isinstance(getattr(dep._dinfo, 'refs', None), _RxRefs)
-        for dep in dependencies.values()
-    )
+    rx_inputs = _bound_rx_inputs(dependencies) if len(dependencies) > 1 else ()
 
     def combine_arguments(wargs, wkwargs, asynchronous=False):
-        node = _current_node.get() if track_inputs else None
+        node = _current_node.get() if rx_inputs else None
         if node is not None and (node._fn is not wrapped or node._root is not node):
             node = None
-        resolve = node._resolve_bound_input if node is not None else eval_function_with_deps
+        resolve = _resolve_bound_input if node is not None else eval_function_with_deps
         combined_args = []
         for arg in args:
             if hasattr(arg, '_dinfo'):
@@ -2603,9 +2600,12 @@ def bind(
             combined_kwargs[kw] = arg
         if node is not None:
             # Consume changes before calling user code, even if it raises Skip.
-            inputs = [dep for dep in node._fn_inputs if isinstance(dep, rx)]
-            counts = [_settle_state(dep)[0] for dep in inputs]
-            if counts == node._bound_counts and any(dep._skipped for dep in inputs):
+            counts = [_settle_state(dep)[0] for dep in rx_inputs]
+            if node._bound_counts is None:
+                # Like _nothing_new, wait only if every input skipped on the first read.
+                if len(rx_inputs) == len(node._fn_inputs) and all(dep._skipped for dep in rx_inputs):
+                    raise Skip
+            elif counts == node._bound_counts and any(dep._skipped for dep in rx_inputs):
                 raise Skip
             node._bound_counts = counts
         for kw, arg in wkwargs.items():
@@ -4952,22 +4952,6 @@ class rx:
             'expression value.'
         )
 
-    def _resolve_bound_input(self, arg):
-        """Use a skipped rx argument's held value while checking its siblings."""
-        try:
-            return eval_function_with_deps(arg)
-        except Skip:
-            dep = arg._dinfo.refs.raw['__node']
-            if (
-                self._bound_counts is None or not dep._skipped
-                or not (dep._settle_count or dep._adopted_settle_count)
-                or dep._settling or _upstream_awaiting(dep) or dep._current_ is Undefined
-            ):
-                raise
-            # A skip returns the held object before _resolve applies the accessor.
-            value = dep._current_
-            return getattr(value, dep._method, value) if dep._method else value
-
     def _resolve_input(self, arg):
         """
         Resolve one input of an operation, or the override standing in for it.
@@ -5301,6 +5285,37 @@ class _RxRefs(_FlatRefs):
 
     def _flatten(self):
         return {f'__arg{i}': p for i, p in enumerate(self.parameters())}, False
+
+
+def _bound_rx_inputs(dependencies):
+    """Track sibling changes only for binds of plain parameters and rx inputs."""
+    if '__fn' in dependencies:
+        return ()
+    inputs = []
+    for dep in dependencies.values():
+        if isinstance(dep, Parameter):
+            continue
+        refs = getattr(dep._dinfo, 'refs', None)
+        if not isinstance(refs, _RxRefs):
+            return ()
+        inputs.append(refs.raw['__node'])
+    return tuple(inputs)
+
+
+def _resolve_bound_input(arg):
+    """Use a skipped rx argument's held value while checking its siblings."""
+    try:
+        return eval_function_with_deps(arg)
+    except Skip:
+        dep = arg._dinfo.refs.raw['__node']
+        if (
+            not dep._skipped or not (dep._settle_count or dep._adopted_settle_count)
+            or dep._settling or _upstream_awaiting(dep) or dep._current_ is Undefined
+        ):
+            raise
+        # A skip returns the held object before _resolve applies the accessor.
+        value = dep._current_
+        return getattr(value, dep._method, value) if dep._method else value
 
 
 def _rx_transform(obj):

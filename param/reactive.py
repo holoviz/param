@@ -2571,11 +2571,19 @@ def bind(
         elif hasattr(v, '_dinfo'):
             dependencies[f'__kwarg_{kw}'] = v
 
+    # Only an rx rooted at this bind has a per-reader history. Other consumers
+    # (including direct watchers) must still see Skip from the reference.
+    rx_inputs = _bound_rx_inputs(dependencies) if len(dependencies) > 1 else ()
+
     def combine_arguments(wargs, wkwargs, asynchronous=False):
+        node = _current_node.get() if rx_inputs else None
+        if node is not None and (node._fn is not wrapped or node._root is not node):
+            node = None
+        resolve = _resolve_bound_input if node is not None else eval_function_with_deps
         combined_args = []
         for arg in args:
             if hasattr(arg, '_dinfo'):
-                arg = eval_function_with_deps(arg)  # type: ignore[arg-type]
+                arg = resolve(arg)  # type: ignore[arg-type]
             elif isinstance(arg, Parameter):
                 if arg.owner is not None and arg.name is not None:
                     arg = getattr(arg.owner, arg.name)
@@ -2585,11 +2593,21 @@ def bind(
         combined_kwargs = {}
         for kw, arg in kwargs.items():
             if hasattr(arg, '_dinfo'):
-                arg = eval_function_with_deps(arg)  # type: ignore[arg-type]
+                arg = resolve(arg)  # type: ignore[arg-type]
             elif isinstance(arg, Parameter):
                 if arg.owner is not None and arg.name is not None:
                     arg = getattr(arg.owner, arg.name)
             combined_kwargs[kw] = arg
+        if node is not None:
+            # Consume changes before calling user code, even if it raises Skip.
+            counts = [_settle_state(dep)[0] for dep in rx_inputs]
+            if node._bound_counts is None:
+                # Like _nothing_new, wait only if every input skipped on the first read.
+                if len(rx_inputs) == len(node._fn_inputs) and all(dep._skipped for dep in rx_inputs):
+                    raise Skip
+            elif counts == node._bound_counts and any(dep._skipped for dep in rx_inputs):
+                raise Skip
+            node._bound_counts = counts
         for kw, arg in wkwargs.items():
             if asynchronous:
                 if kw.startswith('__arg'):
@@ -3068,6 +3086,7 @@ class rx:
     _params_cache: list[Parameter] | None = None
 
     _adopted_settle_count: int = 0
+    _bound_counts: list[int] | None = None
 
     _ref_binding: Callable[..., t.Any] | None = None
 
@@ -3303,6 +3322,7 @@ class rx:
             try:
                 self._obj = eval_function_with_deps(self._fn)
             finally:
+                self._dirty_obj = False
                 _current_node.reset(token)
         elif self._shared_obj[0] is _UNEVALUATED or self._root._dirty_obj:
             root = self._root
@@ -3310,8 +3330,9 @@ class rx:
             try:
                 root._shared_obj[0] = eval_function_with_deps(root._fn)
             finally:
+                # A skip or propagated error also consumes the invalidation.
+                t.cast('t.Any', root)._dirty_obj = False
                 _current_node.reset(token)
-            t.cast('t.Any', root)._dirty_obj = False
         shared_obj = self._shared_obj
         if shared_obj is None:
             raise RuntimeError("Reactive shared object could not be initialized.")
@@ -3815,6 +3836,9 @@ class rx:
             )
             if not any(p.owner is event.obj and p.name == event.name for p in _expand_inputs(inputs)):
                 return
+        if self._bound_counts:
+            # A direct Parameter changed, independently of the rx inputs.
+            self._bound_counts = []
         self._mark_dirty(invalidation.dirty)
 
     def _mark_dirty(self, invalidated, *seeds, settled=False, redefined=False):
@@ -3830,7 +3854,7 @@ class rx:
                 current.rx_values.setdefault(node, node._current_)
             if redefined and not node._dirty and node._error_state is None:
                 node._redefined = True
-            if node._prev is None and node._operation is None:
+            if node._prev is None and node._operation is None and node._shared is None:
                 node._dirty_obj = True
             node._dirty = True
             node._error_state = None
@@ -4410,9 +4434,19 @@ class rx:
             try:
                 operation = self._operation
                 masked = _source_masked(operation)
+                shared = self._shared
+                mirror = shared if shared is not None and self._method is shared._method is None else None
                 if masked:
                     operation = t.cast('dict', operation)
                     obj = self._resolve_input(operation['overrides'][_source_key(operation)])
+                elif self._prev is None and operation is None and shared is not None:
+                    # Only the original root tracks bound inputs. A collect
+                    # accessor evaluates the operation below, so resolving its
+                    # source here too would run the inputs twice.
+                    shared._resolve()
+                    obj = shared._current_
+                    if shared._skipped and mirror is None:
+                        raise Skip
                 elif self._prev is None:
                     obj = self._obj
                 else:
@@ -4421,11 +4455,7 @@ class rx:
                     isinstance(obj, ReactiveError)
                     and not (operation or {}).get('process_failures')
                     # Must adopt the shared settle count, or downstream skips the error
-                    and not (
-                        self._shared is not None and
-                        self._method is None and
-                        self._shared._method is None
-                    )
+                    and mirror is None
                 ):
                     self._current_ = obj
                     self._skipped = False
@@ -4441,18 +4471,10 @@ class rx:
                     and _settle_state(self._prev)[1] and _settle_state(self._prev)[0] == 0
                 ):
                     raise Skip
-                elif (
-                    self._shared is not None and
-                    self._method is None and
-                    self._shared._method is None
-                ):
-                    # If this rx is cloned from an shared input then we make use
-                    # of the shared.rx.value to ensure branching pipelines do
-                    # not have to recompute the inputs multiple times.
-                    shared = self._shared
-                    value = shared.rx.value # triggers async resolve
+                elif mirror is not None:
+                    value = obj if self._prev is None and operation is None else mirror.rx.value
                     if self._is_async and (
-                        shared._awaiting or shared._current_task is not None
+                        mirror._awaiting or mirror._current_task is not None
                     ):
                         # The shared node is still processing, resolve when finished
                         self._lazy_resolve()
@@ -4461,8 +4483,8 @@ class rx:
                     # resolve to a value, so it must mirror the shared node's
                     # skip state rather than be marked skipped by the handler.
                     self._current_ = value
-                    self._skipped = shared._skipped
-                    self._settle_count = self._adopted_settle_count = shared._settle_count
+                    self._skipped = mirror._skipped
+                    self._settle_count = self._adopted_settle_count = mirror._settle_count
                     if self._is_async:
                         # The value was adopted without scheduling a task, so
                         # claim a generation for it. This supersedes a task an
@@ -4624,7 +4646,7 @@ class rx:
             siblings.append(weakref.ref(new, siblings.remove))
         if copy:
             # The copy holds the value the source had settled to just now.
-            new._adopted_settle_count = self._settle_count
+            new._adopted_settle_count = self._settle_count or self._adopted_settle_count
         return new
 
     def __dir__(self):
@@ -5263,6 +5285,37 @@ class _RxRefs(_FlatRefs):
 
     def _flatten(self):
         return {f'__arg{i}': p for i, p in enumerate(self.parameters())}, False
+
+
+def _bound_rx_inputs(dependencies):
+    """Track sibling changes only for binds of plain parameters and rx inputs."""
+    if '__fn' in dependencies:
+        return ()
+    inputs = []
+    for dep in dependencies.values():
+        if isinstance(dep, Parameter):
+            continue
+        refs = getattr(dep._dinfo, 'refs', None)
+        if not isinstance(refs, _RxRefs):
+            return ()
+        inputs.append(refs.raw['__node'])
+    return tuple(inputs)
+
+
+def _resolve_bound_input(arg):
+    """Use a skipped rx argument's held value while checking its siblings."""
+    try:
+        return eval_function_with_deps(arg)
+    except Skip:
+        dep = arg._dinfo.refs.raw['__node']
+        if (
+            not dep._skipped or not (dep._settle_count or dep._adopted_settle_count)
+            or dep._settling or _upstream_awaiting(dep) or dep._current_ is Undefined
+        ):
+            raise
+        # A skip returns the held object before _resolve applies the accessor.
+        value = dep._current_
+        return getattr(value, dep._method, value) if dep._method else value
 
 
 def _rx_transform(obj):

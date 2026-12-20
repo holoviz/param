@@ -953,7 +953,12 @@ class Number(Dynamic[_T]):
             if self.bounds is None:
                 return val
             vmin, vmax = self.bounds
-            incmin, incmax = self.inclusive_bounds
+            # Dates have no universal step. Keep strict comparisons so an
+            # equal input retains its original type and precision.
+            if isinstance(self, (Date, CalendarDate)):
+                incmin = incmax = True
+            else:
+                incmin, incmax = self.inclusive_bounds
             if vmin is not None:
                 if not incmin and val <= vmin:
                     return self._inside_bound(vmin, 1)
@@ -994,7 +999,7 @@ class Number(Dynamic[_T]):
         if 'numpy' in sys.modules:
             import numpy as np
             if isinstance(bound, np.floating):
-                with np.errstate(under='ignore'):
+                with np.errstate(under='ignore', over='ignore'):
                     return np.nextafter(bound, type(bound)(direction * math.inf))
         # Adjacent Python floats can have exact integers between them.
         if isinstance(bound, float) and bound.is_integer() and abs(bound) >= 2**53:
@@ -1265,10 +1270,6 @@ class Date(Number[_T]):
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **kwargs
         )
-
-    def _inside_bound(self, bound: t.Any, direction: int) -> t.Any:
-        # Preserve date cropping at the endpoint regardless of datetime precision.
-        return bound
 
     def _validate_value(self, value: t.Any, allow_None: bool) -> None:
         """

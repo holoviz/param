@@ -28,6 +28,15 @@ def test_crop_exclusive_numpy_datetime_bounds(unit):
             assert result == bound
 
 
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+def test_crop_equal_date_preserves_numpy_precision():
+    bounds = (np.datetime64("2025-01-01"), np.datetime64("2025-01-03"))
+    date = param.Date(bounds=bounds, inclusive_bounds=(False, False))
+    for bound in bounds:
+        value = bound.astype("datetime64[ns]")
+        assert date.crop_to_bounds(value) is value
+
+
 class TestDateParameters(unittest.TestCase):
 
     def _check_defaults(self, p):

@@ -37,6 +37,18 @@ def test_crop_equal_date_preserves_numpy_precision():
         assert date.crop_to_bounds(value) is value
 
 
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+@pytest.mark.parametrize("unit", ["s", "us"])
+def test_crop_exclusive_datetime_bounds_with_numpy_dates(unit):
+    lower, upper = dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 3)
+    date = param.Date(bounds=(lower, upper), inclusive_bounds=(False, False))
+    assert date.crop_to_bounds(np.datetime64("2024-12-31T00:00:00", unit)) is lower
+    assert date.crop_to_bounds(np.datetime64("2025-01-04T00:00:00", unit)) is upper
+    for bound in (lower, upper):
+        value = np.datetime64(bound, unit)
+        assert date.crop_to_bounds(value) is value
+
+
 class TestDateParameters(unittest.TestCase):
 
     def _check_defaults(self, p):

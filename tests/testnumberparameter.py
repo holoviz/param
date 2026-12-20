@@ -85,6 +85,16 @@ def test_crop_exclusive_numpy_max_overflow():
         assert np.geterr()['over'] == 'raise'
 
 
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+@pytest.mark.filterwarnings("error")
+def test_crop_exclusive_numpy_min_overflow_without_warning():
+    upper = np.finfo(np.float32).min
+    number = param.Number(default=None, bounds=(None, upper), inclusive_bounds=(True, False))
+    result = number.crop_to_bounds(0)
+    assert isinstance(result, np.float32)
+    assert result == -np.inf
+
+
 class TestNumberParameters(unittest.TestCase):
 
     def setUp(self):

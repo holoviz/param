@@ -18,7 +18,7 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 
 - Subscribe `rx` expressions only to their direct inputs and avoid repeated work when resolving long chains or branches that share inputs ([#1280](https://github.com/holoviz/param/pull/1280), [#1297](https://github.com/holoviz/param/pull/1297), [#1295](https://github.com/holoviz/param/pull/1295))
 - Register watchers on a single parameter in linear time ([#1304](https://github.com/holoviz/param/pull/1304))
-- Speed up `Parameter` construction and attribute reads by using Python slots directly ([#1287](https://github.com/holoviz/param/pull/1287))
+- Speed up `Parameter` construction and attribute reads by using Python slots directly, including for the numeric constraints of `Number`, `Integer` and `Range` ([#1287](https://github.com/holoviz/param/pull/1287), [#1312](https://github.com/holoviz/param/pull/1312), [#1313](https://github.com/holoviz/param/pull/1313))
 - Reuse normalized paths on repeated reads of `Path`, `Filename` and `Foldername` while still checking the filesystem ([#890](https://github.com/holoviz/param/pull/890))
 
 ### 🐛 Bug Fixes
@@ -35,7 +35,8 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 - Keep concurrent watcher registrations and reference changes from dropping subscriptions ([#1268](https://github.com/holoviz/param/pull/1268))
 - Prevent concurrent changes to class defaults from skipping a `default_factory`, and give threads looking up `obj.param.x` the same `Parameter` instance ([#1267](https://github.com/holoviz/param/pull/1267))
 - Keep subclasses with the same name selectable in `ClassSelector.get_range()` by qualifying duplicate names ([#1275](https://github.com/holoviz/param/pull/1275))
-- Let `Selector` and `ListSelector` match choices by identity when equality has no single truth value, and avoid broadcasting large NumPy arrays during membership checks ([#1296](https://github.com/holoviz/param/pull/1296), [#1301](https://github.com/holoviz/param/pull/1301), [#1305](https://github.com/holoviz/param/pull/1305))
+- Let `Selector` and `ListSelector` match choices by identity when equality has no single truth value, and avoid broadcasting large NumPy arrays during membership checks ([#1296](https://github.com/holoviz/param/pull/1296), [#1301](https://github.com/holoviz/param/pull/1301), [#1305](https://github.com/holoviz/param/pull/1305), [#1310](https://github.com/holoviz/param/pull/1310))
+- Let `rx(bind(...))` pick up a new value from one input when another input's `Skip` (for example from `param.collect`) left it unchanged ([#1314](https://github.com/holoviz/param/pull/1314))
 - Include the missing accessor's name in the `KeyError` from `unregister_display_accessor()` ([#1278](https://github.com/holoviz/param/pull/1278))
 
 ### 🔧 Compatibility
@@ -56,6 +57,7 @@ Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe8
 - Run CI with `pixi.lock` and use Renovate to update locked dependencies, GitHub Actions and pre-commit hooks ([#1257](https://github.com/holoviz/param/pull/1257), [#1259](https://github.com/holoviz/param/pull/1259), [#1262](https://github.com/holoviz/param/pull/1262), [#1264](https://github.com/holoviz/param/pull/1264), [#1274](https://github.com/holoviz/param/pull/1274), [#1284](https://github.com/holoviz/param/pull/1284))
 - Relax the version pin on `ty` and update type annotations ([#1265](https://github.com/holoviz/param/pull/1265))
 - Ignore the PyTables warning about pickled metadata in the HDF5 deserialization test ([#1290](https://github.com/holoviz/param/pull/1290))
+- Give mypy's assertion checks their own cache so parallel type-check jobs don't collide ([#1311](https://github.com/holoviz/param/pull/1311))
 
 ## Version 2.5.0
 

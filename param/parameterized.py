@@ -3131,7 +3131,7 @@ class Parameters:
         """
         self_.cls = cls
         self_.self = self
-        self_._depends: dict[str, list[t.Any]] = {"watch": []}
+        self_._depends: dict[str, list[t.Any]] = {"watch": [], "on_init": []}
 
     # Keep the raw thread-local flags separate from the transaction queue.
 
@@ -3720,8 +3720,7 @@ class Parameters:
         if obj is None:
             return
         class_param = self_.cls.param
-        init_methods = []
-        for method, queued, on_init, constant, dynamic in class_param._depends['watch']:
+        for method, queued, _, constant, dynamic in class_param._depends['watch']:
             if not (init or dynamic):
                 continue
             # On initialization set up constant watchers; otherwise
@@ -3737,9 +3736,6 @@ class Parameters:
                     constant_grouped[(id(dep.inst), id(dep.cls), dep.what)].append((None, dep))
                 for group in constant_grouped.values():
                     self_._watch_group(obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group))
-                m = getattr(self_.self, method)
-                if on_init and m not in init_methods:
-                    init_methods.append(m)
             elif not dynamic:
                 continue
 
@@ -3763,11 +3759,14 @@ class Parameters:
                         obj, method, queued, t.cast("list[tuple[Parameter | None, PInfo]]", group), attribute
                     )
                     obj._param__private.dynamic_watchers[method].append(watcher)
-        for m in init_methods:
-            if iscoroutinefunction(m):
-                async_executor(m)
-            else:
-                m()
+
+        if init and (names := class_param._depends['on_init']):
+            # Two names can refer to the same bound method.
+            for callback in dict.fromkeys(getattr(obj, name) for name in names):
+                if iscoroutinefunction(callback):
+                    async_executor(partial(eval_function_with_deps, callback))
+                else:
+                    eval_function_with_deps(callback)
 
     def _resolve_dynamic_deps(
         self, obj: Parameterized, dynamic_dep: Parameter, param_dep: PInfo, attribute: str | None = None
@@ -5825,6 +5824,7 @@ class ParameterizedMetaclass(type):
 
         # Resolve dependencies of current class
         _watch = []
+        _on_init: list[str] = []
         for dname, method, dinfo in dependers:
             watch = dinfo.get('watch', False)
             on_init = dinfo.get('on_init', False)
@@ -5838,9 +5838,12 @@ class ParameterizedMetaclass(type):
                         watcher.remove()
                     method._watchers = []
                 _watch.append((dname, watch == 'queued', on_init, deps, dynamic_deps))
+            if on_init:
+                _on_init.append(dname)
 
         # Resolve dependencies in class hierarchy
         _inherited: list[t.Any] = []
+        _inherited_on_init: list[str] = []
         for cls in classlist(mcs)[:-1][::-1]:
             if not issubclass(mcs, cls) or not hasattr(cls, 'param'):
                 continue
@@ -5850,8 +5853,17 @@ class ParameterizedMetaclass(type):
                 if (not any(dep[0] == w[0] for w in _watch+_inherited)
                     and dinfo.get('watch')):
                     _inherited.append(dep)
+            for dname in cls.param._depends['on_init']:
+                if dname in _on_init or dname in _inherited_on_init:
+                    continue
+                method = getattr(mcs, dname, None)
+                if getattr(method, '_dinfo', {}).get('on_init'):
+                    _inherited_on_init.append(dname)
 
-        param_ns._depends = {'watch': _inherited+_watch}
+        param_ns._depends = {
+            'watch': _inherited + _watch,
+            'on_init': _inherited_on_init + _on_init,
+        }
 
         if docstring_signature:
             mcs.__class_docstring()
@@ -7049,12 +7061,12 @@ class Parameterized(metaclass=ParameterizedMetaclass):
                     setattr(self, pname, default_val)
 
         param_ns._setup_refs(deps, self._param__private.ref_watchers)
-        param_ns._update_deps(init=True)
         self._param__private.refs = refs
         if refs:
             _bump_ref_epoch()
         for pname in scheduled:
             _notify_async_ref_settle_change(self, pname)
+        param_ns._update_deps(init=True)
 
     # 'Special' methods
 

@@ -15,6 +15,40 @@ except ModuleNotFoundError:
 from .utils import check_defaults
 
 
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+@pytest.mark.parametrize("unit", ["D", "ns"])
+def test_crop_exclusive_numpy_datetime_bounds(unit):
+    lower = np.datetime64("2025-01-01", unit)
+    upper = np.datetime64("2025-01-03", unit)
+    date = param.Date(bounds=(lower, upper), inclusive_bounds=(False, False))
+    for bound, delta in [(lower, -1), (upper, 1)]:
+        for value in (bound, bound + np.timedelta64(delta, unit)):
+            result = date.crop_to_bounds(value)
+            assert isinstance(result, np.datetime64)
+            assert result == bound
+
+
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+def test_crop_equal_date_preserves_numpy_precision():
+    bounds = (np.datetime64("2025-01-01"), np.datetime64("2025-01-03"))
+    date = param.Date(bounds=bounds, inclusive_bounds=(False, False))
+    for bound in bounds:
+        value = bound.astype("datetime64[ns]")
+        assert date.crop_to_bounds(value) is value
+
+
+@pytest.mark.skipif(np is None, reason='NumPy is not available')
+@pytest.mark.parametrize("unit", ["s", "us"])
+def test_crop_exclusive_datetime_bounds_with_numpy_dates(unit):
+    lower, upper = dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 3)
+    date = param.Date(bounds=(lower, upper), inclusive_bounds=(False, False))
+    assert date.crop_to_bounds(np.datetime64("2024-12-31T00:00:00", unit)) is lower
+    assert date.crop_to_bounds(np.datetime64("2025-01-04T00:00:00", unit)) is upper
+    for bound in (lower, upper):
+        value = np.datetime64(bound, unit)
+        assert date.crop_to_bounds(value) is value
+
+
 class TestDateParameters(unittest.TestCase):
 
     def _check_defaults(self, p):

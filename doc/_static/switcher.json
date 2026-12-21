@@ -1,9 +1,14 @@
 [
   {
-    "name": "2.5 (latest)",
-    "version": "2.5.0",
+    "name": "2.6 (latest)",
+    "version": "2.6.0",
     "url": "https://param.holoviz.org/en/docs/latest/",
     "preferred": true
+  },
+  {
+    "name": "2.5",
+    "version": "2.5.0",
+    "url": "https://param.holoviz.org/en/docs/2.5.0/"
   },
   {
     "name": "2.4",

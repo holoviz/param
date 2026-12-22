@@ -156,21 +156,38 @@ if t.TYPE_CHECKING:
 
 
 def param_union(*parameterizeds: Parameterized, warn: bool = True) -> dict[str, t.Any]:
-    """
-    Given a set of :class:`Parameterized` objects, returns a dictionary
-    with the union of all param name, value pairs across them.
+    """Combine the current parameter values of several objects into one dictionary.
 
     Parameters
     ----------
+    *parameterizeds : Parameterized
+        Objects from which to collect parameter values, processed from left to right.
+        The ``name`` parameter is excluded.
     warn : bool, optional
-        Whether to warn if the same parameter have been given multiple values,
-        otherwise use the last value, by default True
+        Log a warning when a parameter name occurs more than once. The
+        rightmost object's value is used whether or not a warning is logged.
 
     Returns
     -------
     dict
-        Union of all param name,value pairs
+        Parameter names mapped to their current values.
 
+    Examples
+    --------
+    Collect settings stored on two objects to pass as keyword arguments:
+
+    >>> import param
+    >>> class Layout(param.Parameterized):
+    ...     width = param.Integer(default=640)
+    >>> class Style(param.Parameterized):
+    ...     color = param.String(default='black')
+    >>> param.param_union(Layout(width=800), Style(color='blue'))
+    {'width': 800, 'color': 'blue'}
+
+    When combining two sets of layout settings, the last one takes precedence:
+
+    >>> param.param_union(Layout(width=800), Layout(width=400), warn=False)
+    {'width': 400}
     """
     d = {}
     for o in parameterizeds:

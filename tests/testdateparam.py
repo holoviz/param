@@ -137,3 +137,30 @@ def test_date_serialization():
     assert serialized_data == json.dumps(deserialized_data)
     assert serialized_data == User.param.serialize_parameters()
     assert deserialized_data == User.param.deserialize_parameters(serialized_data)
+
+
+@pytest.mark.parametrize(('minutes', 'offset'), [(330, '+05:30'), (-210, '-03:30'), (0, '+00:00')])
+def test_date_serialization_preserves_utc_offset(minutes, offset):
+    when = dt.datetime(2024, 1, 2, 3, 4, 5, 6789, tzinfo=dt.timezone(dt.timedelta(minutes=minutes)))
+
+    class Record(param.Parameterized):
+        timestamp = param.Date(when)
+
+    serialized = Record.param.serialize_parameters(subset=['timestamp'])
+    assert json.loads(serialized) == {'timestamp': f'2024-01-02T03:04:05.006789{offset}'}
+
+    restored = Record.param.deserialize_parameters(serialized)['timestamp']
+    assert restored == when
+    assert restored.utcoffset() == when.utcoffset()
+
+
+@pytest.mark.parametrize(
+    ('value', 'serialized', 'restored'),
+    [
+        (dt.datetime(2024, 1, 2, 3, 4, 5), '2024-01-02T03:04:05.000000', dt.datetime(2024, 1, 2, 3, 4, 5)),
+        (dt.date(2024, 1, 2), '2024-01-02T00:00:00.000000', dt.datetime(2024, 1, 2)),
+    ],
+)
+def test_date_serialization_preserves_naive_format(value, serialized, restored):
+    assert param.Date.serialize(value) == serialized
+    assert param.Date.deserialize(serialized) == restored

@@ -247,9 +247,10 @@ class JSONSerialization(Serialization):
 
     @classmethod
     def serialize_parameters(
-        cls, pobj: Parameterized | type[Parameterized], subset: Iterable[str] | None = None
+        cls, pobj: Parameterized | type[Parameterized], subset: Iterable[str] | None = None,
+        include_auto_name: bool = False,
     ) -> str:
-        return cls.dumps(_JSONValues.serialize_parameters(pobj, subset))
+        return cls.dumps(_JSONValues.serialize_parameters(pobj, subset, include_auto_name))
 
     @classmethod
     def deserialize_parameters(
@@ -807,6 +808,7 @@ class _Context:
     exclude_defaults: bool = False
     secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None = None
     include_preserved: bool = True
+    include_auto_name: bool = False
     unknown: t.Literal['error', 'ignore', 'preserve'] = 'error'
     secret_resolver: Callable[[str, t.Any, Parameter], t.Any] | None = None
     reverse_registry: dict[type[Parameterized], str] = field(default_factory=dict)
@@ -927,15 +929,18 @@ class DictSerialization(Serialization):
         type_key: str = 'type',
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None = None,
         include_preserved: bool = True,
+        include_auto_name: bool = False,
     ) -> dict[str, t.Any]:
         """
         Serialize a Parameterized instance or class to a plain Python dict.
 
-        Auto-generated instance names are omitted since they are not configuration.
+        Auto-generated instance names are omitted since they are not
+        configuration, unless ``include_auto_name`` is set.
         """
         ctx = _Context.create(
             safe, registry, type_key, exclude_defaults=exclude_defaults,
             secret_handler=secret_handler, include_preserved=include_preserved,
+            include_auto_name=include_auto_name,
         )
         return cls._to_dict(pobj, ctx, _subset_names(subset))
 
@@ -958,7 +963,8 @@ class DictSerialization(Serialization):
                 _check_safe_parameter(p, ctx.registry)
             value = params.get_value_generator(name)
             if (
-                name == 'name' and not isinstance(pobj, type) and isinstance(value, str)
+                not ctx.include_auto_name
+                and name == 'name' and not isinstance(pobj, type) and isinstance(value, str)
                 and _is_auto_name(target_cls.__name__, value)
             ):
                 continue
@@ -2148,9 +2154,10 @@ class DictSerialization(Serialization):
 
     @classmethod
     def serialize_parameters(
-        cls, pobj: Parameterized | type[Parameterized], subset: Iterable[str] | None = None
+        cls, pobj: Parameterized | type[Parameterized], subset: Iterable[str] | None = None,
+        include_auto_name: bool = False,
     ) -> dict[str, t.Any]:
-        return cls.to_dict(pobj, safe=cls._safe, subset=subset)
+        return cls.to_dict(pobj, safe=cls._safe, subset=subset, include_auto_name=include_auto_name)
 
     @classmethod
     def deserialize_parameters(

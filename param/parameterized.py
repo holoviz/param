@@ -2136,7 +2136,9 @@ class Parameter(_ParameterBase, t.Generic[_T]):
             (``schema(mode='dict')``) and ``serialize_parameters()`` without an
             explicit ``subset``. Set to ``False`` on runtime or internal
             state parameters (such as data ports or caches) so they opt out
-            declaratively. Default is ``True``.
+            declaratively. ``False`` only tells Param to leave the parameter out;
+            it does not mean the value could not be serialized. Default is
+            ``True``.
 
             .. versionadded:: 2.7.0
         secret : bool, optional
@@ -4459,7 +4461,10 @@ class Parameters:
             for obj in sublist:
                 obj.param.set_dynamic_time_fn(time_fn, sublistattr)
 
-    def serialize_parameters(self_, subset: Iterable[str] | None = None, mode: str = 'json'):
+    def serialize_parameters(
+        self_, subset: Iterable[str] | None = None, mode: str = 'json',
+        include_auto_name: bool = False,
+    ):
         """
         Return the serialized parameters of the :class:`Parameterized` object.
 
@@ -4479,6 +4484,9 @@ class Parameters:
             ``Date``/``DateRange`` string format. Parameters with
             ``secret=True`` are redacted to ``'***'`` and auto-generated
             instance names are omitted in both modes. Default is ``'json'``.
+        include_auto_name : bool, optional
+            If ``True``, also write auto-generated instance names such as
+            ``'P00002'``. Default is ``False``.
 
         Returns
         -------
@@ -4514,7 +4522,9 @@ class Parameters:
             raise ValueError(f'Mode {mode!r} not in available serialization formats {list(Parameter._serializers.keys())!r}')
         self_or_cls = self_.self_or_cls
         serializer = Parameter._serializers[mode]
-        return serializer.serialize_parameters(self_or_cls, subset=subset)
+        # Only passed when set, so serializers that predate the option keep working.
+        options = {'include_auto_name': True} if include_auto_name else {}
+        return serializer.serialize_parameters(self_or_cls, subset=subset, **options)
 
     def serialize_value(self_, pname: str, mode: str = 'json'):
         """
@@ -4705,6 +4715,7 @@ class Parameters:
         type_key: str = 'type',
         secret_handler: Callable[[str, t.Any, Parameter], t.Any] | None = None,
         include_preserved: bool = True,
+        include_auto_name: bool = False,
     ) -> dict[str, t.Any]:
         """
         Serialize this :class:`Parameterized` object's parameters to a plain
@@ -4741,6 +4752,9 @@ class Parameters:
         include_preserved : bool, optional
             If ``True``, re-emit unknown keys preserved by a prior
             ``from_dict(..., unknown='preserve')`` call. Default is ``True``.
+        include_auto_name : bool, optional
+            If ``True``, also write auto-generated instance names such as
+            ``'P00002'``, which are omitted by default. Default is ``False``.
 
         Returns
         -------
@@ -4756,6 +4770,7 @@ class Parameters:
             type_key=type_key,
             secret_handler=secret_handler,
             include_preserved=include_preserved,
+            include_auto_name=include_auto_name,
         )
 
     def from_dict(

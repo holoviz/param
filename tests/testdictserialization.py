@@ -2904,3 +2904,50 @@ class TestRegisteredInputLimits:
             Root.param.from_dict({'items': [bad] * 20}, registry={'n': Node})
         assert len(excinfo.value.errors) <= 6
         assert any('more than 5 values' in e['reason'] for e in excinfo.value.errors)
+
+
+class TestIncludeAutoName:
+
+    class Inner(param.Parameterized):
+        """Nested class with an auto-generated instance name."""
+
+        x = param.Integer(default=1)
+
+    def test_auto_names_are_omitted_by_default(self):
+        obj = self.Inner()
+        assert 'name' not in obj.param.to_dict()
+        assert 'name' not in json.loads(obj.param.serialize_parameters())
+
+    def test_include_auto_name(self):
+        Inner = self.Inner
+
+        class Outer(param.Parameterized):
+            child = param.ClassSelector(class_=Inner)
+
+        obj = Outer(child=Inner())
+        data = obj.param.to_dict(registry={'inner': Inner}, include_auto_name=True)
+        assert data['name'] == obj.name
+        assert data['child']['name'] == obj.child.name
+        restored = Outer.param.from_dict(data, registry={'inner': Inner})
+        assert (restored.name, restored.child.name) == (obj.name, obj.child.name)
+
+    def test_include_auto_name_in_json_mode(self):
+        obj = self.Inner()
+        data = obj.param.serialize_parameters(include_auto_name=True)
+        assert json.loads(data)['name'] == obj.name
+
+
+def test_registry_built_from_descendents():
+    class Shape(param.Parameterized):
+        pass
+
+    class Circle(Shape):
+        radius = param.Number(default=1.0)
+
+    class Canvas(param.Parameterized):
+        shape = param.ClassSelector(class_=Shape)
+
+    registry = {cls.__name__: cls for cls in param.descendents(Shape, concrete=True)}
+    data = Canvas(shape=Circle(radius=2.0)).param.to_dict(registry=registry)
+    assert data['shape']['type'] == 'Circle'
+    assert Canvas.param.from_dict(data, registry=registry).shape.radius == 2.0

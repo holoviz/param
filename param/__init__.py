@@ -101,6 +101,7 @@ from .parameters import (
     Event,
 )
 from .reactive import ReactiveError, bind, collect, current_node, rx
+from .serializer import ValidationError
 from .typed import Field, Model
 from ._utils import (
     descendents,
@@ -209,6 +210,7 @@ __all__ = (
     'Tuple',
     'Undefined',
     'VERBOSE',
+    'ValidationError',
     'WARNING',
     'XYCoordinates',
     '__version__',

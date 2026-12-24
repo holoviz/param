@@ -1292,12 +1292,14 @@ class DictSerialization(Serialization):
                             setattr(pobj, k, v)
                         except Exception:
                             pass
-                    for k in values:
-                        if priv.refs.get(k) is not refs.get(k):
-                            if k in refs:
-                                params._update_ref(k, refs[k])
-                            else:
-                                params._remove_ref(k)
+                    # Restoring a value above disconnects its reference, and
+                    # assigning the reference again reconnects it.
+                    for k, ref in refs.items():
+                        if priv.refs.get(k) is not ref:
+                            try:
+                                setattr(pobj, k, ref)
+                            except Exception:
+                                pass
                 unrestored.extend(
                     k for k, v in originals.items()
                     if not Comparator.is_equal(params.get_value_generator(k), v)

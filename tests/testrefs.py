@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import gc
 import sys
 import threading
@@ -6,13 +7,14 @@ import time
 import warnings
 import weakref
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import param
 import pytest
 
 from param._utils import ParamFutureWarning
-from param.parameterized import Skip, resolve_ref
+from param.parameterized import Skip, _syncing, resolve_ref
 from param.reactive import bind, rx
 
 
@@ -500,6 +502,49 @@ async def test_async_bind_ref():
     await asyncio.sleep(0.1)
     assert p2.string == 'new string!'
 
+@pytest.mark.parametrize('queued', [False, True])
+async def test_async_ref_not_awaiting_when_sibling_raises(queued):
+    """A failed relay must invalidate older writes without promising a new result."""
+    def check(value):
+        if value == 'bad':
+            raise ValueError('bad input')
+        return [value]
+
+    source = Parameters(string='initial')
+    target = Parameters(
+        string_list=bind(check, source.param.string),
+        string=bind(_coroutine_echo, source.param.string),
+    )
+    await wait_for_value(target, 'string', 'initial')
+    expr = target.param.string.rx()
+    if queued:
+        source.string = 'stale'
+        assert expr.rx.awaiting
+
+    with pytest.raises(ValueError, match='bad input'):
+        source.string = 'bad'
+    await asyncio.sleep(0)
+    assert target.string == 'initial'
+    assert not expr.rx.awaiting
+
+    source.string = 'next'
+    assert expr.rx.awaiting
+    await wait_for_value(target, 'string', 'next')
+    assert not expr.rx.awaiting
+
+async def test_async_ref_not_awaiting_when_executor_rejects_task(monkeypatch):
+    def reject(task):
+        raise RuntimeError('executor closed')
+
+    source = Parameters(string='initial')
+    target = Parameters(string=bind(_coroutine_echo, source.param.string))
+    await wait_for_value(target, 'string', 'initial')
+    expr = target.param.string.rx()
+    monkeypatch.setattr(param.parameterized, 'async_executor', reject)
+    with pytest.raises(RuntimeError, match='executor closed'):
+        source.string = 'bad'
+    assert not expr.rx.awaiting
+
 async def test_async_generator_ref():
     async def gen_strings():
         yield 'string?'
@@ -616,6 +661,18 @@ async def test_async_ref_keeps_following_after_cancelled_run():
 
     source.x = 3
     await wait_for_value(p, 'string', '3')
+
+async def test_queued_async_ref_does_not_overwrite_manual_value(monkeypatch):
+    queued = []
+    monkeypatch.setattr(param.parameterized, 'async_executor', queued.append)
+    target = Parameters()
+    target.string = _coroutine_string
+    target.string = 'manual'
+    run, = queued
+    await run()
+    assert target.string == 'manual'
+    assert not target._param__private.refs
+
 
 async def test_set_during_async_ref_run_unbinds_ref():
     class Source(param.Parameterized):
@@ -738,6 +795,23 @@ def test_resolve_ref_parameter():
     assert len(refs) == 1
     assert refs[0] is p.param.string
 
+def test_resolve_ref_direct_inputs():
+    p = Parameters()
+    expr = rx(p.param.string) + '!'
+    ref = bind(str, expr)
+
+    sources = resolve_ref(ref)
+    assert resolve_ref(ref, flat=True) == sources
+    assert p.param.string in sources
+    assert all(isinstance(dep, param.Parameter) for dep in sources)
+    assert resolve_ref(ref, flat=False)[0] is expr
+
+    nested = {'values': [ref, p.param.no_refs]}
+    assert resolve_ref(nested, flat=False) == []
+    first, second = resolve_ref(nested, recursive=True, flat=False)
+    assert first is expr
+    assert second is p.param.no_refs
+
 def test_resolve_ref_depends_method():
     p = Parameters()
     refs = resolve_ref(p.formatted_string)
@@ -778,3 +852,368 @@ def test_resolve_ref_recursive_slice():
     refs = resolve_ref(nested, recursive=True)
     assert len(refs) == 1
     assert refs[0] is p.param.string
+
+
+@pytest.mark.parametrize('replacement', ['manual', 'other_ref', 'newer_value'])
+def test_inflight_ref_does_not_overwrite_newer_write(replacement):
+    started, resume = threading.Event(), threading.Event()
+
+    def slow(value):
+        if value == 'slow':
+            started.set()
+            assert resume.wait(5)
+        return value
+
+    source, other = Parameters(), Parameters(string='new')
+    target = Parameters(string=bind(slow, source.param.string))
+    seen = []
+    target.param.watch(lambda e: seen.append(e.new), 'string')
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(setattr, source, 'string', 'slow')
+        try:
+            assert started.wait(5)
+            if replacement == 'newer_value':
+                source.string = 'new'
+            else:
+                target.string = 'new' if replacement == 'manual' else other.param.string
+        finally:
+            resume.set()
+        task.result(timeout=5)
+
+    assert target.string == 'new'
+    assert seen == ['new']
+    source.string = 'first'
+    other.string = 'second'
+    assert target.string == {'manual': 'new', 'other_ref': 'second', 'newer_value': 'first'}[replacement]
+
+
+@pytest.mark.parametrize('parameter', [param.String, param.Parameter])
+@pytest.mark.parametrize('kind', ['parameter', 'rx', 'bind'])
+def test_relay_result_rebinds_to_reference(parameter, kind):
+    """A returned reference replaces the original binding, even on an untyped target."""
+    class Target(param.Parameterized):
+        value = parameter(allow_refs=True)
+
+    source, other = Parameters(), Parameters(string='other')
+    ref = other.param.string
+    if kind == 'rx':
+        ref = ref.rx()
+    elif kind == 'bind':
+        ref = bind(str, ref)
+    target = Target(value=bind(lambda v: ref if v == 'switch' else v, source.param.string))
+    source.string = 'switch'
+    assert target.value == 'other'
+    source.string = 'old'
+    assert target.value == 'other'
+    other.string = 'new'
+    assert target.value == 'new'
+
+
+@pytest.mark.parametrize('generator', [False, True])
+async def test_async_relay_result_rebinds_to_reference(generator):
+    other = Parameters(string='other')
+
+    async def compute():
+        return other.param.string
+
+    async def stream():
+        yield other.param.string
+
+    target = Parameters(string=stream if generator else compute)
+    await wait_for_value(target, 'string', 'other')
+    other.string = 'new'
+    assert target.string == 'new'
+
+
+def test_relay_superseded_while_resolving_returned_reference():
+    """The original source can change again before its replacement is ready."""
+    source, other = Parameters(), Parameters()
+
+    def replace(value):
+        source.string = 'newer'
+        return value
+
+    replacement = bind(replace, other.param.string)
+    target = Parameters(string=bind(lambda v: replacement if v == 'switch' else v, source.param.string))
+    source.string = 'switch'
+    other.string = 'stale'
+    assert target.string == 'newer'
+    source.string = 'next'
+    assert target.string == 'next'
+
+
+def test_relay_result_does_not_replace_pending_assignment():
+    """The old binding can still deliver a reference while a new one is resolving."""
+    source, other, new = Parameters(), Parameters(), Parameters(string='new')
+    target = Parameters(string=bind(lambda v: other.param.string if v == 'switch' else v, source.param.string))
+
+    def compute(value):
+        source.string = 'switch'
+        return value
+
+    target.string = bind(compute, new.param.string)
+    other.string = 'stale'
+    assert target.string == 'new'
+    new.string = 'next'
+    assert target.string == 'next'
+
+
+def test_stale_relay_result_cannot_install_a_reference():
+    source, other, target = Parameters(), Parameters(), Parameters()
+
+    def compute(value):
+        if value == 'change':
+            target.string = 'manual'
+            return other.param.string
+        return value
+
+    target.string = bind(compute, source.param.string)
+    source.string = 'change'
+    other.string = 'stale'
+    assert target.string == 'manual'
+
+
+@pytest.mark.parametrize('rebind', [True, False])
+def test_ref_assignment_during_validation(rebind):
+    started, resume = threading.Event(), threading.Event()
+
+    class SlowString(param.String):
+        def _validate(self, val):
+            if val == 'slow':
+                started.set()
+                assert resume.wait(5)
+            super()._validate(val)
+
+    class Target(param.Parameterized):
+        string = SlowString(allow_refs=True)
+
+    source, other = Parameters(string='slow'), Parameters(string='new')
+    target = Target()
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(setattr, target, 'string', source.param.string)
+        try:
+            assert started.wait(5)
+            if rebind:
+                target.string = other.param.string
+            else:
+                source.string = 'new'
+        finally:
+            resume.set()
+        task.result(timeout=5)
+
+    assert target.string == 'new'
+    assert target._param__private.refs['string'] is (other if rebind else source).param.string
+    source.string = 'first'
+    other.string = 'second'
+    assert target.string == ('second' if rebind else 'first')
+
+
+def test_rewiring_preserves_unrelated_reference():
+    """Both sources can change while the new binding resolves its first value."""
+    source = Parameters()
+    target = Parameters(string=source.param.string)
+    ready, resume = threading.Event(), threading.Event()
+
+    def slow(value):
+        if not value:
+            ready.set()
+            assert resume.wait(5)
+        return value
+
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(setattr, target, 'dictionary', bind(slow, source.param.dictionary))
+        try:
+            assert ready.wait(5)
+            source.string = 'changed'
+            source.dictionary = {'x': 1}
+            assert target.string == 'changed'
+        finally:
+            resume.set()
+        task.result(timeout=5)
+    assert target.dictionary == {'x': 1}
+
+
+def test_ref_assignment_does_not_retry_own_writes():
+    """A function writing its own input must not keep the assignment spinning."""
+    source, other = Parameters(), Parameters()
+    target = Parameters(string=other.param.string)
+
+    def append(value):
+        if len(value) < 20:
+            source.string = value + '!'
+        return value
+
+    target.string = bind(append, source.param.string)
+    assert source.string == 'string!'
+    assert target.string == 'string'
+    source.string = 'a sufficiently long string'
+    other.string = 'changed'
+    assert target.string == source.string
+
+
+def test_ref_assignment_under_contention():
+    """A writer that wins every initial read must not prevent binding or lose its last write."""
+    source, target = Parameters(), Parameters()
+    binder = threading.get_ident()
+    writes = iter(['first', 'second', 'third'])
+    seen = []
+    target.param.watch(lambda e: seen.append(e.new), 'string')
+
+    def slow(value):
+        if not seen and threading.get_ident() == binder and (new := next(writes, None)):
+            pool.submit(setattr, source, 'string', new).result(timeout=5)
+        return value
+
+    with ThreadPoolExecutor(1) as pool:
+        target.string = bind(slow, source.param.string)
+    assert seen == [source.string]
+    assert target.string == source.string
+    source.string = 'later'
+    assert target.string == 'later'
+
+
+def test_constant_rejects_ref_without_subscribing():
+    """A reference cannot replace a constant even if their current values match."""
+    source, target = Parameters(), Parameters()
+    target.param.string.constant = True
+    with pytest.raises(TypeError, match='Constant parameter'):
+        target.string = source.param.string
+    source.string = 'changed'
+    assert target.string == 'string'
+    assert not source.param.watchers.get('string', {}).get('value')
+
+
+def test_rejected_ref_assignment_preserves_binding():
+    source, other = Parameters(), Parameters()
+    target = Parameters(string=source.param.string)
+    with pytest.raises(ValueError):
+        target.string = other.param.dictionary
+    source.string = 'changed'
+    assert target.string == 'changed'
+    assert not other.param.watchers.get('dictionary', {}).get('value')
+
+
+def test_batched_mixed_ref_evaluates_once():
+    source = Parameters()
+    calls = []
+
+    def compute(value, derived):
+        calls.append((value, derived))
+        return str(len(calls))
+
+    target = Parameters(string=bind(compute, source.param.string, source.param.string.rx() + '!'))
+    with param.batch():
+        source.string = 'changed'
+    assert calls == [('string', 'string!'), ('changed', 'changed!')]
+    assert target.string == '2'
+
+
+def test_syncing_visible_to_watcher():
+    """Panel watchers identify frontend updates by the names being synced."""
+    target = Parameters()
+    seen = []
+    target.param.watch(lambda e: seen.append(target._param__private.syncing), 'string')
+    with _syncing(target, ['string']):
+        target.string = 'changed'
+    assert seen == [{'string'}]
+    assert not target._param__private.syncing
+
+
+def test_watcher_adjusting_synced_value_preserves_binding():
+    source = Parameters()
+    target = Parameters(string=source.param.string)
+
+    def trim(event):
+        target.string = event.new.strip()
+
+    target.param.watch(trim, 'string')
+    source.string = ' padded '
+    assert target.string == 'padded'
+    source.string = 'next'
+    assert target.string == 'next'
+
+
+def test_watcher_can_replace_synced_reference():
+    source, other = Parameters(), Parameters()
+    target = Parameters(string=source.param.string)
+
+    def rebind(event):
+        if event.new == 'switch':
+            target.string = other.param.string
+
+    target.param.watch(rebind, 'string')
+    source.string = 'switch'
+    source.string = 'old'
+    other.string = 'new'
+    assert target.string == 'new'
+
+
+@pytest.mark.parametrize('mode', ['skip', 'async'])
+async def test_watcher_write_unbinds_unwritten_ref(mode, monkeypatch):
+    """A skipped or queued result isn't part of the current synchronous update."""
+    queued = []
+    monkeypatch.setattr(param.parameterized, 'async_executor', queued.append)
+
+    def skip(value):
+        if value == 'skip':
+            raise Skip()
+        return value
+
+    async def echo(value):
+        return value
+
+    source = Parameters()
+    target = Parameters(
+        string=bind(skip if mode == 'skip' else echo, source.param.string),
+        string_list=[source.param.string],
+    )
+
+    def override(event):
+        if event.new == ['skip']:
+            target.string = 'manual'
+
+    target.param.watch(override, 'string_list')
+    source.string = 'skip'
+    source.string = 'next'
+    for run in queued:
+        await run()
+    assert target.string == 'manual'
+
+
+def test_syncing_does_not_leak_to_other_thread():
+    source = Parameters()
+    target = Parameters(string=source.param.string)
+    with _syncing(target, ['string']), ThreadPoolExecutor(1) as pool:
+        ctx = contextvars.copy_context()
+        pool.submit(ctx.run, setattr, target, 'string', 'manual').result(timeout=5)
+    source.string = 'changed'
+    assert target.string == 'manual'
+
+
+def test_syncing_overlapping_threads_restores_empty():
+    p = Parameters()
+    entered, release = threading.Event(), threading.Event()
+
+    def sync():
+        with _syncing(p, ['dictionary']):
+            entered.set()
+            assert release.wait(timeout=5)
+            return p._param__private.syncing
+
+    with ThreadPoolExecutor(1) as pool:
+        with _syncing(p, ['string']):
+            task = pool.submit(contextvars.copy_context().run, sync)
+            assert entered.wait(timeout=5)
+        release.set()
+        assert task.result(timeout=5) == {'dictionary'}
+    assert not p._param__private.syncing
+
+
+def test_syncing_is_not_serialized():
+    p = Parameters()
+    with _syncing(p, ['string']):
+        state = p._param__private.__getstate__()
+    assert 'syncing' not in state
+    restored = Parameters()
+    restored._param__private.__setstate__(dict(state, syncing={'string'}))
+    assert not restored._param__private.syncing

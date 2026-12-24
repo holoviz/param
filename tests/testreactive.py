@@ -195,6 +195,74 @@ class TestLazyDefault:
             assert calls == []
             assert c.rx.value == 2
 
+    def test_reactive_lazy_default_bound_root_not_called_at_construction(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        bound = param.bind(f, src).rx()
+        plus = bound + 1
+        times = bound * 2
+        assert calls == []
+        assert plus.rx.value == 11
+        assert times.rx.value == 20
+        assert calls == [1]
+
+    def test_reactive_lazy_default_bound_root_changed_before_first_read(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        plus = param.bind(f, src).rx() + 1
+        src.rx.value = 2
+        assert calls == []
+        assert plus.rx.value == 21
+        n = len(calls)
+        assert plus.rx.value == 21
+        assert len(calls) == n
+
+    def test_reactive_lazy_nested_rx(self, lazy_default):
+        src = rx(1)
+        calls = []
+
+        def f(x):
+            calls.append(x)
+            return x * 10
+
+        assert (rx(rx(1), lazy=True) + 1).rx.value == 2
+        plus = rx(param.bind(f, src).rx(), lazy=True) + 1
+        assert calls == []
+        assert plus.rx.value == 11
+        src.rx.value = 2
+        assert plus.rx.value == 21
+
+    def test_reactive_lazy_parameter_and_method_roots(self, lazy_default):
+        calls = []
+
+        class P(param.Parameterized):
+            x = param.Integer(1)
+
+            @param.depends('x')
+            def m(self):
+                calls.append(self.x)
+                return self.x
+
+        p = P()
+        from_param = rx(p.param.x, lazy=True) + 1
+        from_method = rx(p.m, lazy=True) + 1
+        assert calls == []
+        assert from_param.rx.value == 2
+        assert from_method.rx.value == 2
+        p.x = 5
+        assert from_param.rx.value == 6
+        assert from_method.rx.value == 6
+
     def test_reactive_lazy_default_read_at_construction(self, lazy_default):
         a = rx(1)
         param.reactive.lazy_default = False
@@ -1826,7 +1894,7 @@ class TestComputeParams:
 
     @staticmethod
     def _walk(node):
-        ps = list(node._fn_params)
+        ps = list({id(p): p for p in node._fn_params}.values())
         if node._trigger:
             ps.append(node._trigger.param.value)
         prev = node._prev
@@ -1859,14 +1927,74 @@ class TestComputeParams:
         for n in (grand, parent, node):
             assert n._internal_params == self._walk(n)
 
-    def test_duplicate_bind_arguments_kept(self):
+    def test_duplicate_bind_arguments_deduplicated(self):
         class P(param.Parameterized):
             x = param.Integer(default=1)
 
         p = P()
         node = rx(param.bind(lambda a, b: a + b, p.param.x, p.param.x)) + 1
         assert node._internal_params == self._walk(node)
-        assert [q.name for q in node._internal_params] == ['x', 'x']
+        assert [q.name for q in node._internal_params] == ['x']
+        p.x = 2
+        assert node.rx.value == 5
+
+    def test_diamonds_do_not_repeat_params(self):
+        class P(param.Parameterized):
+            x = param.Integer(default=1)
+
+        p = P()
+        node = rx(param.bind(lambda a: a, p.param.x))
+        for _ in range(6):
+            left = rx(param.bind(lambda a: a, node))
+            right = rx(param.bind(lambda a: a, node))
+            node = rx(param.bind(lambda a, b: a + b, left, right))
+        assert len(node._params) == len(set(map(id, node._params)))
+        assert len(node._fn_params) == len(set(map(id, node._fn_params)))
+        p.x = 2
+        assert node.rx.value == 128
+
+    def test_equal_distinct_bind_arguments_kept(self):
+        class EqualInt(param.Integer):
+            def __eq__(self, other):
+                return isinstance(other, EqualInt) and self.default == other.default
+
+            def __hash__(self):
+                return hash(self.default)
+
+        class P(param.Parameterized):
+            x = EqualInt(1)
+            y = EqualInt(1)
+
+        p = P()
+        root = rx(param.bind(lambda x, y: x + y, p.param.x, p.param.y))
+        leaf = rx(param.bind(abs, root))
+        assert leaf.rx.value == 2
+        assert [dep.name for dep in root.rx.dependencies] == ['x', 'y']
+        root.rx.dispose()
+        p.y = 3
+        with pytest.raises(RuntimeError):
+            leaf.rx.value
+
+    def test_unhashable_bind_arguments_kept(self):
+        class UnhashableInt(param.Integer):
+            __hash__ = None
+
+            def __eq__(self, other):
+                return self is other
+
+        class P(param.Parameterized):
+            x = UnhashableInt(1)
+            y = UnhashableInt(2)
+
+        p = P()
+        node = rx(param.bind(lambda x, y, z: x + y + z, p.param.x, p.param.y, p.param.x))
+        assert [dep.name for dep in node.rx.dependencies] == ['x', 'y']
+        derived = node + 1
+        assert [dep.name for dep in derived.rx.dependencies] == ['x', 'y']
+        assert param.parameterized.resolve_ref(derived)[:2] == [p.param.x, p.param.y]
+        p.y = 3
+        assert derived.rx.value == 6
+        assert node.rx.value == 5
 
 
 class TestStale:
@@ -2892,6 +3020,595 @@ def _watcher_count(owner):
     watchers = owner._param__private.watchers
     return sum(len(lst) for what in watchers.values() for lst in what.values())
 
+class _Sink(param.Parameterized):
+    value = param.Parameter(allow_refs=True)
+
+
+def _subscribe_cell(kind, cell, callback):
+    if kind == 'watch':
+        return cell.rx.watch(callback, onlychanged=False)
+    if kind == 'bind':
+        return bind(callback, cell, watch=True)._watchers
+    if kind == 'depends':
+        @param.depends(cell, watch=True)
+        def record(value):
+            callback(value)
+        return record._watchers
+
+    class Display(param.Parameterized):
+        enabled = param.Boolean(True)
+
+        @param.depends('enabled', cell, watch=True)
+        def record(self):
+            if self.enabled:
+                callback(cell.rx.value)
+
+    return Display()
+
+
+@pytest.fixture(params=['watch', 'bind', 'depends', 'method'])
+def subscriber(request):
+    return request.param
+
+
+class TestReaderGraph:
+    """Value and notification semantics across function and operator boundaries."""
+
+    def test_transitive_readers_add_no_source_watchers(self):
+        source = _Source()
+        root = rx(source.param.x)
+        baseline = _watcher_count(source)
+        middle = rx(bind(abs, root))
+        leaf = rx(bind(abs, middle)) + middle
+        assert _watcher_count(source) == baseline
+        assert source.param.x in leaf.rx.dependencies
+        assert source.param.x in param.parameterized.resolve_ref(leaf)
+        assert _watcher_count(source) == baseline
+        assert leaf.rx.value == 2
+        source.x = -3
+        assert leaf.rx.value == 6
+
+    @pytest.mark.parametrize('subscription', ['watch', 'ref', 'bind', 'depends', 'method'])
+    def test_displaying_every_cell_adds_no_source_watchers(self, subscription):
+        sources = [_Source() for _ in range(20)]
+        cells = [rx(sources[0].param.x)]
+        for source in sources[1:]:
+            cells.append(rx(bind(operator.add, cells[-1], source.param.x)))
+        baseline = [_watcher_count(source) for source in sources]
+        results = []
+        for cell in cells:
+            if subscription == 'ref':
+                results.append(_Sink(value=cell))
+            else:
+                values = []
+                _subscribe_cell(subscription, cell, values.append)
+                results.append(values)
+        assert [_watcher_count(source) for source in sources] == baseline
+        assert all(cell._params_cache is None for cell in cells)
+        sources[0].x = 2
+        if subscription == 'ref':
+            assert [sink.value for sink in results] == list(range(2, 22))
+        else:
+            assert results == [[i] for i in range(2, 22)]
+        assert all(cell._params_cache is None for cell in cells)
+        assert sources[0].param.x in param.parameterized.resolve_ref(cells[-1])
+        assert sources[-1].param.x in cells[-1].rx.dependencies
+
+    def test_reference_watch_preserves_events_and_disconnects(self):
+        class Source(_Source):
+            y = param.Number(2)
+
+        source = Source()
+        left = rx(source.param.x) + 1
+        right = rx(source.param.y) + left
+        events = []
+        ref = bind(lambda *args: args, left, right, source.param.x, left)
+        handles = param.parameterized.watch_ref(ref, lambda *es: events.append(es))
+        source.param.update(x=3, y=4)
+        assert len(events) == 1
+        assert [(e.obj, e.name, e.old, e.new) for e in events[0]] == [
+            (source, 'x', 1, 3), (source, 'y', 2, 4),
+        ]
+        for handle in handles:
+            handle.remove()
+        source.x = 5
+        assert len(events) == 1
+
+    def test_reference_watch_on_method_with_metadata(self):
+        source = _Source()
+        cell = rx(source.param.x) * 2
+
+        class Display(_Source):
+            @param.depends('x:bounds', cell)
+            def view(self):
+                return self.param.x.bounds, cell.rx.value
+
+        display = Display()
+        seen = []
+        watchers = param.parameterized.watch_ref(display.view, lambda e: seen.append((e.what, display.view())))
+        display.x = 2
+        display.param.x.bounds = (0, 3)
+        source.x = 3
+        assert seen == [('bounds', ((0, 3), 2)), ('value', ((0, 3), 6))]
+        for watcher in watchers:
+            watcher.remove()
+        source.x = 4
+        assert len(seen) == 2
+
+    def test_method_reference_subscription_and_introspection(self):
+        source = _Source()
+        cell = rx(source.param.x) * 2
+        seen = []
+
+        class Display(param.Parameterized):
+            @param.depends(value=bind(abs, cell), watch=True, on_init=True)
+            def record(self):
+                seen.append(cell.rx.value)
+
+            @param.depends('record')
+            def outer(self):
+                return cell.rx.value
+
+        display = Display()
+        sink = _Sink(value=display.outer)
+        reader = rx(display.outer)
+        assert _watcher_count(source) == 1
+        assert cell._params_cache is None
+        source.x = 3
+        assert seen == [2, 6]
+        assert sink.value == reader.rx.value == 6
+        assert source.param.x in [p.pobj for p in display.param.method_dependencies('outer')]
+        assert source.param.x in display.record._dinfo['kw'].values()
+
+    @pytest.mark.parametrize('batched', [False, True])
+    def test_subscription_order_across_independent_paths(self, batched):
+        source = _Source()
+        left = rx(source.param.x) * 2
+        right = rx(source.param.x) * 3
+        leaf = rx(bind(operator.add, left, right))
+        seen = []
+        source.param.watch(lambda e: seen.append(('before', sink.value)), 'x')
+        left.rx.watch(lambda v: seen.append((v, right.rx.value, leaf.rx.value)))
+        sink = _Sink(value=leaf)
+        source.param.watch(lambda e: seen.append(('after', sink.value)), 'x')
+        leaf.rx.watch(lambda v: seen.append(('leaf', v)), onlychanged=False)
+        with batch() if batched else contextlib.nullcontext():
+            source.x = 2
+            if batched:
+                assert leaf.rx.value == 10
+                assert not seen
+        assert seen == [('before', 10), (4, 6, 10), ('after', 10), ('leaf', 10)]
+
+    @pytest.mark.parametrize('mode', ['write', 'batch', 'update'])
+    def test_same_sink_resolves_all_affected_references_together(self, mode):
+        class Sink(_Sink):
+            other = param.Parameter(allow_refs=True)
+            direct = param.Parameter(allow_refs=True)
+
+        source = _Source()
+        root = rx(source.param.x)
+        sink = Sink(value=root + 1, other=rx(bind(abs, root)), direct=source.param.x)
+        changes = []
+        sink.param.watch(lambda *es: changes.append([(e.old, e.new) for e in es]), ['value', 'other', 'direct'])
+        with batch() if mode == 'batch' else contextlib.nullcontext():
+            if mode == 'update':
+                source.param.update(x=-3)
+            else:
+                source.x = -3
+        assert changes == [[(2, -2), (1, 3), (1, -3)]]
+
+    def test_cross_owner_batch_and_disconnect(self):
+        a, b = _Source(), _Source()
+        total = rx(bind(operator.add, rx(a.param.x), rx(b.param.x)))
+        sink = _Sink(value=total)
+        changes, calls = [], []
+        sink.param.watch(lambda e: changes.append((e.old, e.new)), 'value')
+        handle = total.rx.watch(calls.append, onlychanged=False)
+        with batch():
+            a.x = 2
+            assert total.rx.value == 3
+            b.x = 4
+            assert total.rx.value == 6
+            assert not changes and not calls
+        assert changes == [(2, 6)]
+        assert calls == [6]
+        sink.value = rx(a.param.x) * 10
+        total.rx.unwatch(handle)
+        total.rx.dispose()
+        b.x = 5
+        assert sink.value == 20
+        a.x = 3
+        assert sink.value == 30
+        sink.value = 42
+        a.x = 4
+        assert sink.value == 42
+        assert calls == [6]
+
+    def test_subscription_keeps_temporary_expression_alive(self, subscriber):
+        source = _Source()
+        calls = []
+        _subscribe_cell(subscriber, rx(bind(abs, rx(source.param.x) * 2)), calls.append)
+        gc.collect()
+        source.x = -2
+        assert calls == [4]
+
+    def test_last_unwatch_releases_temporary_expression(self):
+        source = _Source()
+        leaf = rx(bind(abs, rx(source.param.x) * 2))
+        ref = weakref.ref(leaf)
+        first = leaf.rx.watch()
+        second = leaf.rx.watch()
+        leaf.rx.unwatch(first)
+        leaf.rx.unwatch(second)
+        del first, second, leaf
+        gc.collect()
+        assert ref() is None
+        assert _watcher_count(source) == 0
+
+    def test_disposed_reference_raises_until_disconnected(self):
+        source = _Source()
+        leaf = rx(source.param.x) + 1
+        sink = _Sink(value=leaf)
+        leaf.rx.dispose()
+        with pytest.raises(RuntimeError, match='disposed'):
+            source.x = 2
+        sink.value = 10
+        source.x = 3
+        assert sink.value == 10
+        assert _watcher_count(source) == 0
+
+    def test_skip_error_and_recovery_with_subscriptions(self, subscriber):
+        def compute(value):
+            if value < 0:
+                raise Skip
+            return 1 / value
+
+        source = _Source()
+        leaf = rx(source.param.x, error_mode='propagate').rx.pipe(compute)
+        sink = _Sink(value=leaf)
+        seen, failures = [], []
+        _subscribe_cell(subscriber, leaf, seen.append)
+        leaf.rx.watch(failures.append, process_failures=True)
+        source.x = -1
+        expected = [1] if subscriber == 'method' else []
+        assert sink.value == 1 and seen == expected and not failures
+        source.x = 0
+        assert isinstance(sink.value, param.ReactiveError)
+        assert failures == [sink.value]
+        if subscriber in ('depends', 'method'):
+            expected.append(sink.value)
+        assert seen == expected
+        source.x = 2
+        assert sink.value == 0.5
+        assert seen == [*expected, 0.5]
+        assert failures[-1] == 0.5
+
+    def test_first_subscription_on_deep_bind_chain_does_not_recurse(self):
+        source = _Source()
+        leaf = rx(source.param.x)
+        for _ in range(350):
+            leaf = rx(bind(abs, leaf))
+        handle = leaf.rx.watch()
+        leaf.rx.unwatch(handle)
+        source.x = 2
+        assert leaf.rx.dependencies[0] is source.param.x
+        assert leaf.rx.stale
+
+    def test_bind_reader_is_weak(self):
+        root = rx(1)
+        node = rx(bind(abs, root))
+        ref = weakref.ref(node)
+        del node
+        gc.collect()
+        assert ref() is None
+        root.rx.value = 2
+        assert root.rx.value == 2
+
+    def test_disposed_bind_input_raises_on_next_source_change(self):
+        source = _Source()
+        root = rx(source.param.x)
+        leaf = rx(bind(abs, root)) + 1
+        assert leaf.rx.value == 2
+        root.rx.dispose()
+        assert leaf.rx.value == 2
+        source.x = 5
+        with pytest.raises(RuntimeError, match='disposed'):
+            _ = leaf.rx.value
+
+    def test_masked_bound_operand_stays_clean_until_restored(self):
+        source = rx(1)
+        branch = rx(1).rx.pipe(operator.add, bind(abs, source))
+        leaf = rx(bind(operator.neg, branch))
+        assert leaf.rx.value == -2
+        branch.rx.overrides[1] = 5
+        assert leaf.rx.value == -6
+        source.rx.value = 4
+        assert not leaf.rx.stale
+        del branch.rx.overrides[1]
+        assert leaf.rx.value == -5
+
+    def test_trigger_and_override_references_subscribe_directly(self):
+        source = _Source()
+        cell = rx(source.param.x) * 2
+        bound = bind(abs, cell)
+        gated = rx(1).rx.when(bound)
+        branch = rx(True).rx.where(bound, 0)
+        target = rx(1) + 2
+        target.rx.overrides[0] = bound
+        assert _watcher_count(source) == 1
+        assert target.rx.value == 4
+        results = []
+        listener = bind(results.append, target, watch=True)
+        with batch():
+            source.x = 3
+            assert target.rx.value == 8
+            assert not results
+        assert results == [8]
+        assert gated.rx.value == 1
+        assert branch.rx.value == 6
+        for watcher in listener._watchers:
+            watcher.remove()
+        del target.rx.overrides[0]
+        source.x = 4
+        assert target.rx.value == 3
+        assert results == [8]
+
+    @pytest.mark.parametrize('kind', ['bind', 'depends'])
+    def test_subscriber_unwatch_and_dispose(self, kind):
+        source = _Source()
+        cell = rx(source.param.x) * 2
+        ref = weakref.ref(cell)
+        calls = []
+        watchers = _subscribe_cell(kind, cell, calls.append)
+        source.x = 2
+        assert calls == [4]
+        cell.rx.dispose()
+        with pytest.raises(RuntimeError, match='disposed'):
+            source.x = 3
+        cell.rx.unwatch(watchers)
+        del watchers, cell
+        gc.collect()
+        assert ref() is None
+        source.x = 4
+        assert calls == [4]
+
+    def test_updating_and_source_watcher_order(self, subscriber):
+        source = _Source()
+        cell = rx(source.param.x) + 1
+        updating = cell.rx.updating()
+        log = []
+        updating.rx.watch(log.append)
+        source.param.watch(lambda e: log.append('before'), 'x')
+        _subscribe_cell(subscriber, cell, lambda v: log.append(('cell', v, updating.rx.value)))
+        source.param.watch(lambda e: log.append('after'), 'x')
+        source.x = 3
+        callback = ('cell', 4, False)
+        if subscriber == 'method':
+            assert log == [callback, True, False, 'before', 'after']
+        else:
+            assert log == [True, False, 'before', callback, 'after']
+
+    @pytest.mark.parametrize('kind', ['expression', 'parameter', 'bind', 'watch_ref'])
+    def test_rx_watch_queued_and_precedence(self, kind):
+        class Source(_Source):
+            y = param.Number(0)
+
+        source = Source()
+        ref = source.param.x
+        if kind in ('expression', 'watch_ref'):
+            ref = rx(ref) + 1
+        elif kind == 'bind':
+            ref = bind(abs, ref)
+        log = []
+
+        def callback(*events):
+            log.append('begin')
+            source.y = 2
+            log.append('end')
+
+        if kind == 'watch_ref':
+            param.parameterized.watch_ref(ref, callback, queued=True, precedence=1)
+        else:
+            ref.rx.watch(callback, queued=True, precedence=9)
+        source.param.watch(lambda e: log.append(e.name), ['x', 'y'])
+        source.x = 3
+        assert log == ['x', 'begin', 'end', 'y']
+
+    def test_batch_reads_each_write_but_notifies_once(self, subscriber):
+        source = _Source()
+        middle = rx(bind(operator.mul, source.param.x, 10))
+        leaf = rx(bind(operator.add, middle, 1))
+        seen = []
+        _subscribe_cell(subscriber, leaf, seen.append)
+        assert leaf.rx.value == 11
+
+        with batch():
+            source.x = 2
+            assert leaf.rx.stale
+            assert leaf.rx.value == 21
+            source.x = 3
+            assert leaf.rx.value == 31
+            assert not seen
+        assert seen == [31]
+
+    def test_diamond_and_intermediate_watcher_see_both_new_inputs(self, subscriber):
+        source = _Source()
+        root = rx(source.param.x)
+        left = rx(bind(operator.mul, root, 10))
+        right = rx(bind(operator.mul, root, 100))
+        leaf = rx(bind(lambda a, b: (a, b), left, right))
+        assert leaf.rx.value == (10, 100)
+        middle, end = [], []
+        _subscribe_cell(subscriber, left, lambda value: middle.append((value, leaf.rx.value)))
+        _subscribe_cell(subscriber, leaf, end.append)
+
+        source.x = 2
+        assert middle == [(20, (20, 200))]
+        assert end == [(20, 200)]
+
+    def test_allow_refs_updates_before_source_watchers(self):
+        class Sink(param.Parameterized):
+            value = param.Number(allow_refs=True)
+
+        source = _Source()
+        middle = rx(bind(operator.mul, rx(source.param.x), 2))
+        sink = Sink(value=middle)
+        events, reads = [], []
+        sink.param.watch(lambda e: events.append((e.old, e.new)), 'value')
+        source.param.watch(lambda e: reads.append(sink.value), 'x')
+        leaf = rx(bind(operator.add, rx(sink.param.value), 1))
+        assert leaf.rx.value == 3
+
+        source.x = 4
+        assert events == [(2, 8)]
+        assert reads == [8]
+        assert leaf.rx.value == 9
+        sink.value = 12
+        source.x = 5
+        assert leaf.rx.value == 13
+
+    def test_unread_branch_stays_lazy(self, subscriber):
+        source = _Source()
+        root = rx(source.param.x)
+        calls = []
+        branch = rx(bind(lambda v: calls.append(v) or v, root))
+        leaf = rx(bind(abs, branch))
+        sibling = root + 1
+        seen = []
+        _subscribe_cell(subscriber, sibling, seen.append)
+        sink = _Sink(value=sibling)
+        assert leaf.rx.value == 1
+        calls.clear()
+
+        source.x = -3
+        assert sibling.rx.value == -2
+        assert seen == [-2]
+        assert sink.value == -2
+        assert calls == []
+        assert leaf.rx.value == 3
+        assert calls == [-3]
+
+    def test_nested_bind_and_depends_as_root_and_operand(self, subscriber):
+        source, offset = _Source(), _Source(x=3)
+        root = rx(source.param.x)
+
+        @param.depends(root, extra=bind(operator.neg, offset.param.x))
+        def total(value, extra):
+            return value + extra
+
+        bound = bind(abs, total)
+        expression = rx(bound) + bound
+        seen = []
+        _subscribe_cell(subscriber, expression, seen.append)
+        sink = _Sink(value=expression)
+        assert expression.rx.value == 4
+        with batch():
+            source.x = 6
+            assert expression.rx.value == 6
+            offset.x = 2
+            assert expression.rx.value == 8
+        assert seen == [8]
+        assert sink.value == 8
+
+    def test_accessor_copies_and_sibling_operators(self, subscriber):
+        source = _Source()
+        root = rx(bind(complex, rx(source.param.x), 2))
+        real, imag = root.real + 1, root.imag * 2
+        leaf = rx(bind(operator.add, real, imag))
+        seen = []
+        _subscribe_cell(subscriber, leaf, seen.append)
+        sink = _Sink(value=leaf)
+        assert leaf.rx.value == 6
+        source.x = 7
+        assert leaf.rx.value == 12
+        assert seen == [12]
+        assert sink.value == 12
+        assert root.rx.value == 7 + 2j
+
+    def test_mask_and_restore_a_shared_input(self, subscriber):
+        source = _Source()
+        root = rx(source.param.x)
+        branch = root + 1
+        leaf = rx(bind(operator.add, branch, root))
+        seen = []
+        _subscribe_cell(subscriber, leaf, seen.append)
+        sink = _Sink(value=leaf)
+        assert leaf.rx.value == 3
+        branch.rx.overrides[0] = 10
+        assert leaf.rx.value == 12
+        source.x = 4
+        assert leaf.rx.value == 15
+        del branch.rx.overrides[0]
+        assert leaf.rx.value == 9
+        assert seen == [12, 15, 9]
+        assert sink.value == 9
+
+    async def test_async_completion_reaches_bound_readers(self, subscriber):
+        async def double(value):
+            await asyncio.sleep(0)
+            return value * 2
+
+        root = rx(1)
+        middle = root.rx.pipe(double)
+        leaf = rx(bind(operator.add, middle, 1))
+        seen = []
+        _subscribe_cell(subscriber, leaf, seen.append)
+        sink = _Sink(value=leaf)
+        changes = []
+        sink.param.watch(lambda e: changes.append((e.old, e.new)), 'value')
+        assert leaf.rx.value is None
+        await async_wait_until(lambda: seen == [3])
+        root.rx.value = 5
+        # Methods read the last value on invalidation as well as on settlement.
+        expected = [3, 3, 11] if subscriber == 'method' else [3, 11]
+        await async_wait_until(lambda: seen == expected)
+        assert leaf.rx.value == 11
+        assert changes == [(None, 3), (3, 11)]
+
+    def test_event_reset_and_discard(self, subscriber):
+        class Source(_Source):
+            event = param.Event()
+
+        source = Source()
+        seen = []
+        _subscribe_cell(subscriber, rx(source.param.event), seen.append)
+        source.event = True
+        assert source.event is False
+        assert seen == [True]
+        with param.parameterized.discard_events(source):
+            source.event = True
+        assert seen == [True]
+        source.param.trigger('event')
+        assert seen == [True, True]
+
+    def test_local_batch_and_update(self, subscriber):
+        source = _Source()
+        cell = rx(source.param.x) * 2
+        seen = []
+        _subscribe_cell(subscriber, cell, seen.append)
+        with param.parameterized.batch_call_watchers(source):
+            source.x = 2
+            source.x = 3
+            assert not seen
+        with source.param.update(x=4):
+            assert seen == [6, 8]
+        assert seen == [6, 8, 6]
+
+    def test_dispose_stops_at_bind_boundary(self):
+        source = _Source()
+        root = rx(source.param.x)
+        middle = rx(bind(abs, root))
+        leaf = middle + 1
+        assert leaf.rx.value == 2
+        assert middle not in set(root.rx.downstream())
+        assert root not in set(middle.rx.upstream())
+        leaf.rx.dispose()
+        with pytest.raises(RuntimeError, match='disposed'):
+            _ = middle.rx.value
+        source.x = 4
+        assert root.rx.value == 4
+
+
 class TestDisposeAndLifecycle:
     """Unwatching, ``.rx.dispose()``, and node lifecycle."""
 
@@ -3238,6 +3955,118 @@ class TestDisposeAndLifecycle:
         a.rx.value = 7
         assert a.rx.value == 7
 
+    def test_reactive_dispose_cascade_false_detaches_from_inputs(self):
+        a = rx(1)
+        b = a + 1
+        c = a.rx.pipe(lambda x, y: x + y, a)
+        assert (b.rx.value, c.rx.value) == (2, 2)
+
+        b.rx.dispose(cascade=False)
+        c.rx.dispose(cascade=False)
+
+        assert not a._disposed
+        assert not any(ref() is not None for ref in a._readers or ())
+        a.rx.dispose()
+        assert a._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_attribute_node_held_elsewhere(self):
+        a = rx(1 + 2j)
+        real = a.real
+        b = real + 1
+        assert b.rx.value == 2
+
+        b.rx.dispose(cascade=False)
+
+        assert not real._disposed
+        a.rx.value = 3
+        assert real.rx.value == 3
+        real.rx.dispose()
+        assert a._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_input_handed_out_by_inputs(self):
+        a = rx(1 + 2j)
+        b = a.real + 1
+        held = b.rx.inputs()[0]
+
+        b.rx.dispose(cascade=False)
+
+        a.rx.value = 4 + 3j
+        assert held.rx.value == 4
+
+    def test_reactive_dispose_cascade_false_keeps_node_handed_out_by_upstream(self):
+        a = rx(1)
+        b = a + 1
+        held = [node for node in b.rx.upstream() if node is not a]
+        assert held
+        bound = bind(lambda x: x * 10, held[0])
+
+        b.rx.dispose(cascade=False)
+
+        a.rx.value = 3
+        assert not held[0]._disposed
+        assert bound() == 30
+
+    def test_reactive_dispose_cascade_false_releases_masked_source_mirror(self):
+        a = rx(1)
+        b = a + 1
+        b.rx.overrides[0] = 3
+        assert b.rx.value == 4
+
+        b.rx.dispose(cascade=False)
+        a.rx.dispose()
+
+        assert a._disposed
+        assert b._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_masked_source_mirror_a_sibling_reads(self):
+        a = rx(1)
+        b = a + 1
+        c = b + 1
+        b.rx.overrides[0] = 3
+        assert c.rx.value == 5
+
+        c.rx.dispose(cascade=False)
+        del b.rx.overrides[0]
+
+        assert b.rx.value == 2
+        a.rx.value = 5
+        assert b.rx.value == 6
+
+    def test_reactive_dispose_does_not_cascade_through_masked_source(self):
+        a = rx(1)
+        b = a + 1
+        b.rx.overrides[0] = 10
+        assert b.rx.value == 11
+
+        b.rx.dispose()
+
+        assert not a._disposed
+        assert a.rx.value == 1
+        a.rx.dispose()
+        assert a._disposed
+
+    def test_reactive_dispose_cascade_false_keeps_error_node(self):
+        class Source(param.Parameterized):
+            x = param.Integer(default=1)
+
+        source = Source()
+
+        def f(x):
+            if x == 2:
+                raise ValueError('boom')
+            return x
+
+        a = rx(bind(f, source.param.x), error_mode='propagate')
+        b = a + 1
+        assert b.rx.value == 2
+
+        source.x = 2
+        held = b.rx.value.node()
+        b.rx.dispose(cascade=False)
+        source.x = 3
+
+        assert held.rx.value == 3
+
     def test_reactive_disposed_node_raises_on_value_read(self):
         a = rx(1)
         b = a + 1
@@ -3316,6 +4145,17 @@ class TestDisposeAndLifecycle:
         del expr
         gc.collect()
         assert _watcher_count(owner) == baseline
+
+    def test_reactive_watch_preserves_bound_generator(self):
+        """A callback can iterate a bound generator synchronously."""
+        def generate(value):
+            yield value
+
+        a = rx(1)
+        values = []
+        bind(generate, a).rx.watch(values.extend)
+        a.rx.value = 2
+        assert values == [2]
 
     def test_reactive_watch_on_bind_function_returns_watchers(self):
         a = rx(1)
@@ -4519,28 +5359,24 @@ class TestGarbageCollection:
         assert call_count == 2
 
     def test_reactive_derived_node_is_garbage_collected(self):
-        def watcher_count(source):
-            watchers = source._internal_params[0].owner._param__private.watchers
-            return sum(len(lst) for what in watchers.values() for lst in what.values())
-
+        source = _Source()
         a = param.rx(1)
-        baseline = watcher_count(a)
-        assert baseline == 2
-
-        b = a + 1
+        baseline = _watcher_count(source)
+        b = a + source.param.x
         assert b.rx.value == 2
-        assert watcher_count(a) > baseline
+        assert _watcher_count(source) > baseline
 
         ref = weakref.ref(b)
         del b
         gc.collect()
         assert ref() is None
-        assert watcher_count(a) == baseline
+        assert _watcher_count(source) == baseline
 
-        c = a + 10
+        c = a + source.param.x
         a.rx.value = 5
+        source.x = 10
         assert c.rx.value == 15
-        assert watcher_count(a) > baseline
+        assert _watcher_count(source) > baseline
 
 
 def _rx_from_closure():
@@ -4569,7 +5405,23 @@ def _rx_from_bound_method():
     return Owner()
 
 class TestFunctionRootedNodes:
-    """A node rooted on a function or bound method does not pin its owner."""
+    """Evaluation and lifetime of nodes rooted on functions and bound methods."""
+
+    def test_change_before_first_read_evaluates_function_once(self):
+        source = _Source()
+        calls = []
+
+        @param.depends(source.param.x)
+        def show(x):
+            calls.append(x)
+            return x
+
+        out = rx(show)
+        source.x = 3
+        assert calls == []
+        for _ in range(3):
+            assert out.rx.value == 3
+            assert calls == [3]
 
     @pytest.mark.parametrize('factory', [_rx_from_closure, _rx_from_bound_method])
     def test_reactive_function_rooted_node_does_not_pin_its_owner(self, factory):
@@ -7106,6 +7958,264 @@ class TestSkipSiblingArguments:
         quotes.rx.value = {'TGT': 42.1, 'ACME': 50.0}  # only ACME changes
         assert out.rx.value == 92.1
         assert calls == [(42.1, 46.0), (42.1, 50.0)]
+
+    @pytest.mark.parametrize('batched', [False, True])
+    @pytest.mark.parametrize('attribute', [False, True])
+    def test_bind_uses_unchanged_collection_when_sibling_changes(self, batched, attribute):
+        price, qty = rx(5), rx(1)
+        flags = collect(price > 0)
+        if attribute:
+            out = rx(bind(lambda args, qty: (args[0], qty), flags.args, qty))
+        else:
+            out = rx(bind(lambda flags, qty: (flags.args[0], qty), flags, qty))
+        assert out.rx.value == (True, 1)
+
+        with batch() if batched else contextlib.nullcontext():
+            price.rx.value = 6
+            qty.rx.value = 10
+        assert out.rx.value == (True, 10)
+
+    @pytest.mark.parametrize('keyword', [False, True])
+    def test_bound_collect_accessor_evaluates_input_once(self, keyword):
+        """Reading a collected argument must not repeat the call that produced it."""
+        price, qty = rx(5), rx(1)
+        calls = []
+
+        def positive(value):
+            calls.append(value)
+            return value > 0
+
+        flag = bind(positive, price)
+        if keyword:
+            out = rx(bind(lambda kwargs, qty: (kwargs['up'], qty), collect(up=flag).kwargs, qty))
+        else:
+            out = rx(bind(lambda args, qty: (args[0], qty), collect(flag).args, qty))
+        assert out.rx.value == (True, 1)
+        price.rx.value = -1
+        assert out.rx.value == (False, 1)
+        price.rx.value = -2
+        qty.rx.value = 10
+        assert out.rx.value == (False, 10)
+        assert calls == [5, -1, -2]
+
+    @pytest.mark.parametrize('lazy', [False, True])
+    @pytest.mark.parametrize('parameter', [False, True])
+    def test_bound_branches_share_sibling_updates(self, lazy, parameter):
+        price, source = rx(5), _Source()
+        qty = source.param.x if parameter else rx(source.param.x)
+        calls = []
+
+        def show(flags, qty):
+            calls.append(qty)
+            return qty if flags.args[0] else 0
+
+        out = rx(bind(show, collect(price > 0), qty), lazy=lazy)
+        plus_one, negative, real = out + 1, out.rx.pipe(operator.neg), out.real
+        assert (plus_one.rx.value, negative.rx.value, real.rx.value) == (2, -1, 1)
+        price.rx.value = 6
+        source.x = 10
+        assert (plus_one.rx.value, negative.rx.value, real.rx.value) == (11, -10, 10)
+        assert out.rx.value == 10
+        assert calls == [1, 10]
+
+    def test_bound_branch_watcher_receives_new_value(self):
+        price, qty = rx(5), rx(1)
+        bound = bind(lambda flags, qty: qty if flags.args[0] else 0, collect(price > 0), qty)
+        out = rx(bound)
+        branch = out + 1
+        nested = collect(bound, qty)
+        values, derived, attributes = [], [], []
+        out.rx.watch(values.append)
+        branch.rx.watch(derived.append)
+        out.real.rx.watch(attributes.append, onlychanged=False)
+        assert branch.rx.value == 2
+        assert nested.rx.value.args == (1, 1)
+        price.rx.value = 6
+        assert values == derived == attributes == []
+        qty.rx.value = 10
+        assert values == attributes == [10]
+        assert derived == [11]
+        # A bind inside collect still skips independently of the other slot.
+        assert nested.rx.value.args == (1, 10)
+
+    @pytest.mark.parametrize('copies', [1, 2])
+    def test_bound_copy_keeps_adopted_generation_on_skip(self, copies):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        calls, events = [], []
+
+        def show(flag, value):
+            calls.append((flag, value))
+            return flag, value
+
+        for _ in range(copies):
+            positive = positive._clone(copy=True)
+        out = rx(bind(show, positive, y))
+        out.rx.watch(events.append, onlychanged=False)
+        assert out.rx.value == (True, 10)
+        x.rx.value = 2
+        assert calls == [(True, 10)]
+        assert events == []
+        y.rx.value = 20
+        assert events == [(True, 20)]
+
+    @pytest.mark.parametrize('lazy', [False, True])
+    def test_bound_readers_skip_independently(self, lazy):
+        x, y = rx(1), rx(10)
+        positive = (x > 0).rx.distinct()
+        assert positive.rx.value is True
+        calls, events = [], []
+
+        def show(value, flag):
+            calls.append((value, flag))
+            return value, flag
+
+        bound = bind(show, y, flag=positive)
+        direct = []
+        bound.rx.watch(direct.append, onlychanged=False)
+        watched, other = rx(bound, lazy=lazy), rx(bound)
+        watched.rx.watch(events.append, onlychanged=False)
+        assert watched.rx.value == other.rx.value == (10, True)
+        calls.clear()
+        x.rx.value = 2
+        assert calls == events == []
+        assert other.rx.value == (10, True)
+        assert calls == []
+        y.rx.value = 20
+        assert other.rx.value == (20, True)
+        assert calls == [(20, True), (20, True)]
+        assert events == [(20, True)]
+        assert direct == []
+        with pytest.raises(Skip):
+            bound()
+
+    def test_bind_reads_skipped_function_argument_once(self):
+        x, y = rx(1), rx(10)
+        calls = []
+
+        def positive(value):
+            calls.append(value)
+            if value < 0:
+                raise Skip
+            return value
+
+        out = rx(bind(operator.add, rx(bind(positive, x)), y))
+        assert out.rx.value == 11
+        x.rx.value = -1
+        y.rx.value = 20
+        assert out.rx.value == 21
+        assert calls == [1, -1]
+
+    @pytest.mark.parametrize('parameter', [False, True])
+    def test_unread_bound_watch_uses_settled_input(self, parameter):
+        price, source = rx(5), _Source()
+        flags = collect(price > 0)
+        assert flags.rx.value.args == (True,)
+        qty = source.param.x if parameter else rx(source.param.x)
+        out = rx(bind(lambda flags, qty: qty if flags.args[0] else 0, flags, qty))
+        events = []
+        out.rx.watch(events.append)
+        price.rx.value = 6
+        source.x = 10
+        assert events == [1, 10]
+        assert out.rx.value == 10
+
+    def test_unread_bound_watch_waits_if_all_inputs_skip(self):
+        x = rx(1)
+        positive, small = (x > 0).rx.distinct(), (x < 5).rx.distinct()
+        assert positive.rx.value is small.rx.value is True
+        out = rx(bind(operator.add, positive, small))
+        events = []
+        out.rx.watch(events.append)
+        x.rx.value = 2
+        assert events == []
+        x.rx.value = 10
+        assert events == [1]
+
+    @pytest.mark.parametrize('failure', [Skip, ZeroDivisionError])
+    def test_bound_input_recovers_after_initial_failure_and_sibling_skip(self, failure):
+        x, y = rx(1), rx(0)
+
+        def reciprocal(n):
+            if not n:
+                raise failure
+            return 1 / n
+
+        out = rx(bind(operator.add, (x > 0).rx.distinct(), y.rx.pipe(reciprocal)), error_mode='propagate')
+        if failure is Skip:
+            assert out.rx.value is None
+        else:
+            assert isinstance(out.rx.value.exception, ZeroDivisionError)
+        x.rx.value = 2
+        y.rx.value = 2
+        assert out.rx.value == 1.5
+
+    async def test_bound_async_input_settles_after_sibling_skip(self):
+        gate = asyncio.Event()
+
+        async def fetch_qty(n):
+            await gate.wait()
+            return n * 10
+
+        price, request = rx(5), rx(1)
+        qty = request.rx.pipe(fetch_qty)
+        out = rx(bind(lambda flags, qty: qty if flags.args[0] else 0, collect(price > 0), qty))
+        events = []
+        out.rx.watch(events.append)
+        assert out.rx.value is None
+        price.rx.value = 6
+        assert events == []
+        gate.set()
+        await async_wait_until(lambda: not qty.rx.awaiting)
+        assert events == [10]
+        assert out.rx.value == 10
+
+    @pytest.mark.parametrize('process_failures', [False, True])
+    def test_unread_bound_watch_propagates_upstream_error(self, process_failures):
+        x, y = rx(1), rx(1)
+        reciprocal = y.rx.pipe(lambda n: 1 / n)
+        out = rx(bind(operator.add, (x > 0).rx.distinct(), reciprocal), error_mode='propagate')
+        events = []
+        out.rx.watch(events.append, onlychanged=False, process_failures=process_failures)
+        y.rx.value = 0
+        if process_failures:
+            assert isinstance(events.pop().exception, ZeroDivisionError)
+        assert events == []
+        y.rx.value = 1
+        x.rx.value = 2
+        y.rx.value = 2
+        assert events == [2, 1.5]
+
+    @pytest.mark.parametrize('failure', [Skip, ValueError])
+    @pytest.mark.parametrize('parameter', [False, True])
+    def test_bound_failure_does_not_repeat_on_skipped_input(self, failure, parameter):
+        x, y = rx(1), _Source(x=10)
+        calls = []
+
+        def show(flag, qty):
+            calls.append(qty)
+            if qty == 20:
+                raise failure
+            return qty
+
+        qty = y.param.x if parameter else rx(y.param.x)
+        out = rx(bind(show, (x > 0).rx.distinct(), qty), error_mode='propagate')
+        branch = out + 1
+        assert branch.rx.value == 11
+        y.x = 20
+        result = out.rx.value
+        if failure is Skip:
+            assert result == 10
+            assert branch.rx.value == 11
+        else:
+            assert isinstance(result, param.ReactiveError)
+            assert branch.rx.value is result
+        x.rx.value = 2
+        assert out.rx.value is result
+        assert calls == [10, 20]
+        y.x = 30
+        assert out.rx.value == 30
 
     def test_plain_skip_sibling_still_updates(self):
         # The same failure mode with no .rx.distinct() involved at all:

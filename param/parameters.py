@@ -35,6 +35,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from os import PathLike
+from threading import local
 
 from .parameterized import (
     _T, Parameterized, Parameter, ParameterizedFunction, ParamOverrides,
@@ -56,6 +57,7 @@ from ._utils import (
     _abbreviate_paths,
     _to_datetime,
 )
+from ._watcher import _local_watch_state
 
 #-----------------------------------------------------------------------------
 # Utilities
@@ -897,11 +899,27 @@ class Number(Dynamic[_T]):
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
         )
-        object.__setattr__(self, 'bounds', bounds)
-        object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
-        object.__setattr__(self, 'softbounds', softbounds)
-        object.__setattr__(self, 'step', step)
-        self._validate(self.default)
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        if inclusive_bounds is not Undefined:
+            object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
+        if softbounds is not Undefined:
+            object.__setattr__(self, 'softbounds', softbounds)
+        if step is not Undefined:
+            object.__setattr__(self, 'step', step)
+        # Subclasses can set constraints before super().__init__ or override _validate.
+        if type(self) is not Number and type(self) is not Integer:
+            self._validate(self.default)
+            return
+
+        # Leave omitted slots empty for inheritance, but avoid reading them here.
+        defaults = self._slot_defaults
+        self._validate_number(
+            self.default,
+            defaults['bounds'] if bounds is Undefined else bounds,
+            defaults['inclusive_bounds'] if inclusive_bounds is Undefined else inclusive_bounds,
+            defaults['step'] if step is Undefined else step,
+        )
 
     def __get__(
         self, obj: Parameterized | None, objtype: type[Parameterized] | None = None
@@ -1039,9 +1057,12 @@ class Number(Dynamic[_T]):
         Check that the value is numeric and that it is within the hard
         bounds; if not, an exception is raised.
         """
+        self._validate_number(val, self.bounds, self.inclusive_bounds, self.step)
+
+    def _validate_number(self, val, bounds, inclusive_bounds, step):
         self._validate_value(val, self.allow_None)
-        self._validate_step(val, self.step)
-        self._validate_bounds(val, self.bounds, self.inclusive_bounds)
+        self._validate_step(val, step)
+        self._validate_bounds(val, bounds, inclusive_bounds)
 
     def get_soft_bounds(self):
         return get_soft_bounds(self.bounds, self.softbounds)
@@ -1558,12 +1579,8 @@ class Event(Boolean):
         # 'reset' applies the reset from True to False without
         # triggering watched callbacks
 
-        # This _mode attribute is one of the few places where a specific
-        # parameter has a special behavior that is relied upon by the
-        # core functionality implemented in
-        # parameterized.py. Specifically, the ``update`` method
-        # temporarily sets this attribute in order to disable resetting
-        # back to False while triggered callbacks are executing
+        # Parameters.update defers the reset until its watchers have run.
+        # The override must not change the mode of a shared descriptor.
         super().__init__(default=default,**params)
 
     def _reset_event(self, obj, val):
@@ -1576,9 +1593,13 @@ class Event(Boolean):
 
     @instance_descriptor
     def __set__(self, obj, val):
-        if self._mode in ['set-reset', 'set']:
+        state = _local_watch_state(self.owner if obj is None else obj)
+        mode = self._mode
+        if state is not None and state.event_modes and self.name is not None:
+            mode = state.event_modes.get(self.name, mode)
+        if mode in ['set-reset', 'set']:
             super().__set__(obj, val)
-        if self._mode in ['set-reset', 'reset']:
+        if mode in ['set-reset', 'reset']:
             self._reset_event(obj, val)
 
 #-----------------------------------------------------------------------------
@@ -1682,6 +1703,13 @@ class Tuple(Parameter[_T]):
         value, if any, and must be supplied explicitly otherwise.  The
         length is not allowed to change after instantiation.
         """
+        self._init_tuple(default, length, allow_None, params)
+        self._validate(self.default)
+
+    def _init_tuple(
+        self, default: tuple[t.Any, ...] | None, length: int | None,
+        allow_None: bool, params: _ParameterKwargs,
+    ) -> None:
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **params  # type: ignore[arg-type]
         )
@@ -1692,9 +1720,8 @@ class Tuple(Parameter[_T]):
             )
         elif default is not Undefined and default:
             object.__setattr__(self, 'length', len(default))
-        else:
+        elif length is not Undefined:
             object.__setattr__(self, 'length', length)
-        self._validate(self.default)
 
     def _validate_value(self, value, allow_None):
         if value is None and allow_None:
@@ -1954,18 +1981,38 @@ class Range(NumericTuple[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ):
-        object.__setattr__(self, 'bounds', bounds)
-        object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
-        object.__setattr__(self, 'softbounds', softbounds)
-        object.__setattr__(self, 'step', step)
-        super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
+        if inclusive_bounds is not Undefined:
+            object.__setattr__(self, 'inclusive_bounds', inclusive_bounds)
+        if softbounds is not Undefined:
+            object.__setattr__(self, 'softbounds', softbounds)
+        if step is not Undefined:
+            object.__setattr__(self, 'step', step)
+        if type(self) is not Range:
+            super().__init__(default=default, length=2, allow_None=allow_None, **params) # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
+            return
+
+        # Tuple normally calls _validate, which would read the still empty slots.
+        self._init_tuple(default, 2, allow_None, params)
+        defaults = self._slot_defaults
+        self._validate_range(
+            self.default,
+            defaults['bounds'] if bounds is Undefined else bounds,
+            defaults['softbounds'] if softbounds is Undefined else softbounds,
+            defaults['inclusive_bounds'] if inclusive_bounds is Undefined else inclusive_bounds,
+            defaults['step'] if step is Undefined else step,
+        )
 
     def _validate(self, val):
+        self._validate_range(val, self.bounds, self.softbounds, self.inclusive_bounds, self.step)
+
+    def _validate_range(self, val, bounds, softbounds, inclusive_bounds, step):
         super()._validate(val)
-        self._validate_bounds(val, self.bounds, self.inclusive_bounds, 'bound')
-        self._validate_bounds(val, self.softbounds, self.inclusive_bounds, 'softbound')
-        self._validate_step(val, self.step)
-        self._validate_order(val, self.step, allow_None=self.allow_None)
+        self._validate_bounds(val, bounds, inclusive_bounds, 'bound')
+        self._validate_bounds(val, softbounds, inclusive_bounds, 'softbound')
+        self._validate_step(val, step)
+        self._validate_order(val, step, allow_None=self.allow_None)
 
     def _validate_step(self, val, step):
         if step is not None:
@@ -2758,8 +2805,10 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         default = autodefault if (not empty_default and default is Undefined) else default
 
         object.__setattr__(self, 'objects', objects)
-        object.__setattr__(self, 'compute_default_fn', compute_default_fn)
-        object.__setattr__(self, 'check_on_set', check_on_set)
+        if compute_default_fn is not Undefined:
+            object.__setattr__(self, 'compute_default_fn', compute_default_fn)
+        if check_on_set is not Undefined:
+            object.__setattr__(self, 'check_on_set', check_on_set)
 
         instantiate = params.pop("instantiate", Undefined)
         if isinstance(instantiate, bool):
@@ -2826,11 +2875,11 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
     def _validate_value(self, value, allow_None=None):
         if allow_None is None:
             allow_None = self.allow_None
-        if self.check_on_set and not (allow_None and value is None) and value not in self.objects:
+        if self.check_on_set and not (allow_None and value is None) and not self._in_objects(value):
             items = []
             limiter = ']'
             length = 0
-            for item in self.objects:
+            for item in self._objects:
                 string = str(item)
                 length += len(string)
                 if length < 200:
@@ -2844,6 +2893,44 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
                 f"valid options include: {items!r}"
             )
 
+    def _in_objects(self, value) -> bool:
+        """Like ``in``, but skip comparisons that raise TypeError or ValueError."""
+        # Match the values exposed by ListProxy, not e.g. a Series index.
+        objects = self._objects
+        if type(objects) is not list:
+            objects = list(objects)
+        ndarray = getattr(sys.modules.get('numpy'), 'ndarray', ())
+        array_value = value if isinstance(value, ndarray) else None
+        array_choices = ndarray and isinstance(value, (list, tuple)) and any(
+            isinstance(obj, ndarray) for obj in objects
+        )
+        if array_value is None and not array_choices:
+            try:
+                return value in objects
+            except (TypeError, ValueError):
+                # Retry each choice separately if one comparison failed.
+                pass
+        if any(obj is value for obj in objects):
+            return True
+
+        for obj in objects:
+            # Even a length-one sequence can hold a row that broadcasts
+            # against a column, allocating n² booleans.
+            if array_value is not None and isinstance(obj, ndarray) and (array_value.size > 1 or obj.size > 1):
+                # Same-shaped subclasses may define scalar equality.
+                if obj.shape != array_value.shape or type(obj) is type(array_value) is ndarray:
+                    continue
+            elif array_value is not None and array_value.size > 1 and isinstance(obj, (list, tuple)):
+                continue
+            elif array_choices and isinstance(obj, ndarray) and obj.size > 1:
+                continue
+            try:
+                if obj == value:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
     def _ensure_value_is_in_objects(self, val):
         """
         Make sure that the provided value is present on the objects list.
@@ -2855,7 +2942,7 @@ class Selector(SelectorBase, _SignatureSelector[_T]):
         # untrusted input, is never added to them.
         if self.secret or _FROZEN_OPTIONS.get():
             return
-        if val not in self.objects:
+        if not self._in_objects(val):
             self._objects.append(val)
 
     def get_range(self) -> dict[str, t.Any]:
@@ -2947,8 +3034,10 @@ class FileSelector(Selector[_T]):
         allow_None: bool = t.cast("bool", False),  # pyrefly: ignore[bad-argument-type]
         **kwargs: Unpack[_ParameterKwargs]
     ) -> None:
-        object.__setattr__(self, 'default', default)
-        object.__setattr__(self, 'path', path)
+        if default is not Undefined:
+            object.__setattr__(self, 'default', default)
+        if path is not Undefined:
+            object.__setattr__(self, 'path', path)
         self.update(path=path)
         super().__init__(default=default, objects=self._objects, **kwargs) # type: ignore[misc, call-overload]
 
@@ -2999,7 +3088,7 @@ class ListSelector(Selector):
         if self.default is None and callable(self.compute_default_fn):
             self.default = self.compute_default_fn()
             for o in self.default:
-                if o not in self.objects:
+                if not self._in_objects(o):
                     self.objects.append(o)
 
     def _validate(self, val):
@@ -3050,8 +3139,10 @@ class MultiFileSelector(ListSelector):
         path: str | PathLike = t.cast("str | PathLike", Undefined),
         **kwargs: Unpack[_SelectorInitKwargs]
     ) -> None:
-        object.__setattr__(self, 'default', default)
-        object.__setattr__(self, 'path', path)
+        if default is not Undefined:
+            object.__setattr__(self, 'default', default)
+        if path is not Undefined:
+            object.__setattr__(self, 'path', path)
         self.update(path=path)
         kwargs["objects"] = self._objects
         super().__init__(default=default, **kwargs)
@@ -3258,8 +3349,10 @@ class ClassSelector(SelectorBase[_T]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         allow_None = t.cast("bool", Undefined if allow_None is NoNone else allow_None)
-        object.__setattr__(self, 'class_', class_)
-        object.__setattr__(self, 'is_instance', is_instance)  # type: ignore
+        if class_ is not Undefined:
+            object.__setattr__(self, 'class_', class_)
+        if is_instance is not Undefined:
+            object.__setattr__(self, 'is_instance', is_instance)
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **params
         )
@@ -3296,18 +3389,48 @@ class ClassSelector(SelectorBase[_T]):
 
         Only classes from modules that have been imported are added
         (see :func:`param.parameterized.descendents`).
+        When several classes have the same short name, the previously selected
+        class keeps it. Other classes use their module and qualified name.
+        Repeated definitions at the same module and qualified name share one
+        entry in the range.
         """
         classes = self.class_ if isinstance(self.class_, tuple) else (self.class_,)
-        all_classes = {}
-        for cls in classes:
-            desc = _descendents(cls, concrete=True)
-            # This will clobber separate classes with identical names.
-            # Known historical issue, see https://github.com/holoviz/param/pull/1035
-            all_classes.update({c.__name__: c for c in desc})
-        d: dict[str, type | NoneType] = OrderedDict((name, class_) for name,class_ in all_classes.items())
+        branches = [_descendents(root, concrete=True) for root in classes]
+        short_names = {}
+        by_qualified_name = {}
+        seen_ids = set()
+        for branch in branches:
+            seen_in_branch = set()
+            for cls in branch:
+                key = (cls.__module__, cls.__qualname__)
+                short_names[cls.__name__] = key
+                # A later root may revisit an old definition. Its traversal
+                # can establish a new order only when it sees both versions.
+                if id(cls) not in seen_ids or id(by_qualified_name[key]) in seen_in_branch:
+                    by_qualified_name[key] = cls
+                seen_ids.add(id(cls))
+                seen_in_branch.add(id(cls))
+
+        choices: OrderedDict[str, type | NoneType] = OrderedDict(
+            (name, by_qualified_name[key]) for name, key in short_names.items()
+        )
         if self.allow_None:
-            d['None'] = None
-        return d
+            choices['None'] = None
+
+        for (module, qualname), cls in by_qualified_name.items():
+            if choices[cls.__name__] is cls:
+                continue
+            # A dynamically created class may already own the dotted short key.
+            name = label = f"{module}.{qualname}"
+            suffix = 2
+            while label in choices and choices[label] is not cls:
+                label = f"{name} ({suffix})"
+                suffix += 1
+            choices[label] = cls
+
+        if self.allow_None:
+            choices.move_to_end('None')
+        return choices
 
 
 class Dict(ClassSelector[_T]):
@@ -3547,9 +3670,12 @@ class DataFrame(ClassSelector["DF"]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         import pandas
-        object.__setattr__(self, 'rows', rows)
-        object.__setattr__(self, 'columns', columns)
-        object.__setattr__(self, 'ordered', ordered)
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        if columns is not Undefined:
+            object.__setattr__(self, 'columns', columns)
+        if ordered is not Undefined:
+            object.__setattr__(self, 'ordered', ordered)
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default,  # type: ignore[arg-type]
             class_=pandas.DataFrame,  # type: ignore[arg-type]
@@ -3744,12 +3870,18 @@ class DataFrameLike(ClassSelector[t.Any]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         _get_narwhals()
-        object.__setattr__(self, 'rows', rows)
-        object.__setattr__(self, 'columns', columns)
-        object.__setattr__(self, 'ordered', ordered)
-        object.__setattr__(self, 'eager_only', eager_only)
-        object.__setattr__(self, 'implementation', implementation)
-        object.__setattr__(self, 'as_narwhals', as_narwhals)
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
+        if columns is not Undefined:
+            object.__setattr__(self, 'columns', columns)
+        if ordered is not Undefined:
+            object.__setattr__(self, 'ordered', ordered)
+        if eager_only is not Undefined:
+            object.__setattr__(self, 'eager_only', eager_only)
+        if implementation is not Undefined:
+            object.__setattr__(self, 'implementation', implementation)
+        if as_narwhals is not Undefined:
+            object.__setattr__(self, 'as_narwhals', as_narwhals)
         super().__init__(  # type: ignore[misc, call-overload]
             default=default,  # type: ignore[arg-type]
             class_=object,  # type: ignore[arg-type]
@@ -3952,7 +4084,8 @@ class Series(ClassSelector["ST"]):
         **params: Unpack[_ParameterKwargs]
     ) -> None:
         import pandas
-        object.__setattr__(self, 'rows', rows)
+        if rows is not Undefined:
+            object.__setattr__(self, 'rows', rows)
         super().__init__(  # type: ignore[misc, call-overload]  # ty: ignore[no-matching-overload]
             default=default, # type: ignore[arg-type]
             class_=pandas.Series,  # type: ignore[arg-type]
@@ -4080,9 +4213,12 @@ class List(Parameter[_T]):
         allow_None: bool = t.cast("bool", Undefined),  # pyrefly: ignore[bad-argument-type]
         **params: Unpack[_ParameterKwargs]
     ) -> None:
-        object.__setattr__(self, 'item_type', item_type)
-        object.__setattr__(self, 'is_instance', is_instance)
-        object.__setattr__(self, 'bounds', bounds)
+        if item_type is not Undefined:
+            object.__setattr__(self, 'item_type', item_type)
+        if is_instance is not Undefined:
+            object.__setattr__(self, 'is_instance', is_instance)
+        if bounds is not Undefined:
+            object.__setattr__(self, 'bounds', bounds)
         Parameter.__init__(self, default=default, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
         self._validate(self.default)
 
@@ -4177,6 +4313,70 @@ class HookList(List):
 #   - use resolve_path(path_to_file=True) for paths to existing files to be read,
 #   - use resolve_path(path_to_file=False) for paths to existing folders to be read.
 
+class _PathCache(local):
+    def __init__(self) -> None:
+        self.resolved: OrderedDict[tuple[str, tuple[str, ...], str, bool | None], str] = OrderedDict()
+
+
+_path_cache = _PathCache()
+
+
+def _path_exists(path: str, path_to_file: bool | None) -> bool:
+    if path_to_file is True:
+        return os.path.isfile(path)
+    if path_to_file is False:
+        return os.path.isdir(path)
+    return path_to_file is None and os.path.exists(path)
+
+
+def _resolve_path(
+    path: str | PathLike[str],
+    search_paths: list[str | PathLike[str]] | None,
+    path_to_file: bool | None,
+) -> str:
+    path = os.fspath(path)
+    prefixes = tuple(os.fspath(prefix) for prefix in search_paths) if search_paths else ()
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        # Explicit search paths still work if the working directory was removed.
+        if not prefixes:
+            raise
+        cwd = ''
+    key = (path, prefixes, cwd, path_to_file)
+    cache = _path_cache.resolved
+    cached = cache.get(key)
+    if cached is not None:
+        if _path_exists(cached, path_to_file):
+            cache.move_to_end(key)
+            return cached
+        del cache[key]
+
+    path = os.path.normpath(path)
+    kind = 'File' if path_to_file is True else 'Folder' if path_to_file is False else 'Path'
+    if os.path.isabs(path):
+        if not _path_exists(path, path_to_file):
+            raise OSError(f"{kind} '{path}' not found.")
+        resolved = path
+    else:
+        paths_tried: list[str] = []
+        for prefix in prefixes or (cwd,):
+            resolved = os.path.join(os.path.normpath(prefix), path)
+            if _path_exists(resolved, path_to_file):
+                # A new match in an earlier directory would supersede this one.
+                if paths_tried:
+                    return resolved
+                break
+            paths_tried.append(resolved)
+        else:
+            raise OSError(f"{kind} {os.path.basename(path)} was not found in the following place(s): {paths_tried}.")
+
+    cache[key] = resolved
+    if len(cache) > 128:
+        cache.popitem(last=False)
+    return resolved
+
+
 class resolve_path(ParameterizedFunction):
     """
     Find the path to an existing file, searching the paths specified
@@ -4205,33 +4405,7 @@ class resolve_path(ParameterizedFunction):
 
     def __call__(self, path, **params):
         p = ParamOverrides(self, params)
-        path = os.path.normpath(path)
-        ftype = "File" if p.path_to_file is True \
-            else "Folder" if p.path_to_file is False else "Path"
-
-        if not p.search_paths:
-            p.search_paths = [os.getcwd()]
-
-        if os.path.isabs(path):
-            if ((p.path_to_file is None  and os.path.exists(path)) or
-                (p.path_to_file is True  and os.path.isfile(path)) or
-                (p.path_to_file is False and os.path.isdir( path))):
-                return path
-            raise OSError(f"{ftype} '{path}' not found.")
-
-        else:
-            paths_tried = []
-            for prefix in p.search_paths:
-                try_path = os.path.join(os.path.normpath(prefix), path)
-
-                if ((p.path_to_file is None  and os.path.exists(try_path)) or
-                    (p.path_to_file is True  and os.path.isfile(try_path)) or
-                    (p.path_to_file is False and os.path.isdir( try_path))):
-                    return try_path
-
-                paths_tried.append(try_path)
-
-            raise OSError(ftype + " " + os.path.split(path)[1] + " was not found in the following place(s): " + str(paths_tried) + ".")
+        return _resolve_path(path, p.search_paths, p.path_to_file)
 
 
 class Path(Parameter[_T]):
@@ -4329,12 +4503,13 @@ class Path(Parameter[_T]):
         object.__setattr__(self, 'search_paths', t.cast("list[str | PathLike] | None", search_paths))
         if check_exists is not Undefined and not isinstance(check_exists, bool):
             raise ValueError("'check_exists' attribute value must be a boolean")
-        object.__setattr__(self, 'check_exists', check_exists)
+        if check_exists is not Undefined:
+            object.__setattr__(self, 'check_exists', check_exists)
         super().__init__(default=default, allow_None=allow_None, **params) # type: ignore[misc, call-overload]
         self._validate(self.default)
 
     def _resolve(self, path):
-        return resolve_path(path=path, path_to_file=None, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, None)
 
     def _validate(self, val):
         if val is None:
@@ -4450,7 +4625,7 @@ class Filename(Path[_T]):
         )
 
     def _resolve(self, path):
-        return resolve_path(path=path, path_to_file=True, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, True)
 
 
 class Foldername(Path[_T]):
@@ -4527,7 +4702,7 @@ class Foldername(Path[_T]):
         )
 
     def _resolve(self, path):
-        return resolve_path(path=path, path_to_file=False, search_paths=self.search_paths)
+        return _resolve_path(path, self.search_paths, False)
 
 #-----------------------------------------------------------------------------
 # Color
@@ -4634,7 +4809,8 @@ class Color(Parameter[_T]):
         **kwargs: Unpack[_ParameterKwargs]
     ) -> None:
         super().__init__(default=default, **kwargs)
-        object.__setattr__(self, 'allow_named', allow_named)
+        if allow_named is not Undefined:
+            object.__setattr__(self, 'allow_named', allow_named)
         self._validate(self.default)
 
     def _validate(self, val):
@@ -4732,7 +4908,8 @@ class Bytes(Parameter[_T]):
         super().__init__(  # type: ignore[misc, call-overload]
             default=default, allow_None=allow_None, **kwargs  # type: ignore[arg-type]
         )
-        object.__setattr__(self, 'regex', regex)
+        if regex is not Undefined:
+            object.__setattr__(self, 'regex', regex)
         self._validate(self.default)
 
     def _validate_regex(self, val, regex):

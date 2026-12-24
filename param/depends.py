@@ -3,16 +3,18 @@ from __future__ import annotations
 import inspect
 import typing as t
 
-from collections import defaultdict
 from functools import wraps
 
 from .parameterized import (
-    Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, transform_reference,
+    Event, Parameter, Parameterized, ParameterizedMetaclass, Watcher, watch_ref,
+    resolve_value, transform_reference, _LiveDependencyInfo,
 )
 from ._utils import iscoroutinefunction
 
 if t.TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Mapping
+
+    from .reactive import reactive_ops
 
     _Y = t.TypeVar("_Y")
     _T = t.TypeVar("_T")
@@ -21,11 +23,20 @@ _P = t.ParamSpec("_P")
 _FullP = t.ParamSpec("_FullP")
 _R = t.TypeVar("_R", covariant=True)
 _S = t.TypeVar("_S")
-Dependency = Parameter | str
+
+class _Reactive(t.Protocol):
+    @property
+    def rx(self) -> reactive_ops: ...
+
+class _BoundFunction(_Reactive, t.Protocol[_P, _R]):
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R: ...
+
+Reference = Parameter | _Reactive
+Dependency = Reference | str
 
 class DependencyInfo(t.TypedDict):
-    dependencies: tuple[Dependency, ...]
-    kw: dict[str, Dependency]
+    dependencies: Collection[Dependency]
+    kw: Mapping[str, Dependency]
     watch: bool
     on_init: bool
 
@@ -42,6 +53,12 @@ class DependsFunc(t.Protocol[_P, _R]):
 
 @t.overload
 def depends(
+    *dependencies: Reference, watch: bool = False, on_init: bool = False, **kw: Reference
+) -> Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
+    ...
+
+@t.overload
+def depends(
     func: Callable[t.Concatenate[_S, _P], _R], /, *dependencies: Dependency, watch: bool = False, on_init: bool = False, **kw: Dependency
 ) -> DependsFunc[_P, _R]:
     ...
@@ -52,23 +69,20 @@ def depends(
 ) -> Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
     ...
 
-@t.overload
-def depends(
-    *dependencies: Parameter, watch: bool = False, on_init: bool = False, **kw: Parameter
-) -> Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
-    ...
-
 def depends(
     *dependencies: Dependency | Callable[t.Concatenate[_S, _P], _R], watch: bool = False, on_init: bool = False, **kw: Dependency
 ) -> DependsFunc[_P, _R] | Callable[[Callable[t.Concatenate[_S, _P], _R]], DependsFunc[_P, _R]]:
     """
     Annotates a function or :class:`Parameterized` method to express its dependencies.
 
-    The specified dependencies can be either be :class:`Parameter` instances or if a
-    method is supplied they can be defined as strings referring to Parameters
-    of the class, or Parameters of subobjects (Parameterized objects that are
-    values of this object's parameters). Dependencies can either be on
-    Parameter values, or on other metadata about the Parameter.
+    Dependencies can be :class:`Parameter` instances, reactive expressions or
+    functions returned by :func:`param.bind`. A leading bound function is a
+    dependency when used alone or followed only by string specifications.
+    With other dependencies, ``depends(bound, *deps)`` wraps the bound function.
+    Free functions receive resolved values as positional or keyword arguments.
+    Watched methods run on the instance without additional arguments. Methods
+    can also use strings to refer to Parameters on the class or its subobjects,
+    including Parameter metadata.
 
     Parameters
     ----------
@@ -80,8 +94,16 @@ def depends(
         by default ``False``.
 
     """
-    if dependencies and callable(dependencies[0]) and not isinstance(dependencies[0], (str, Parameter)):
-        func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dependencies[0])
+    dep0 = dependencies[0] if dependencies else None
+    if (
+        callable(dep0) and not isinstance(dep0, (str, Parameter))
+        and transform_reference(dep0) is dep0
+        and not (
+            hasattr(dep0, '__bound_function__') and not kw
+            and all(isinstance(d, str) for d in dependencies[1:])
+        )
+    ):
+        func = t.cast("Callable[t.Concatenate[_S, _P], _R]", dep0)
         deps = t.cast("tuple[Dependency, ...]", dependencies[1:])
         return t.cast("DependsFunc[_P, _R]", _depends_impl(func, *deps, watch=watch, on_init=on_init, **kw))
 
@@ -91,6 +113,10 @@ def depends(
         return t.cast("DependsFunc[_P, _R]", _depends_impl(func, *deps, watch=watch, on_init=on_init, **kw))
 
     return _decorator
+
+
+def _is_watchable(dep: t.Any) -> bool:
+    return isinstance(dep, Parameter) or hasattr(dep, '_dinfo')
 
 
 def _depends_impl(
@@ -127,11 +153,13 @@ def _depends_impl(
 
     deps = list(dependencies)+list(kw.values())
     string_specs = False
+    bound = hasattr(func, '__bound_function__')
+    live = bound
     for dep in deps:
         if isinstance(dep, str):
             string_specs = True
         elif hasattr(dep, '_dinfo'):
-            pass
+            live = True
         elif not isinstance(dep, Parameter):
             raise ValueError('The depends decorator only accepts string '
                              'types referencing a parameter or parameter '
@@ -156,9 +184,11 @@ def _depends_impl(
                              'or function is not supported when referencing '
                              'parameters by name.')
 
-    _dinfo = t.cast("DependencyInfo", dict(getattr(func, '_dinfo', {})))
-    _dinfo.update({'dependencies': dependencies,
-                   'kw': kw, 'watch': watch, 'on_init': on_init})
+    info = getattr(func, '_dinfo', {})
+    if live:
+        _dinfo = t.cast("DependencyInfo", _LiveDependencyInfo(info, dependencies, kw, watch, on_init, bound))
+    else:
+        _dinfo = t.cast("DependencyInfo", dict(info, dependencies=dependencies, kw=kw, watch=watch, on_init=on_init))
 
     typed_depends = t.cast("_DepsFn[_FullP, _R]", _depends)
     typed_depends._dinfo = _dinfo
@@ -168,35 +198,29 @@ def _depends_impl(
     if string_specs or not watch:
          # string_specs case handled elsewhere (later), in Parameterized.__init__
          return typed_depends
-    param_args = [dep for dep in dependencies if isinstance(dep, Parameter)]
-    param_kwargs = {n: dep for n, dep in kw.items() if isinstance(dep, Parameter)}
-    param_deps = list(param_args) + list(param_kwargs.values())
+    param_args = [dep for dep in dependencies if _is_watchable(dep)]
+    param_kwargs = {n: dep for n, dep in kw.items() if _is_watchable(dep)}
+    param_deps = (*param_args, *param_kwargs.values())
 
-    def _dep_owner_name(dep: Parameter) -> tuple[Parameterized, str] | None:
-        owner = dep.owner
-        name = dep.name
-        if owner is None or name is None:
-            return None
-        return owner, name
+    if bound:
+        # bind reads its arguments itself. Evaluating them here would call
+        # nested functions twice on each event.
+        param_kwargs = {n: dep for n, dep in param_kwargs.items() if isinstance(dep, Parameter)}
 
     def _resolve_args() -> tuple[t.Any, ...]:
         args: list[t.Any] = []
         for dep in param_args:
-            owner_name = _dep_owner_name(dep)
-            if owner_name is None:
+            if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
                 continue
-            owner, name = owner_name
-            args.append(getattr(owner, name))
+            args.append(resolve_value(dep))
         return tuple(args)
 
     def _resolve_kwargs() -> dict[str, t.Any]:
         dep_kwargs: dict[str, t.Any] = {}
         for key, dep in param_kwargs.items():
-            owner_name = _dep_owner_name(dep)
-            if owner_name is None:
+            if isinstance(dep, Parameter) and (dep.owner is None or dep.name is None):
                 continue
-            owner, name = owner_name
-            dep_kwargs[key] = getattr(owner, name)
+            dep_kwargs[key] = resolve_value(dep)
         return dep_kwargs
 
     if inspect.isgeneratorfunction(func):
@@ -227,14 +251,6 @@ def _depends_impl(
             return func(*args, **dep_kwargs)
         cb = cb_sync
 
-    grouped = defaultdict(list)
-    for dep in param_deps:
-        grouped[id(dep.owner)].append(dep)
-    for group in grouped.values():
-        if group[0].owner is None:
-            continue
-        typed_depends._watchers.append(
-            group[0].owner.param.watch(cb, [dep.name for dep in group])
-        )
+    typed_depends._watchers.extend(watch_ref(param_deps, cb, recursive=True, queued=watch == 'queued'))
 
     return typed_depends

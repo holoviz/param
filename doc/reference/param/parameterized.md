@@ -124,8 +124,36 @@ of {py:class}`Parameterized` classes and instances.
   parameterized.register_reference_transform
   parameterized.resolve_ref
   parameterized.resolve_value
+  parameterized.shared_parameters
+  parameterized.watch_ref
   script_repr
 ```
+
+### Inspecting and watching references
+
+*New in version 2.6.0: `flat=False` and `watch_ref()`.*
+
+Use `resolve_ref()` to list the source parameters of a reference. Pass `flat=False` to see its direct inputs instead. Neither lookup evaluates the reference.
+
+```python
+import param
+from param.parameterized import resolve_ref, watch_ref
+
+quantity = param.rx(2)
+total = quantity * 5
+label = param.bind(str, total)
+assert resolve_ref(label, flat=False)[0] is total
+
+changes = []
+watchers = watch_ref(label, lambda *events: changes.extend(events))
+quantity.rx.value = 3
+assert changes[0].new == 3
+
+for watcher in watchers:
+    watcher.remove()
+```
+
+`watch_ref()` subscribes to the direct inputs and passes the original events to the callback. Here the event reports the new quantity, `3`. To receive the formatted total, `'15'`, use `label.rx.watch()` instead. Pass `recursive=True` to `resolve_ref()` or `watch_ref()` to include references inside containers.
 
 ## Module variables
 

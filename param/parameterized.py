@@ -1418,9 +1418,11 @@ def _m_caller(
     """
     function = getattr(self, method_name)
     _caller = _async_caller if iscoroutinefunction(function) else _sync_caller
-    caller = partial(_caller, what=what, changed=changed, callback=callback, function=function)
-    t.cast("t.Any", caller)._watcher_name = method_name
-    return caller
+    return partial(_caller, what=what, changed=changed, callback=callback, function=function)
+
+
+def _update_subobject_deps(obj: Parameterized, attribute: str | None, *events: Event) -> None:
+    obj.param._update_deps(attribute)
 
 
 def _add_doc(obj, docstring):
@@ -3801,13 +3803,8 @@ class Parameters:
             return None, None, param_dep.what
         callback = None
         if depth > 0:
-            def cb(*events):
-                """
-                If a subobject changes, we need to notify the main
-                object to update the dependencies.
-                """
-                obj.param._update_deps(attribute)
-            callback = cb
+            # A closure would still update the original parent after deepcopy.
+            callback = partial(_update_subobject_deps, obj, attribute)
 
         p = '.'.join(spec_parts[depth+1:])
         if p == 'param':
@@ -7106,9 +7103,9 @@ class Parameterized(metaclass=ParameterizedMetaclass):
                         if watcher.inst is not None:
                             watcher_args[0] = self
                         fn = watcher.fn
-                        if hasattr(fn, '_watcher_name'):
-                            watcher_args[2] = _m_caller(self, fn._watcher_name)
-                        elif get_method_owner(fn) is watcher.inst:
+                        # A depends watcher can call a method on a parent object.
+                        # deepcopy has already copied that bound method with its owner.
+                        if get_method_owner(fn) is watcher.inst:
                             watcher_args[2] = getattr(self, fn.__name__)
                         new_watchers.append(Watcher(*watcher_args))
                     param_watchers[p][attr] = new_watchers

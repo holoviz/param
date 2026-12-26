@@ -14,6 +14,7 @@ import contextvars
 import copy
 import datetime as dt
 import enum
+import heapq
 import inspect
 import numbers
 import operator
@@ -1295,6 +1296,75 @@ def _params_depended_on(minfo, dynamic=True, intermediate=True, *, direct=False)
                 deps += method_deps
                 dynamic_deps += method_dynamic_deps
     return deps, dynamic_deps
+
+
+def _watched_method_deps(
+    cls: ParameterizedMetaclass,
+    method_name: str,
+    watched_names: set[str],
+    _seen: set[str] | None = None,
+) -> set[str]:
+    if _seen is None:
+        _seen = {method_name}
+    method = getattr(cls, method_name, None)
+    dinfo = getattr(method, '_dinfo', None)
+    if not dinfo:
+        return set()
+    specs = dinfo.args if isinstance(dinfo, _LiveDependencyInfo) else dinfo.get('dependencies', ())
+    if isinstance(dinfo, _LiveDependencyInfo):
+        specs = chain(specs, dinfo.refs.raw.values())
+    found: set[str] = set()
+    for spec in specs:
+        if not isinstance(spec, str):
+            continue
+        ddeps, _ = cls.param._spec_to_obj(spec, dynamic=False)
+        for dep in ddeps:
+            if isinstance(dep, MInfo) and dep.inst is None and dep.cls is cls:
+                if dep.name in _seen:
+                    continue
+                _seen.add(dep.name)
+                if dep.name in watched_names:
+                    found.add(dep.name)
+                found.update(_watched_method_deps(cls, dep.name, watched_names, _seen))
+    return found
+
+
+def _order_watched_methods(cls: ParameterizedMetaclass, watched: list[t.Any]) -> list[t.Any]:
+    if len(watched) < 2:
+        return watched
+    watched_names = {entry[0] for entry in watched}
+    deps_map = {
+        entry[0]: _watched_method_deps(cls, entry[0], watched_names)
+        for entry in watched
+    }
+    if not any(deps_map.values()):
+        return watched
+
+    dependents: dict[str, list[int]] = defaultdict(list)
+    in_degree = [0] * len(watched)
+    for idx, entry in enumerate(watched):
+        reqs = deps_map[entry[0]]
+        in_degree[idx] = len(reqs)
+        for req in reqs:
+            dependents[req].append(idx)
+
+    ready = [idx for idx, deg in enumerate(in_degree) if deg == 0]
+    ordered: list[t.Any] = []
+    placed: set[int] = set()
+    while ready:
+        idx = heapq.heappop(ready)
+        ordered.append(watched[idx])
+        placed.add(idx)
+        for dep_idx in dependents[watched[idx][0]]:
+            in_degree[dep_idx] -= 1
+            if in_degree[dep_idx] == 0:
+                heapq.heappush(ready, dep_idx)
+
+    if len(ordered) < len(watched):
+        for idx, entry in enumerate(watched):
+            if idx not in placed:
+                ordered.append(entry)
+    return ordered
 
 
 def _resolve_mcs_deps(obj, resolved, dynamic, intermediate=True, *, direct=False):
@@ -5851,7 +5921,7 @@ class ParameterizedMetaclass(type):
                     and dinfo.get('watch')):
                     _inherited.append(dep)
 
-        param_ns._depends = {'watch': _inherited+_watch}
+        param_ns._depends = {'watch': _order_watched_methods(mcs, _inherited + _watch)}
 
         if docstring_signature:
             mcs.__class_docstring()

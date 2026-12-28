@@ -465,6 +465,28 @@ class TestObjectSelectorParameters(unittest.TestCase):
         self.assertEqual(p.param.s.objects, [2, 3])
         self.assertEqual(p.changes, [('s', [2, 3])])
 
+    def test_pop_objects_dict_first_index(self):
+        p = self.P()
+
+        self.assertEqual(p.param.s.objects.pop(0), 1)
+
+        with self.assertRaises(ValueError):
+            p.s = 1
+
+        self.assertEqual(p.param.s.objects, [2, 3])
+        self.assertEqual(p.param.s.names, {'two': 2, 'three': 3})
+        self.assertEqual(p.param.s.get_range(), {'two': 2, 'three': 3})
+        self.assertEqual(p.changes, [('s', [2, 3])])
+
+    def test_pop_objects_dict_last_index(self):
+        p = self.P()
+
+        self.assertEqual(p.param.s.objects.pop(), 3)
+
+        self.assertEqual(p.param.s.objects, [1, 2])
+        self.assertEqual(p.param.s.names, {'one': 1, 'two': 2})
+        self.assertEqual(p.changes, [('s', [1, 2])])
+
     def test_remove_objects_dict(self):
         p = self.P()
         p.param.s.objects.remove(1)

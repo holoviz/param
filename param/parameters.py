@@ -2544,14 +2544,14 @@ class ListProxy(list):
         index = args[0] if args else -1
         if isinstance(index, int):
             with self._trigger():
-                super().pop(index)
-                object = self._parameter._objects.pop(index)
+                object = super().pop(index)
+                self._parameter._objects.pop(index)
                 if self._parameter.names:
                     self._parameter.names = {
                         k: v for k, v in self._parameter.names.items()
-                        if v is object
+                        if v is not object
                     }
-            return
+            return object
         if self and not self._parameter.names:
             raise ValueError(
                 'Cannot pop an object from {clsname}.objects if '

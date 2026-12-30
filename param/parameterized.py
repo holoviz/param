@@ -4424,21 +4424,45 @@ class Parameters:
 
     def set_dynamic_time_fn(self_, time_fn: Callable, sublistattr: str | None = None) -> None:
         """
-        Set ``time_fn`` for all :class:`param.Dynamic` Parameters of this class or
-        instance object that are currently being dynamically
-        generated.
+        Set the time function for all dynamic Parameters of this object.
 
-        Additionally, sets ``_Dynamic_time_fn=time_fn`` on this class or
-        instance object, so that any future changes to Dynamic
-        Parameters can inherit ``time_fn`` (e.g. if a :class:`param.Number` is changed
-        from a float to a number generator, the number generator will
-        inherit ``time_fn``).
+        Sets ``time_fn`` on the value generator of each currently dynamic
+        Parameter (i.e. a Parameter whose value is produced by a callable
+        generator such as a ``numbergen`` object), and stores it as
+        ``_Dynamic_time_fn`` on this class or instance so that future
+        dynamic Parameters inherit it.
 
-        If specified, sublistattr is the name of an attribute of this
-        class or instance that contains an iterable collection of
-        subobjects on which ``set_dynamic_time_fn`` should be called.  If
-        the attribute sublistattr is present on any of the subobjects,
-        ``set_dynamic_time_fn()`` will be called for those, too.
+        The ``time_fn`` is used to decide when a new value is generated
+        when ``param.Dynamic.time_dependent`` is ``True``. When
+        ``time_dependent`` is ``False`` or ``time_fn`` is ``None``, a new
+        value is produced on every access.
+
+        Parameters
+        ----------
+        time_fn : callable or None
+            A callable that returns the current time value, or ``None`` to
+            disable time-based caching.
+        sublistattr : str or None, optional
+            Name of an attribute on this class or instance containing an
+            iterable of subobjects. ``set_dynamic_time_fn`` is called
+            recursively on each subobject's ``.param`` accessor. If the
+            named attribute is missing, it is treated as an empty list.
+            Default is ``None``.
+
+        Returns
+        -------
+        None
+
+        Examples
+        --------
+        >>> import param, numbergen
+        >>> class P(param.Parameterized):
+        ...     x = param.Dynamic(default=numbergen.UniformRandom())
+        >>> p = P()
+        >>> time_fn = lambda: 0
+        >>> p.param.set_dynamic_time_fn(time_fn)
+        >>> p.param.get_value_generator('x')._Dynamic_time_fn is time_fn
+        True
         """
         self_or_cls = self_.self_or_cls
         self_or_cls._Dynamic_time_fn = time_fn  # type: ignore[union-attr, ty:invalid-assignment]  # pyright: ignore[reportAttributeAccessIssue]

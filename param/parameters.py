@@ -4410,10 +4410,12 @@ class resolve_path(ParameterizedFunction):
 
 class Path(Parameter[_T]):
     """
-    Parameter that can be set to a string specifying the path of a file or folder.
+    Parameter that can be set to a string or a pathlib.Path specifying the
+    path of a file or folder.
 
-    The string should be specified in UNIX style, but it will be
-    returned in the format of the user's operating system. Please use
+    Strings should be specified in UNIX style. Existing paths are returned as
+    strings in the format of the user's operating system. When check_exists
+    is False, a path that does not exist is returned as supplied. Please use
     the :class:`Filename` or :class:`Foldername` Parameters if you require discrimination
     between the two possibilities.
 

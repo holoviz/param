@@ -12,6 +12,27 @@ import pytest
 from .utils import check_defaults
 
 
+@pytest.mark.parametrize('parameter', [param.Path, param.Filename, param.Foldername])
+def test_pathlib_values(tmp_path, parameter):
+    """Path objects work as defaults and assignments for path parameters."""
+    target = tmp_path / 'resource'
+    if parameter is param.Foldername:
+        target.mkdir()
+    else:
+        target.touch()
+
+    class P(param.Parameterized):
+        path = parameter(target, check_exists=False)
+
+    p = P()
+    assert p.path == str(target)
+    missing = tmp_path / 'missing'
+    p.path = missing
+    assert p.path == missing
+    p.path = target
+    assert p.path == str(target)
+
+
 @pytest.mark.parametrize(('parameter', 'kind'), [
     (param.Path, 'Path'), (param.Filename, 'File'), (param.Foldername, 'Folder'),
 ])

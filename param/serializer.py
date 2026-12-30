@@ -5,6 +5,7 @@ Parameterized objects.
 from __future__ import annotations
 
 import json
+import sys
 import textwrap
 import typing as t
 
@@ -91,8 +92,14 @@ class JSONSerialization(Serialization):
         return json.loads(serialized)
 
     @classmethod
+    def _json_default(cls, obj: t.Any) -> t.Any:
+        if (np := sys.modules.get("numpy")) and isinstance(obj, np.integer):
+            return int(obj)
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+    @classmethod
     def dumps(cls, obj: t.Any) -> str:
-        return json.dumps(obj)
+        return json.dumps(obj, default=cls._json_default)
 
     @classmethod
     def schema(

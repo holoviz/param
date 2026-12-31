@@ -836,6 +836,7 @@ class TestWatch(unittest.TestCase):
                     )
                 ):
                     self.param.watch(print, 'x')
+                super().__init__(**params)
 
         P()
 
@@ -1186,6 +1187,7 @@ class TestTrigger(unittest.TestCase):
                     )
                 ):
                     self.param.trigger('x')
+                super().__init__(**params)
 
         P()
 

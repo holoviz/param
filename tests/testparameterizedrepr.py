@@ -222,7 +222,8 @@ def test_pprint_signature_overridden():
     # https://github.com/holoviz/param/issues/785
 
     class P(param.Parameterized):
-        def __init__(self, **params): pass
+        def __init__(self, **params):
+            super().__init__(**params)
 
     class T(P): pass
 

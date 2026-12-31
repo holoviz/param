@@ -5988,7 +5988,13 @@ class Parameters:
 
         changed_params = self.param.values(onlychanged=script_repr_suppress_defaults)
         values = self.param.values()
-        spec = getfullargspec(type(self).__init__)
+        init_fn = type(self).__init__
+        while (
+            hasattr(init_fn, "__wrapped__")
+            and "__signature__" not in getattr(init_fn, "__dict__", {})
+        ):
+            init_fn = init_fn.__wrapped__
+        spec = getfullargspec(init_fn)
         if 'self' not in spec.args or spec.args[0] != 'self':
             raise KeyError(f"'{type(self).__name__}.__init__.__signature__' must contain 'self' as its first Parameter.")
         args = spec.args[1:]
@@ -6044,6 +6050,64 @@ class Parameters:
         qualifier = mod + '.'  if qualify else ''
         arguments = arglist + keywords + (['**%s' % spec.varargs] if spec.varargs else [])
         return qualifier + '{}({})'.format(self.__class__.__name__,  (','+separator+prefix).join(arguments))
+
+
+# Tracks instances currently inside a wrapped Parameterized __init__ call per
+# thread so subclass/super calls only run post-init and missing-super checks
+# once at the outermost __init__ return.
+_ACTIVE_INITS = threading.local()
+
+
+def _get_active_inits() -> set[int]:
+    active = getattr(_ACTIVE_INITS, "ids", None)
+    if active is None:
+        active = set()
+        _ACTIVE_INITS.ids = active
+    return active
+
+
+def _wrap_parameterized_init(init_fn: Callable) -> Callable:
+    """Wrap a Parameterized ``__init__`` to run ``__post_init__`` and warn on missing ``super()``.
+
+    Uses ``functools.wraps`` so ``inspect.signature(cls)`` continues to report
+    the original ``__init__`` signature (and ``ParameterizedMetaclass.__signature__``
+    keeps expanding parameter keywords when ``DEFAULT_SIGNATURE`` is used).
+    """
+    if getattr(init_fn, "_param_init_wrapped", False):
+        return init_fn
+
+    @wraps(init_fn)
+    def _param_init_wrapper(self, *args, **kwargs):
+        active = _get_active_inits()
+        obj_id = id(self)
+        is_outer = obj_id not in active
+        if is_outer:
+            active.add(obj_id)
+        try:
+            result = init_fn(self, *args, **kwargs)
+        except BaseException:
+            if is_outer:
+                active.discard(obj_id)
+            raise
+        if is_outer:
+            active.discard(obj_id)
+            priv = self.__dict__.get("_param__private")
+            if not isinstance(priv, _InstancePrivate) or not priv.initialized:
+                warnings.warn(
+                    f"{type(self).__name__}.__init__ did not call "
+                    f"super().__init__(**params). Parameters, watchers, and "
+                    f"dependencies may not be initialized. Call "
+                    f"super().__init__(**params) in __init__, or define "
+                    f"__post_init__(self) instead.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            elif type(self).__post_init__ is not Parameterized.__post_init__:
+                self.__post_init__()
+        return result
+
+    _param_init_wrapper._param_init_wrapped = True  # type: ignore[attr-defined]
+    return _param_init_wrapper
 
 
 class ParameterizedMetaclass(type):
@@ -6151,6 +6215,20 @@ class ParameterizedMetaclass(type):
                     _inherited.append(dep)
 
         param_ns._depends = {'watch': _inherited+_watch}
+
+        pf_cls = globals().get("ParameterizedFunction")
+        is_pf = pf_cls is not None and issubclass(mcs, pf_cls)
+        if not is_pf and name != "Parameterized" and "Parameterized" in globals():
+            base_cls = globals()["Parameterized"]
+            if issubclass(mcs, base_cls):
+                if "__init__" in dict_:
+                    wrapped = _wrap_parameterized_init(dict_["__init__"])
+                    type.__setattr__(mcs, "__init__", wrapped)
+                elif "__post_init__" in dict_ and not getattr(
+                    type.__getattribute__(mcs, "__init__"), "_param_init_wrapped", False
+                ):
+                    wrapped = _wrap_parameterized_init(type.__getattribute__(mcs, "__init__"))
+                    type.__setattr__(mcs, "__init__", wrapped)
 
         if docstring_signature:
             mcs.__class_docstring()
@@ -7126,6 +7204,19 @@ class _NS:
     def __get__(self, obj: C | None, objtype: type[C]) -> Parameters:
         if obj is None:
             return objtype._param__parameters
+        objdict = getattr(obj, "__dict__", None)
+        if (
+            objdict is not None
+            and not isinstance(objdict.get("_param__private"), _InstancePrivate)
+            and id(obj) not in _get_active_inits()
+        ):
+            warnings.warn(
+                f"Accessing '.param' on an uninitialized {objtype.__name__} instance. "
+                f"Ensure super().__init__(**params) is called in __init__, or move "
+                f"custom setup logic to __post_init__(self).",
+                UserWarning,
+                stacklevel=2,
+            )
         return Parameters(objtype, self=obj)
 
 
@@ -7359,6 +7450,14 @@ class Parameterized(metaclass=ParameterizedMetaclass):
             _bump_ref_epoch()
         for pname in scheduled:
             _notify_async_ref_settle_change(self, pname)
+
+    def __post_init__(self) -> None:
+        """Run custom setup automatically after ``__init__`` finishes.
+
+        Subclasses can override ``__post_init__`` to perform setup after
+        parameters, defaults, refs, and watchers are initialized, without
+        overriding ``__init__`` or calling ``super().__init__(**params)``.
+        """
 
     # 'Special' methods
 

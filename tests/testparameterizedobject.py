@@ -792,6 +792,7 @@ class TestParameterized(unittest.TestCase):
                     )
                 ):
                     self.param.objects()
+                super().__init__(**params)
         P()
 
     def test_instance_param_getitem(self):

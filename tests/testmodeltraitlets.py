@@ -280,6 +280,41 @@ class Validated(tl.HasTraits):
         return min(10, proposal.value)
 
 
+@pytest.mark.parametrize("mode", ["single", "update", "batch"])
+def test_validation_watcher_order(mode):
+    source = Validated()
+    mirror = param.Model.from_traitlets(source)
+    calls = []
+
+    def record(*events):
+        calls.append([(e.name, e.old, e.new) for e in events])
+
+    def write(value, other):
+        if mode == "single":
+            mirror.value = value
+        elif mode == "update":
+            mirror.param.update(value=value, other=other)
+        else:
+            with param.batch():
+                mirror.value = value
+                mirror.other = other
+
+    mirror.param.watch(record, ["value", "other"])
+    with pytest.raises(tl.TraitError, match="negative"):
+        write(-1, 8)
+    assert calls == []
+    assert (mirror.value, mirror.other) == (source.value, source.other) == (1, 2)
+    write(25, 9)
+    if mode == "batch":
+        # Global batches coalesce all writes to the same parameter.
+        assert calls == [[("value", 1, 10), ("other", 2, 9)]]
+    elif mode == "update":
+        assert calls == [[("value", 1, 25), ("other", 2, 9)], [("value", 25, 10)]]
+    else:
+        assert calls == [[("value", 1, 25)], [("value", 25, 10)]]
+    assert mirror.value == source.value == 10
+
+
 def test_validation_and_rollback():
     source = Validated()
     mirror = param.Model.from_traitlets(source)

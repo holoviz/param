@@ -209,7 +209,7 @@ class _TraitLink:
         self.source = weakref.ref(source)
         self.mirror = mirror
         self.names = {mirror.param[attr].metadata["trait"]: attr for attr in values}
-        self.watcher = mirror.param.watch(self.to_traits, list(values), onlychanged=False)
+        self.watcher = mirror.param.watch(self.to_traits, list(values), onlychanged=False, queued=True)
         source.observe(self.from_trait, names=list(self.names))
 
     def from_trait(self, change):

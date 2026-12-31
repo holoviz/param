@@ -129,7 +129,7 @@ def model_from_traitlets(
     else:
         selected = set(include)
     selected.difference_update(exclude or ())
-    fields: dict[str, Any] = {"unlink": _unlink, "__reduce__": _reduce, "__copy__": _copy}
+    fields: dict[str, Any] = {"unlink": _unlink, "__reduce__": _reduce}
     values = {}
     for key in sorted(selected):
         attr = key
@@ -169,10 +169,6 @@ def _unlink(self):
             source.unobserve(link.from_trait, names=list(link.names))
 
 
-def _copy(self):
-    return type(self)(**self.param.values())
-
-
 def _reduce(self):
     # Dynamic Model classes have no importable name. Save the descriptors
     # without their owners, rather than pickling the source or its observers.
@@ -188,7 +184,7 @@ def _reduce(self):
 
 
 def _restore(base, name, fields, values):
-    fields.update(unlink=_unlink, __reduce__=_reduce, __copy__=_copy)
+    fields.update(unlink=_unlink, __reduce__=_reduce)
     return _create_model(base, name, {}, fields, None, __name__)(**values)
 
 

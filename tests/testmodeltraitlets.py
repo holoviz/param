@@ -416,6 +416,22 @@ def test_widget_can_exceed_inferred_parameter(initial):
     assert source.value == 4
 
 
+def test_shallow_copy_keeps_validation_when_mirror_widens():
+    class Source(tl.HasTraits):
+        value = tl.Int(max=3)
+        items = tl.List()
+
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    clone = copy.copy(mirror)
+    assert clone.items is mirror.items
+    source.traits()["value"].max = 10
+    source.value = 5
+    assert mirror.value == 5
+    with pytest.raises(ValueError):
+        clone.value = 5
+
+
 @pytest.mark.parametrize("batch", [True, False])
 def test_batched_writes(batch):
     holds = []

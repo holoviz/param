@@ -487,6 +487,24 @@ class TestObjectSelectorParameters(unittest.TestCase):
         self.assertEqual(p.param.s.names, {'one': 1, 'two': 2})
         self.assertEqual(p.changes, [('s', [1, 2])])
 
+    def test_pop_objects_dict_index_keeps_label_of_equal_value(self):
+        cases = [
+            (0, {'second': 7, 'third': 9}),
+            (1, {'first': 7, 'third': 9}),
+            (-2, {'first': 7, 'third': 9}),
+            (-3, {'second': 7, 'third': 9}),
+        ]
+        for index, expected in cases:
+            with self.subTest(index=index):
+                class P(param.Parameterized):
+                    s = param.Selector(objects={'first': 7, 'second': 7, 'third': 9})
+
+                self.assertEqual(P.param.s.objects.pop(index), 7)
+
+                self.assertEqual(P.param.s.objects, [7, 9])
+                self.assertEqual(P.param.s.names, expected)
+                self.assertEqual(P.param.s.get_range(), expected)
+
     def test_remove_objects_dict(self):
         p = self.P()
         p.param.s.objects.remove(1)

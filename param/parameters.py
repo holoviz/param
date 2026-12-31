@@ -2545,11 +2545,16 @@ class ListProxy(list):
         if isinstance(index, int):
             with self._trigger():
                 object = super().pop(index)
-                self._parameter._objects.pop(index)
+                objects = self._parameter._objects
+                position = index if index >= 0 else index + len(objects)
+                objects.pop(index)
                 if self._parameter.names:
+                    # Several labels can share a value: drop only the popped one.
+                    occurrence = sum(o is object for o in objects[:position])
+                    labels = [k for k, v in self._parameter.names.items() if v is object]
                     self._parameter.names = {
                         k: v for k, v in self._parameter.names.items()
-                        if v is not object
+                        if k not in labels[occurrence:occurrence + 1]
                     }
             return object
         if self and not self._parameter.names:

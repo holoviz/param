@@ -148,6 +148,8 @@ def test_assign_initially_unset_traits():
     source = Source()
     mirror = param.Model.from_traitlets(source)
     assert mirror.choice is mirror.child is mirror.pair is None
+    assert isinstance(mirror.param.choice, param.Selector)
+    assert mirror.param.choice.objects == ["a", "b"]
     mirror.choice = "b"
     mirror.child = {"key": 1}
     mirror.pair = (1, 2)
@@ -293,6 +295,23 @@ def test_validation_and_rollback():
     assert (mirror.value, mirror.other) == (source.value, source.other) == (10, 2)
     mirror.value = 7
     assert source.value == 7
+
+
+def test_validator_raises_value_error_before_commit():
+    class Source(tl.HasTraits):
+        value = tl.Int(2)
+
+        @tl.validate("value")
+        def validate_value(self, proposal):
+            if proposal.value < 0:
+                raise ValueError("negative")
+            return proposal.value
+
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    with pytest.raises(ValueError, match="negative"):
+        mirror.value = -1
+    assert mirror.value == source.value == 2
 
 
 def test_type_coercion():
@@ -448,4 +467,7 @@ def test_all_default_widgets(widgets):
         assert isinstance(P(), param.Model), cls
         mirror = param.Model.from_traitlets(widget)
         assert isinstance(mirror, param.Model), cls
+        for name, p in mirror.param.objects().items():
+            if name != "name":
+                assert getattr(mirror, name) is getattr(widget, p.metadata["trait"]), (cls, name)
         mirror.unlink()

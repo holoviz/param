@@ -82,7 +82,7 @@ def _parameter(trait: Any) -> Parameter:
         if default is tl.Undefined:
             default = None
     kwargs.update(
-        default=default, allow_None=trait.allow_none, doc=trait.help, constant=trait.read_only,
+        default=default, allow_None=trait.allow_none or default is None, doc=trait.help, constant=trait.read_only,
         metadata={"trait": trait.name}, allow_refs=False,
     )
     if default is not None and not isinstance(default, (int, float, complex, str, bytes, type, memoryview)):
@@ -106,7 +106,7 @@ def _trait_value(source, key):
         warnings.filterwarnings("ignore", "Explicit using of Undefined", DeprecationWarning, "traitlets")
         try:
             return getattr(source, key)
-        except tl.TraitError:
+        except tl.TraitError:  # cleanup: ignore[silent-except] An unset trait maps to None.
             return None
 
 
@@ -240,9 +240,13 @@ class _TraitLink:
                 updates[key] = event.new
         if not updates:
             return
-        hold_sync = getattr(source, "hold_sync", nullcontext)
+        hold_sync = getattr(source, "hold_sync", None)
+        # For a single write, validate before storing the value. Traitlets
+        # defers validation in a hold and only rolls back TraitError.
+        batch = len(updates) > 1
+        sync = hold_sync() if batch and callable(hold_sync) else nullcontext()
         try:
-            with hold_sync(), source.hold_trait_notifications():
+            with sync, source.hold_trait_notifications() if batch else nullcontext():
                 for key, value in updates.items():
                     setattr(source, key, value)
         finally:

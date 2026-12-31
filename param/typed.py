@@ -8,7 +8,7 @@ import sys
 import types
 import typing as t
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, dataclass_transform
 
 from .parameterized import (
@@ -465,7 +465,7 @@ class Model(Parameterized, metaclass=ModelMetaclass):
     @classmethod
     def from_traitlets(
         cls, source: Any, *, name: str | None = None,
-        include: Iterable[str] | None = None, exclude: Iterable[str] | None = None,
+        include: t.Iterable[str] | None = None, exclude: t.Iterable[str] | None = None,
     ) -> Any:
         """
         Create a Model subclass or a linked instance from traitlets.

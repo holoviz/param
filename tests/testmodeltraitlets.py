@@ -98,6 +98,20 @@ def test_trait_details():
         P(count=6)
 
 
+def test_union_allows_none_from_member():
+    class Source(tl.HasTraits):
+        value = tl.Union([tl.Unicode(), tl.Int(allow_none=True)])
+
+    P = param.Model.from_traitlets(Source)
+    assert P.param.value.allow_None
+    assert P(value=None).value is None
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    mirror.value = None
+    assert source.value is None
+    assert mirror.param.value.class_ == (str, int)
+
+
 def test_container_defaults_and_constraints():
     class Source(tl.HasTraits):
         items = tl.List(tl.Int(), default_value=[1], minlen=1, maxlen=3)

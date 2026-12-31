@@ -81,8 +81,11 @@ def _parameter(trait: Any) -> Parameter:
             default = None
         if default is tl.Undefined:
             default = None
+    allow_none = trait.allow_none or default is None or (
+        isinstance(trait, tl.Union) and any(member.allow_none for member in trait.trait_types)
+    )
     kwargs.update(
-        default=default, allow_None=trait.allow_none or default is None, doc=trait.help, constant=trait.read_only,
+        default=default, allow_None=allow_none, doc=trait.help, constant=trait.read_only,
         metadata={"trait": trait.name}, allow_refs=False,
     )
     if default is not None and not isinstance(default, (int, float, complex, str, bytes, type, memoryview)):

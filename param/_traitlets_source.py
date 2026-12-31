@@ -229,7 +229,7 @@ class _TraitLink:
         with edit_constant(mirror):
             setattr(mirror, attr, value)
 
-    def to_traits(self, *events):
+    def to_traits(self, *events: Any) -> None:
         source = self.source()
         if source is None:
             return
@@ -240,7 +240,7 @@ class _TraitLink:
                 updates[key] = event.new
         if not updates:
             return
-        hold_sync = getattr(source, "hold_sync", None)
+        hold_sync: t.Callable[[], t.ContextManager] | None = getattr(source, "hold_sync", None)
         # For a single write, validate before storing the value. Traitlets
         # defers validation in a hold and only rolls back TraitError.
         batch = len(updates) > 1

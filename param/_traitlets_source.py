@@ -198,7 +198,15 @@ def _same(a, b):
     if type(a) is not type(b):
         return False
     try:
-        return bool(Comparator.is_equal(a, b))
+        if isinstance(a, (list, tuple)):
+            return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+        if "numpy" in sys.modules:
+            import numpy as np
+            if isinstance(a, np.ndarray):
+                return a.dtype == b.dtype and np.array_equal(a, b, equal_nan=a.dtype.kind in "fcMm")
+        return bool(Comparator.is_equal(a, b) or a == b)
     except Exception:  # cleanup: ignore[blind-except] Equality is user-defined and may raise.
         return False
 

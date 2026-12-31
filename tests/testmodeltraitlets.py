@@ -269,6 +269,44 @@ def test_no_echo(kind):
     assert len(observed) == len(watched) == 2
 
 
+def check_no_echo(source, name, value):
+    mirror = param.Model.from_traitlets(source)
+    observed, watched = [], []
+    source.observe(observed.append, name)
+    mirror.param.watch(watched.append, name, onlychanged=False)
+    setattr(mirror, name, value)
+    assert len(observed) == len(watched) == 1
+    assert getattr(mirror, name) is value
+
+
+def test_no_echo_validated_containers():
+    class Source(tl.HasTraits):
+        items = tl.List(tl.Instance(Incomparable))
+        mapping = tl.Dict(value_trait=tl.List(tl.Instance(Incomparable)))
+
+    check_no_echo(Source(), "items", [Incomparable()])
+    check_no_echo(Source(), "mapping", {"a": [Incomparable()]})
+
+
+def test_no_echo_widget_children(widgets):
+    first, second = widgets.Button(), widgets.Button()
+    check_no_echo(widgets.VBox(children=[first]), "children", (first, second))
+
+
+def test_no_echo_validated_array():
+    np = pytest.importorskip("numpy")
+
+    class Source(tl.HasTraits):
+        value = tl.Any()
+
+        @tl.validate("value")
+        def validate_value(self, proposal):
+            return proposal.value.copy()
+
+    check_no_echo(Source(), "value", np.array([1.0, np.nan]))
+    check_no_echo(Source(), "value", np.array(["a", "b"]))
+
+
 class Validated(tl.HasTraits):
     value = tl.Int(1)
     other = tl.Int(2)

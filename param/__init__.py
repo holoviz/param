@@ -84,6 +84,7 @@ from .parameters import (
     Dict,
     Array,
     DataFrame,
+    DataFrameLike,
     Series,
     Path,
     Filename,
@@ -100,6 +101,7 @@ from .parameters import (
     Event,
 )
 from .reactive import ReactiveError, bind, collect, current_node, rx
+from .serializer import ValidationError
 from .typed import Field, Model
 from ._utils import (
     descendents,
@@ -167,6 +169,7 @@ __all__ = (
     'Composite',
     'DEBUG',
     'DataFrame',
+    'DataFrameLike',
     'Date',
     'DateRange',
     'Dict',
@@ -207,6 +210,7 @@ __all__ = (
     'Tuple',
     'Undefined',
     'VERBOSE',
+    'ValidationError',
     'WARNING',
     'XYCoordinates',
     '__version__',

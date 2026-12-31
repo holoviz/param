@@ -1,5 +1,163 @@
 # Releases
 
+## Version 2.7.0
+
+Date: Unreleased
+
+### 🚀 Features
+
+- Add safe, dict-native serialization with `.param.to_dict()` and `.param.from_dict()`, `serializable` and `secret` Parameter attributes, and a Draft 2020-12 JSON Schema document from `.param.schema(properties_only=False)` ([#1282](https://github.com/holoviz/param/pull/1282))
+
+### 🔧 Compatibility
+
+- JSON serialization (`serialize_parameters`, `deserialize_parameters`, `serialize_value`, `deserialize_value`) now runs through the same conversion as `to_dict(safe=False)`. Its wire format is unchanged, except that the auto-generated instance `name` is no longer written; an explicitly set name still round-trips unless it has the auto-generated `<Class>NNNNN` form. `deserialize_parameters` now constructs nested `Parameterized` values instead of returning raw dicts, validates `Path`/`Filename`/`Foldername` values (previously returned unchecked) and raises `ValidationError` instead of `KeyError` for unknown keys. Nested instances that cannot be read back as the same class (subclasses, a `class_` with several Parameterized classes or with `dict`, `class_=Parameterized`) raise `UnserializableException`. JSON deserialization validates every field and raises one `param.ValidationError` (a `ValueError`) listing all invalid fields, and returns nothing unless every field is valid ([#1282](https://github.com/holoviz/param/pull/1282))
+- `.param.schema()` still returns a mapping of parameter names to schemas by default, and `Parameter.schema()` a single parameter's schema, but each schema now follows Draft 2020-12: only standard JSON Schema `type` names, `default`, `pattern`, `items` for tuples and ranges, nested `properties` for Parameterized classes (in `$defs` when a class is recursive or used more than once), and `writeOnly` for secrets. Pass `properties_only=False` to `.param.schema()` for the full JSON Schema document. With `safe=True`, Parameter types outside the safe allowlist (for example `Array`, `DataFrame`, `Path`, `Bytes`, `Callable` or custom Parameter subclasses) raise `UnsafeserializableException`. The `JSONSerialization.<type>_schema` hooks and `param.serializer.JSONNullable` were removed; `JSONSerialization.param_schema()` returns the new per-parameter schema ([#1282](https://github.com/holoviz/param/pull/1282))
+
+## Version 2.6.0
+
+Date: Unreleased
+
+Param 2.6.0 lets you change what a reactive expression computes without rebuilding the expressions and callbacks that use it. Use `.rx.dependencies` to see which parameters drive the expression and `.rx.on_redefine()` to find out when the definition changes. Large reactive graphs need fewer watchers, and reading a long chain of expressions now takes time proportional to its length. This release also changes [when watchers run and which updates a thread can defer](upgrade_guide.md#version-2-6).
+
+Many thanks to our new contributors @akzarma, @hackandtoss, @majidaldo and @qwe891951-cloud, as well as to @hoxbro, @MarcSkovMadsen and @philippjfr for their contributions to this release.
+
+### 🚀 Features
+
+- Add `.rx.redefine()` to replace an expression's inputs or wrap its current definition, and `.rx.on_redefine()` to report changes even when the value stays the same ([#1276](https://github.com/holoviz/param/pull/1276), [#1300](https://github.com/holoviz/param/pull/1300))
+- Expose the parameters that notify an expression as `.rx.dependencies` ([#1283](https://github.com/holoviz/param/pull/1283))
+- Add `param.parameterized.resolve_ref(ref, flat=False)` to inspect direct inputs and `param.parameterized.watch_ref()` to watch them without evaluating the reference ([#1297](https://github.com/holoviz/param/pull/1297), [#1300](https://github.com/holoviz/param/pull/1300))
+
+### ⚡ Enhancements
+
+- Subscribe `rx` expressions only to their direct inputs and avoid repeated work when resolving long chains or branches that share inputs ([#1280](https://github.com/holoviz/param/pull/1280), [#1297](https://github.com/holoviz/param/pull/1297), [#1295](https://github.com/holoviz/param/pull/1295))
+- Register watchers on a single parameter in linear time ([#1304](https://github.com/holoviz/param/pull/1304))
+- Speed up `Parameter` construction and attribute reads by using Python slots directly, including for the numeric constraints of `Number`, `Integer` and `Range` ([#1287](https://github.com/holoviz/param/pull/1287), [#1312](https://github.com/holoviz/param/pull/1312), [#1313](https://github.com/holoviz/param/pull/1313))
+- Reuse normalized paths on repeated reads of `Path`, `Filename` and `Foldername` while still checking the filesystem ([#890](https://github.com/holoviz/param/pull/890))
+
+### 🐛 Bug Fixes
+
+- When `param.reactive.lazy_default` is `True`, defer calling `f` in `param.bind(f, x).rx()` until the expression's value is read ([#1272](https://github.com/holoviz/param/pull/1272))
+- Make `@param.depends(..., watch=True)` respond to changes in reactive expressions and bound functions on both functions and methods. A bound function can be the sole positional dependency or a keyword dependency ([#1281](https://github.com/holoviz/param/pull/1281), [#1306](https://github.com/holoviz/param/pull/1306))
+- Honor `queued` and `precedence` in `.rx.watch()` on expressions, parameters and bound functions ([#1306](https://github.com/holoviz/param/pull/1306))
+- Skip value notifications when a batched redefinition leaves the value unchanged, and support unhashable parameters in derived expressions ([#1306](https://github.com/holoviz/param/pull/1306))
+- Make `.rx.dispose(cascade=False)` detach the expression from its inputs so you can dispose of them later ([#1295](https://github.com/holoviz/param/pull/1295))
+- Keep dependency lookups current when a subobject is replaced, and pass the resolved values of expressions to functions decorated with `@param.depends` ([#1293](https://github.com/holoviz/param/pull/1293))
+- Prevent a slow reference update from overwriting a newer assignment. Replacing one binding no longer interrupts updates to another ([#1302](https://github.com/holoviz/param/pull/1302))
+- Update references in dependency order so a bound function that depends on both a parameter and an expression derived from it runs once per batched change ([#1302](https://github.com/holoviz/param/pull/1302), [#1305](https://github.com/holoviz/param/pull/1305))
+- Reduce stack use so long chains of synchronous watchers and references that worked in Param 2.5 don't hit the recursion limit sooner ([#1306](https://github.com/holoviz/param/pull/1306))
+- Keep concurrent watcher registrations and reference changes from dropping subscriptions ([#1268](https://github.com/holoviz/param/pull/1268))
+- Prevent concurrent changes to class defaults from skipping a `default_factory`, and give threads looking up `obj.param.x` the same `Parameter` instance ([#1267](https://github.com/holoviz/param/pull/1267))
+- Keep subclasses with the same name selectable in `ClassSelector.get_range()` by qualifying duplicate names ([#1275](https://github.com/holoviz/param/pull/1275))
+- Let `Selector` and `ListSelector` match choices by identity when equality has no single truth value, and avoid broadcasting large NumPy arrays during membership checks ([#1296](https://github.com/holoviz/param/pull/1296), [#1301](https://github.com/holoviz/param/pull/1301), [#1305](https://github.com/holoviz/param/pull/1305), [#1310](https://github.com/holoviz/param/pull/1310))
+- Let `rx(bind(...))` pick up a new value from one input when another input's `Skip` (for example from `param.collect`) left it unchanged ([#1314](https://github.com/holoviz/param/pull/1314))
+- Include the missing accessor's name in the `KeyError` from `unregister_display_accessor()` ([#1278](https://github.com/holoviz/param/pull/1278))
+
+### 🔧 Compatibility
+
+- When a `param.batch()` block exits, Param now updates parameters that follow references (`allow_refs=True`) before running other watchers. A write from one watcher can reach a pending watcher in the same call as the original changes ([#1277](https://github.com/holoviz/param/pull/1277), [#1301](https://github.com/holoviz/param/pull/1301))
+- Track changes separately for each watcher in `param.batch()`. By default, a watcher only sees a change followed by a revert if it ran between the two writes ([#1301](https://github.com/holoviz/param/pull/1301), [#1305](https://github.com/holoviz/param/pull/1305))
+- Keep batching, discarded events, triggers, reference synchronization and shared defaults local to the thread that entered the context ([#1269](https://github.com/holoviz/param/pull/1269), [#1270](https://github.com/holoviz/param/pull/1270), [#1271](https://github.com/holoviz/param/pull/1271))
+- Limit `param.edit_constant(obj)` to `obj` in the thread and asyncio task that entered the block. It no longer changes `constant` metadata or notifies watchers of that metadata ([#1266](https://github.com/holoviz/param/pull/1266))
+- Use ordinary assignment for custom `Parameter` slots. Writing `param.Undefined` with `object.__setattr__` now leaves it visible until the parameter is bound to a class ([#1287](https://github.com/holoviz/param/pull/1287))
+
+### 📚 Documentation
+
+- Compare Param's runtime validation with type annotations, runtime type checkers and Pydantic ([#1050](https://github.com/holoviz/param/pull/1050))
+- Show how to inspect and watch the direct inputs of a reference ([#1297](https://github.com/holoviz/param/pull/1297))
+
+### 🧹 Maintenance
+
+- Run CI with `pixi.lock` and use Renovate to update locked dependencies, GitHub Actions and pre-commit hooks ([#1257](https://github.com/holoviz/param/pull/1257), [#1259](https://github.com/holoviz/param/pull/1259), [#1262](https://github.com/holoviz/param/pull/1262), [#1264](https://github.com/holoviz/param/pull/1264), [#1274](https://github.com/holoviz/param/pull/1274), [#1284](https://github.com/holoviz/param/pull/1284))
+- Relax the version pin on `ty` and update type annotations ([#1265](https://github.com/holoviz/param/pull/1265))
+- Ignore the PyTables warning about pickled metadata in the HDF5 deserialization test ([#1290](https://github.com/holoviz/param/pull/1290))
+- Give mypy's assertion checks their own cache so parallel type-check jobs don't collide ([#1311](https://github.com/holoviz/param/pull/1311))
+
+## Version 2.5.0
+
+Date: 2026-11-25
+
+Param 2.5.0 introduces `param.Model`, a `Parameterized` subclass that builds its parameters from plain type annotations, and a new `DataFrameLike` parameter that accepts pandas, Polars, PyArrow and any other dataframe supported by Narwhals. Reactive expressions (`rx`) get a large set of new capabilities for building and inspecting complex, asynchronous pipelines, including opt-in error propagation, input overrides, node-local metadata, graph traversal, explicit disposal and partial results across several async inputs, alongside many async bug fixes. `param.batch()` defers watcher notification across every object touched inside it. The release also speeds up the `Parameter` get/set hot paths, making `Number` reads about 2.4x faster and sets that trigger watchers about 2.2x faster. Python 3.10 is no longer supported.
+
+Many thanks to our new contributors @ghostiee-11, @binggao1230, @syahra712 and @YashAnand69, as well as to @Coderambling, @hoxbro and @philippjfr for their contributions to this release.
+
+### 🚀 Features
+
+- Add `param.Model`, a `Parameterized` subclass that synthesizes Parameters from type annotations, with `param.Field` for explicit parameter configuration ([#1133](https://github.com/holoviz/param/pull/1133))
+- Add `DataFrameLike` parameter for cross-backend dataframe inputs via Narwhals ([#1144](https://github.com/holoviz/param/pull/1144))
+- Add `param.batch()` to globally defer watcher notification ([#1204](https://github.com/holoviz/param/pull/1204), [#1229](https://github.com/holoviz/param/pull/1229), [#1237](https://github.com/holoviz/param/pull/1237))
+- Add `Watcher.remove()` to remove a watcher without going through `.param.unwatch` ([#1205](https://github.com/holoviz/param/pull/1205))
+- Add opt-in error propagation to `rx` with `error_mode="propagate"` and `process_failures=True` ([#1185](https://github.com/holoviz/param/pull/1185), [#1193](https://github.com/holoviz/param/pull/1193), [#1212](https://github.com/holoviz/param/pull/1212), [#1213](https://github.com/holoviz/param/pull/1213), [#1223](https://github.com/holoviz/param/pull/1223), [#1224](https://github.com/holoviz/param/pull/1224))
+- Add `.rx.awaiting` and `.rx.stale` to report whether an expression is still resolving or out of date ([#1176](https://github.com/holoviz/param/pull/1176), [#1183](https://github.com/holoviz/param/pull/1183), [#1186](https://github.com/holoviz/param/pull/1186), [#1191](https://github.com/holoviz/param/pull/1191))
+- Add `.rx.overrides` to temporarily replace the inputs of an `rx` node ([#1190](https://github.com/holoviz/param/pull/1190), [#1208](https://github.com/holoviz/param/pull/1208), [#1222](https://github.com/holoviz/param/pull/1222))
+- Add node-local `.rx.meta`, `param.current_node()`, `.rx.inputs()` and `.rx.generation` so operations can attach and read per-node state ([#1181](https://github.com/holoviz/param/pull/1181), [#1198](https://github.com/holoviz/param/pull/1198), [#1215](https://github.com/holoviz/param/pull/1215))
+- Add `param.collect()` to combine partial results across several async inputs ([#1199](https://github.com/holoviz/param/pull/1199), [#1206](https://github.com/holoviz/param/pull/1206), [#1248](https://github.com/holoviz/param/pull/1248))
+- Add `.rx.upstream()` and `.rx.dependents()` to walk the `rx` graph and make `rx` nodes hashable ([#1200](https://github.com/holoviz/param/pull/1200))
+- Add `.rx.dispose()` and `.rx.unwatch()`, make `.rx.watch()` return its watchers and fix a `.rx.resolve()` leak ([#1197](https://github.com/holoviz/param/pull/1197))
+- Add `.rx.distinct()` to skip propagation when a recompute leaves the value unchanged ([#1209](https://github.com/holoviz/param/pull/1209))
+- Add `param.reactive.lazy_default` to make `rx` expressions lazy unless `lazy=False` is passed ([#1244](https://github.com/holoviz/param/pull/1244))
+- Guard registered `rx` accessor names from reassignment and add a `memoize` opt-out ([#1194](https://github.com/holoviz/param/pull/1194))
+- Add `Comparator.register()` to add how two objects of a type are compared, ahead of the defaults ([#1252](https://github.com/holoviz/param/pull/1252))
+
+### ⚡ Performance
+
+- Speed up the `Parameter` get/set hot paths, making `Number` reads about 2.4x faster and sets that trigger watchers about 2.2x faster ([#1167](https://github.com/holoviz/param/pull/1167))
+- Speed up `rx` attribute access and async checks ([#1238](https://github.com/holoviz/param/pull/1238))
+- Compare old and new values once per event instead of once per watcher ([#1234](https://github.com/holoviz/param/pull/1234))
+- Lazily evaluate registered `rx` accessors instead of resolving every node at construction ([#1182](https://github.com/holoviz/param/pull/1182))
+- Serve class-defined `rx` attributes without resolving the node ([#1230](https://github.com/holoviz/param/pull/1230))
+- Only re-run async refs when one of their dependencies changes ([#1233](https://github.com/holoviz/param/pull/1233))
+
+### 🐛 Bug Fixes
+
+- Allow callable (dynamic) values for `Date` and `CalendarDate` ([#1163](https://github.com/holoviz/param/pull/1163))
+- Fix duplicated parameter names in `watch` ([#1202](https://github.com/holoviz/param/pull/1202))
+- Use a class-level default set after the parameters were looked up ([#1219](https://github.com/holoviz/param/pull/1219))
+- Remove ref watchers when a ref parameter is overwritten with a plain value ([#1232](https://github.com/holoviz/param/pull/1232))
+- Ensure an `rx` node does not publish its previous value on a second read ([#1188](https://github.com/holoviz/param/pull/1188))
+- Ensure async `rx` nodes do not resolve when branched ([#1189](https://github.com/holoviz/param/pull/1189))
+- Ensure a sync child of an async `rx` node does not resolve it at construction ([#1196](https://github.com/holoviz/param/pull/1196))
+- Settle an `rx` generator operation whose stream ends without yielding ([#1192](https://github.com/holoviz/param/pull/1192))
+- Make `.rx.updating()` span an asynchronous wait ([#1195](https://github.com/holoviz/param/pull/1195))
+- Stop a skipped reference from discarding a sibling argument's genuine change ([#1210](https://github.com/holoviz/param/pull/1210), [#1251](https://github.com/holoviz/param/pull/1251))
+- Notify composed `rx.where` watchers on selected branch changes ([#1211](https://github.com/holoviz/param/pull/1211))
+- Skip an async `rx` input whose recompute is started by reading it ([#1217](https://github.com/holoviz/param/pull/1217))
+- Make `rx.where` return a reactive expression ([#1220](https://github.com/holoviz/param/pull/1220))
+- Notify watchers downstream of an async `rx` node of a landing started upstream ([#1226](https://github.com/holoviz/param/pull/1226))
+- Return the value of a `when` expression with an `initial` placeholder after an Event fired, also when nothing read it before the event ([#1240](https://github.com/holoviz/param/pull/1240))
+- Keep an async reference following its dependencies after one of its runs is superseded while still awaiting ([#1241](https://github.com/holoviz/param/pull/1241))
+- Skip an operation whose previous node, or a node it derives from, is still awaiting an async result instead of computing with the stale value ([#1243](https://github.com/holoviz/param/pull/1243), [#1247](https://github.com/holoviz/param/pull/1247))
+- Make lazy `rx` expressions call async and generator functions, answer `hasattr` and other attribute probes, and resolve inside callbacks ([#1245](https://github.com/holoviz/param/pull/1245))
+
+### ⚠️ Deprecations
+
+- Deprecate passing bare zero-argument coroutine and generator functions to `param.rx`; wrap them with `param.bind` instead ([#1227](https://github.com/holoviz/param/pull/1227))
+
+### 🔧 Compatibility
+
+- Drop support for Python 3.10 ([#1207](https://github.com/holoviz/param/pull/1207))
+- Compare `nan`, `NaT`, `timedelta`, `pd.Timedelta`, paths and UUIDs equal to an equal value, so setting a parameter to `nan` again, or to an equal path, no longer notifies `onlychanged` watchers ([#1252](https://github.com/holoviz/param/pull/1252))
+
+### 📚 Documentation
+
+- Document `rx.watch` `onlychanged` and how it relates to `distinct` ([#1225](https://github.com/holoviz/param/pull/1225))
+- Mention `script_repr_suppress_defaults` in the `script_repr` docstring ([#1162](https://github.com/holoviz/param/pull/1162))
+- Set `script_repr_suppress_defaults` to `False` in the serialization example ([#1159](https://github.com/holoviz/param/pull/1159))
+- Document what a parameter with an asynchronous reference holds while it is pending, how to check whether it is current and how to get partial results with `collect` ([#1249](https://github.com/holoviz/param/pull/1249))
+- Document that a parameter named like a `.param` method, e.g. `objects`, has to be looked up as `obj.param['objects']` ([#1242](https://github.com/holoviz/param/pull/1242))
+- Document that long chains of watchers or references can raise `RecursionError` and recommend `param.batch()` for deep dataflow graphs ([#1254](https://github.com/holoviz/param/pull/1254))
+
+### 🧪 Tests & CI
+
+- Pin `nodejs>=20` in the type environment ([#1221](https://github.com/holoviz/param/pull/1221))
+
+### 🧹 Maintenance
+
+- Review, fixes and cleanup for the new `rx` features ([#1203](https://github.com/holoviz/param/pull/1203))
+- Fix line endings ([#1187](https://github.com/holoviz/param/pull/1187))
+- Fix the type check of the `eager_only` argument passed to Narwhals ([#1246](https://github.com/holoviz/param/pull/1246))
+
+[*Full Changelog*](https://github.com/holoviz/param/compare/v2.4.2...v2.5.0)
+
 ## Version 2.4.2
 
 Date: 2026-09-03

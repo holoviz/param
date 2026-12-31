@@ -678,13 +678,16 @@ class _HasTypes(t.Protocol):
     def types(cls) -> abc.Iterable[type]: ...
 
 class _GeneratorIsMeta(type):
-    def __instancecheck__(cls: type[_HasTypes], inst):
+    if t.TYPE_CHECKING:
+        def types(cls) -> abc.Iterable[type]: ...
+
+    def __instancecheck__(cls, inst: t.Any) -> bool:
         return isinstance(inst, tuple(cls.types()))
 
-    def __subclasscheck__(cls: type[_HasTypes], sub: type) -> bool:
+    def __subclasscheck__(cls, sub: type) -> bool:
         return issubclass(sub, tuple(cls.types()))
 
-    def __iter__(cls: type[_HasTypes]) -> abc.Iterator[type]:
+    def __iter__(cls) -> abc.Iterator[type]:
         yield from cls.types()
 
 class _GeneratorIs(metaclass=_GeneratorIsMeta):
@@ -752,3 +755,15 @@ def _find_stack_level() -> int:
         # https://docs.python.org/3/library/inspect.html#inspect.Traceback
         del frame
     return n
+
+
+def _get_narwhals():
+    """Import and return the optional ``narwhals`` stable API."""
+    try:
+        import narwhals.stable.v2 as narwhals
+    except ModuleNotFoundError as e:
+        raise ImportError(
+            "param.DataFrameLike requires the optional 'narwhals' package. "
+            "Install it with: pip install narwhals"
+        ) from e
+    return narwhals

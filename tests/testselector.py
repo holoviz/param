@@ -494,3 +494,150 @@ class TestSelectorParameters(unittest.TestCase):
         P.s = 4
         assert P.param.s.objects == [1, 2, 4]
         assert p.param.s.objects == [1, 2 ,3]
+
+
+@pytest.mark.parametrize('library, choices', [
+    ('numpy', lambda np: (np.array([1, 2]), np.array([3, 4]), np.array([3, 4]))),
+    ('numpy', lambda np: (np.arange(2), np.arange(3), np.arange(4))),
+    ('numpy', lambda np: (np.arange(2), [1, 2, 3], [4, 5, 6])),
+    ('numpy', lambda np: (np.ma.arange(2), np.ma.arange(3), np.ma.arange(4))),
+    ('numpy', lambda np: (np.arange(2, dtype=object), np.arange(3, dtype=object), np.arange(4, dtype=object))),
+    ('pandas', lambda pd: (pd.DataFrame({'a': [1]}), pd.DataFrame({'b': [2]}), pd.DataFrame({'c': [3]}))),
+    ('pandas', lambda pd: (pd.Series([1]), pd.Series([2, 3]), pd.Series([4, 5]))),
+    ('pandas', lambda pd: (pd.NA, 1, 2)),
+], ids=['array', 'different_shapes', 'array_list', 'masked', 'object_dtype', 'dataframe', 'series', 'NA'])
+@pytest.mark.parametrize('selector, named', [
+    (param.Selector, False), (param.Selector, True), (param.ObjectSelector, False), (param.ListSelector, False),
+])
+@pytest.mark.parametrize('check_on_set', [True, False])
+def test_selector_incomparable_choices(library, choices, selector, named, check_on_set):
+    """An incomparable choice must not hide a later match or mask a validation error (#1291)."""
+    first, second, other = choices(pytest.importorskip(library))
+    objects = {'first': first, 'second': second} if named else [first, second]
+
+    class P(param.Parameterized):
+        s = selector(objects=objects, check_on_set=check_on_set)
+
+    p = P()
+    p.s = [second] if selector is param.ListSelector else second
+    assert (p.s[0] if selector is param.ListSelector else p.s) is second
+    assert len(p.param.s.objects) == 2
+
+    value = [other] if selector is param.ListSelector else other
+    if check_on_set:
+        with pytest.raises(ValueError, match='does not accept'):
+            p.s = value
+    else:
+        p.s = value
+        p.s = value
+        assert list(p.param.s.objects) == [first, second, other]
+
+
+@pytest.mark.parametrize('match', [True, False])
+@pytest.mark.parametrize('kind', [
+    'int64', 'datetime64[D]', 'object', 'U4', 'list', 'tuple', 'list_row', 'tuple_row', 'masked',
+])
+def test_selector_does_not_broadcast_array_choices(match, kind):
+    """Comparing a column with a vector or row must not allocate an n by n array."""
+    tracemalloc = pytest.importorskip('tracemalloc', reason='PyPy does not provide _tracemalloc')
+    np = pytest.importorskip('numpy')
+    if tracemalloc.is_tracing():
+        pytest.skip('Requires an isolated tracemalloc peak')
+    n = 4000
+    value = np.arange(n)
+    if kind not in ('list', 'tuple', 'list_row', 'tuple_row', 'masked'):
+        value = value.astype(kind)
+    column = value[:, None]
+    if kind == 'list_row':
+        value = [value.tolist()]
+    elif kind == 'tuple_row':
+        value = (tuple(value),)
+    elif kind == 'masked':
+        if match:
+            value = np.ma.masked_array(value)
+            column = column.tolist()
+        else:
+            column = np.ma.masked_array(column)
+            value = value.tolist()
+    elif kind in ('list', 'tuple'):
+        # Either operand can be a sequence when NumPy handles equality.
+        if match:
+            value = value.tolist() if kind == 'list' else tuple(value)
+        else:
+            column = column.tolist() if kind == 'list' else tuple(map(tuple, column))
+    choices = [column, column.copy(), value] if match else [np.ones(2), column]
+
+    class P(param.Parameterized):
+        s = param.Selector(objects=choices)
+
+    p = P()
+    tracemalloc.start()
+    try:
+        if match:
+            p.s = value
+            assert p.s is value
+        else:
+            with pytest.raises(ValueError, match='does not accept'):
+                p.s = value
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < n * n
+
+
+def test_selector_respects_scalar_equality_for_same_shape_arrays():
+    np = pytest.importorskip('numpy')
+
+    class Vector(np.ndarray):
+        def __eq__(self, other):
+            assert self.shape == other.shape
+            return np.array_equal(self, other)
+
+    value = np.arange(3).view(Vector)
+    s = param.Selector(objects=[value[:, None], value.copy()], default=value)
+    assert s.default is value
+    with pytest.raises(ValueError, match='does not accept'):
+        param.Selector(objects=[value], default=value + 1)
+
+
+def test_selector_accepts_equal_single_element_array():
+    np = pytest.importorskip('numpy')
+    value = np.array([1])
+    s = param.Selector(objects=[value.copy()], default=value)
+    assert s.default is value
+
+
+def test_selector_checks_series_values_not_index():
+    pd = pytest.importorskip('pandas')
+
+    class P(param.Parameterized):
+        s = param.Selector(objects=['a', 'b'])
+
+    p = P()
+    p.param.s.objects = pd.Series(['a', 'b'])
+    p.s = 'b'
+    with pytest.raises(ValueError, match='does not accept'):
+        p.s = 1
+
+
+def test_selector_ignores_custom_list_membership():
+    class AlwaysContains(list):
+        def __contains__(self, value):
+            return True
+
+    class P(param.Parameterized):
+        s = param.Selector(objects=AlwaysContains(['a', 'b']))
+
+    with pytest.raises(ValueError, match='does not accept'):
+        P().s = 'c'
+
+
+@pytest.mark.parametrize('error', [TypeError, ValueError])
+def test_selector_equal_default_after_incomparable_choice(error):
+    """A later choice can match by equality even if an earlier comparison raises."""
+    class Incomparable:
+        def __eq__(self, other):
+            raise error('cannot compare')
+
+    s = param.Selector(default=2.0, objects=[Incomparable(), 2])
+    assert s.default == 2.0

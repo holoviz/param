@@ -1,6 +1,8 @@
 """Test deserialization routines that read from file."""
 import unittest
+
 import param
+import pytest
 import sys
 
 from unittest import skipIf
@@ -73,6 +75,13 @@ feather_skip = skipIf(feather is None, "pyarrow.feather is not available")
 parquet_skip = skipIf(parquet is None, "fastparquet and pyarrow are not available")
 hdf5_skip = skipIf(hdf5 is None, "pytables is not available")
 
+# PyTables 3.12 (already in conda-forge's 3.11.1 build 14) warns when pandas stores metadata (e.g. the index name) as a
+# pickled attribute. Matching on the message keeps this working for releases
+# that do not have tables.exceptions.PickleSecurityWarning.
+hdf5_pickle_warning = pytest.mark.filterwarnings(
+    'ignore:serializing objects with pickle:Warning'
+)
+
 
 class P(param.Parameterized):
     array = None if np is None else param.Array(default=ndarray)
@@ -99,7 +108,7 @@ class TestFileDeserialization(unittest.TestCase):
     @np_skip
     def test_fail_to_deserialize(self):
         path = '{}/val.foo'.format(self.temp_dir)
-        with self.assertRaisesRegex(IOError, "does not exist or is not a file"):
+        with self.assertRaisesRegex(param.ValidationError, "does not exist or is not a file"):
             self._test_deserialize_array(P, path, 'array')
         with open(path, 'w'):
             pass
@@ -202,6 +211,7 @@ class TestFileDeserialization(unittest.TestCase):
 
     @pd_skip
     @hdf5_skip
+    @hdf5_pickle_warning
     def test_data_frame_hdf5(self):
         path = '{}/val.h5'.format(self.temp_dir)
         P.data_frame.to_hdf(path, key='df')

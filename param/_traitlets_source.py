@@ -1,13 +1,16 @@
 """Build Models from traitlets definitions without importing traitlets at Param startup."""
 from __future__ import annotations
 
+import copy
 import sys
 import typing as t
+import weakref
 
+from contextlib import nullcontext
 from typing import Any
 
 from ._model_sources import _create_model, _subscript
-from .parameterized import Parameter
+from .parameterized import Comparator, Parameter, edit_constant
 from .parameters import Bytes, ClassSelector, Dict, List, Selector, Tuple
 from .typed import Model, _annotation_parameter_factory
 
@@ -63,7 +66,8 @@ def _parameter(trait: Any) -> Parameter:
     import traitlets as tl
 
     factory, kwargs = _parameter_type(trait)
-    if factory is ClassSelector and isinstance(trait, tl.Instance) and trait.default_value is tl.Undefined:
+    if (factory is ClassSelector and isinstance(trait, tl.Instance) and not isinstance(trait, tl.Container)
+            and trait.default_value is tl.Undefined and not trait.read_only):
         # Instance defaults can construct a child widget. Defer them until needed.
         default = None
         kwargs["default_factory"] = trait.default
@@ -95,23 +99,142 @@ def model_from_traitlets(
         import traitlets as tl
     except ImportError as e:
         raise ImportError("Model.from_traitlets requires traitlets to be installed.") from e
-    if not isinstance(source, type) or not issubclass(source, tl.HasTraits):
-        raise TypeError("Expected a HasTraits class.")
+    cls = source if isinstance(source, type) else type(source)
+    if not issubclass(cls, tl.HasTraits):
+        raise TypeError("Expected a HasTraits class or instance.")
 
-    traits = source.class_traits()
+    traits = cls.class_traits()
     if include is None:
         selected = {n for n, trait in traits.items() if trait.metadata.get("sync")} or set(traits)
         selected = {n for n in selected if not n.startswith("_")}
     else:
         selected = set(include)
     selected.difference_update(exclude or ())
-    fields: dict[str, Any] = {}
+    fields: dict[str, Any] = {"unlink": _unlink, "__reduce__": _reduce, "__copy__": _copy}
+    values = {}
     for key in sorted(selected):
         attr = key
-        while hasattr(base, attr) or attr in fields or attr == "unlink":
+        while hasattr(base, attr) or attr in fields or attr == "_trait_link":
             attr += "_"
-        fields[attr] = _parameter(traits[key])
-    return _create_model(base, name or source.__name__, {}, fields, source.__doc__, source.__module__)
+        p = _parameter(traits[key])
+        if source is not cls:
+            try:
+                values[attr] = getattr(source, key)
+            except tl.TraitError:
+                # An unset Instance or Enum may have no valid default.
+                values[attr] = p.default
+            p = _compatible(p, values[attr])
+        fields[attr] = p
+    model = _create_model(base, name or cls.__name__, {}, fields, cls.__doc__, cls.__module__)
+    if source is cls:
+        return model
+    mirror = model(**values)
+    if values:
+        vars(mirror)["_trait_link"] = _TraitLink(source, mirror, values)
+    return mirror
+
+
+def _compatible(p: Parameter, value: Any) -> Parameter:
+    # Validate separately so a ValueError raised by a user watcher propagates.
+    try:
+        p._validate(value)
+    except (ValueError, TypeError):
+        return Parameter(default=p.default, doc=p.doc, constant=p.constant, metadata=p.metadata,
+                         instantiate=p.instantiate, allow_refs=False)
+    return p
+
+
+def _unlink(self):
+    """Stop synchronizing with the traitlets instance, keeping the current values."""
+    link = vars(self).pop("_trait_link", None)
+    if link is not None:
+        self.param.unwatch(link.watcher)
+        source = link.source()
+        if source is not None:
+            source.unobserve(link.from_trait, names=list(link.names))
+
+
+def _copy(self):
+    return type(self)(**self.param.values())
+
+
+def _reduce(self):
+    # Dynamic Model classes have no importable name. Save the descriptors
+    # without their owners, rather than pickling the source or its observers.
+    cls = type(self)
+    fields = {}
+    for name in cls.__dict__:
+        if name in self.param and name != "name":
+            p = copy.copy(self.param[name])
+            p.owner = None
+            p.watchers = {}
+            fields[name] = p
+    return _restore, (cls.__base__, cls.__name__, fields, self.param.values())
+
+
+def _restore(base, name, fields, values):
+    fields.update(unlink=_unlink, __reduce__=_reduce, __copy__=_copy)
+    return _create_model(base, name, {}, fields, None, __name__)(**values)
+
+
+def _same(a, b):
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    try:
+        return bool(Comparator.is_equal(a, b))
+    except Exception:
+        # Equality can raise or return an array with no scalar truth value.
+        return False
+
+
+class _TraitLink:
+
+    def __init__(self, source, mirror, values):
+        self.source = weakref.ref(source)
+        self.mirror = mirror
+        self.names = {mirror.param[attr].metadata["trait"]: attr for attr in values}
+        self.watcher = mirror.param.watch(self.to_traits, list(values), onlychanged=False)
+        source.observe(self.from_trait, names=list(self.names))
+
+    def from_trait(self, change):
+        self.update(self.names[change.name], change.new)
+
+    def update(self, attr, value):
+        mirror = self.mirror
+        if _same(getattr(mirror, attr), value):
+            return
+        p = mirror.param[attr]
+        compatible = _compatible(p, value)
+        if compatible is not p:
+            # Each mirror has its own generated class. Discard its stale
+            # instance descriptor when replacing the inferred class descriptor.
+            mirror.param.add_parameter(attr, compatible)
+            mirror._param__private.params.pop(attr, None)
+        with edit_constant(mirror):
+            setattr(mirror, attr, value)
+
+    def to_traits(self, *events):
+        source = self.source()
+        if source is None:
+            return
+        updates = {}
+        for event in events:
+            key = self.mirror.param[event.name].metadata["trait"]
+            if not _same(getattr(source, key), event.new):
+                updates[key] = event.new
+        if not updates:
+            return
+        hold_sync = getattr(source, "hold_sync", nullcontext)
+        try:
+            with hold_sync(), source.hold_trait_notifications():
+                for key, value in updates.items():
+                    setattr(source, key, value)
+        finally:
+            # Rejected and silently coerced values need not trigger observe().
+            for key in updates:
+                self.update(self.names[key], getattr(source, key))
 
 
 class _VariableTuple(Tuple):

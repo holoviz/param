@@ -468,7 +468,11 @@ class Model(Parameterized, metaclass=ModelMetaclass):
         include: Iterable[str] | None = None, exclude: Iterable[str] | None = None,
     ) -> Any:
         """
-        Create a Model subclass from a traitlets HasTraits class.
+        Create a Model subclass or a linked instance from traitlets.
+
+        Given a HasTraits instance, the mirror starts with its current
+        values. Assignments on either side update the other until you call
+        ``mirror.unlink()``. The mirror does not keep the source alive.
 
         By default, only public traits tagged ``sync=True`` are converted.
         If no trait has that tag, all public traits are included. Names that
@@ -477,8 +481,8 @@ class Model(Parameterized, metaclass=ModelMetaclass):
 
         Parameters
         ----------
-        source : type[traitlets.HasTraits]
-            The class to convert.
+        source : type[traitlets.HasTraits] | traitlets.HasTraits
+            The class to convert or the instance to mirror.
         name : str, optional
             Name of the generated class. Defaults to the source class name.
         include : iterable of str, optional
@@ -488,8 +492,8 @@ class Model(Parameterized, metaclass=ModelMetaclass):
 
         Returns
         -------
-        type[Model]
-            The generated subclass of ``cls``.
+        type[Model] | Model
+            The generated subclass of ``cls``, or a linked instance of it.
         """
         from ._traitlets_source import model_from_traitlets
         return model_from_traitlets(cls, source, name, include, exclude)

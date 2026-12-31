@@ -1,6 +1,13 @@
 """Converting HasTraits classes and observing their instances with Param."""
+import copy
+import gc
+import inspect
+import pickle
 import subprocess
 import sys
+import weakref
+
+from contextlib import contextmanager
 
 import param
 import pytest
@@ -148,3 +155,256 @@ def test_class_does_not_run_dynamic_default():
     P = param.Model.from_traitlets(Source)
     assert set(P.param) == {"name", "count"}
     assert P().count == 1
+
+
+def test_instance_and_collisions():
+    class Source(tl.HasTraits):
+        name = tl.Unicode()
+        name_ = tl.Int()
+        param = tl.Bool()
+        construct = tl.Int()
+        unlink = tl.Unicode()
+
+        @tl.default("name")
+        def default_name(self):
+            return "original"
+
+    source = Source(name_=4, construct=2)
+    mirror = param.Model.from_traitlets(source)
+    assert mirror.name_ == "original"
+    assert mirror.name__ == 4
+    assert mirror.construct_ == 2
+    assert mirror.param.name_.metadata["trait"] == "name"
+    mirror.name_ = "edited"
+    source.name_ = 10
+    mirror.param_ = True
+    source.unlink = "updated"
+    assert (source.name, mirror.name__, source.param, mirror.unlink_) == ("edited", 10, True, "updated")
+    mirror.unlink()
+
+
+def test_read_only_and_reactivity():
+    class Source(tl.HasTraits):
+        count = tl.Int(2, read_only=True)
+
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    double = param.bind(lambda value: value * 2, mirror.param.count)
+    total = mirror.param.count.rx() + 1
+    assert (double(), total.rx.value) == (4, 3)
+    with pytest.raises(TypeError, match="Constant"):
+        mirror.count = 6
+    source.set_trait("count", 5)
+    assert (double(), total.rx.value) == (10, 6)
+    assert mirror.param.count.constant
+
+
+class Incomparable:
+    def __eq__(self, other):
+        raise RuntimeError("Not comparable")
+
+
+@pytest.mark.parametrize("kind", ["array", "object", "int"])
+def test_no_echo(kind):
+    class Source(tl.HasTraits):
+        value = tl.Any()
+
+    if kind == "array":
+        np = pytest.importorskip("numpy")
+        first, second = np.arange(2), np.arange(3)
+    elif kind == "object":
+        first, second = Incomparable(), Incomparable()
+    else:
+        first, second = 1, 2
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    observed, watched = [], []
+    source.observe(observed.append, "value")
+    mirror.param.watch(watched.append, "value", onlychanged=False)
+    mirror.value = first
+    assert source.value is first
+    assert len(observed) == len(watched) == 1
+    source.value = second
+    assert mirror.value is second
+    assert len(observed) == len(watched) == 2
+
+
+class Validated(tl.HasTraits):
+    value = tl.Int(1)
+    other = tl.Int(2)
+
+    @tl.validate("value")
+    def validate_value(self, proposal):
+        if proposal.value < 0:
+            raise tl.TraitError("negative")
+        return min(10, proposal.value)
+
+
+def test_validation_and_rollback():
+    source = Validated()
+    mirror = param.Model.from_traitlets(source)
+    mirror.value = 25
+    assert mirror.value == source.value == 10
+    mirror.value = 15  # Clamped to the same value: traitlets sends no notification.
+    assert mirror.value == source.value == 10
+    with pytest.raises(tl.TraitError, match="negative"):
+        mirror.value = -1
+    assert mirror.value == source.value == 10
+    with pytest.raises(tl.TraitError, match="negative"):
+        mirror.param.update(value=-3, other=5)
+    assert (mirror.value, mirror.other) == (source.value, source.other) == (10, 2)
+    mirror.value = 7
+    assert source.value == 7
+
+
+def test_type_coercion():
+    class Source(tl.HasTraits):
+        value = tl.CFloat()
+
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    mirror.value = 5
+    assert type(source.value) is type(mirror.value) is float
+
+
+@pytest.mark.parametrize("initial", [1, "unbounded"])
+def test_widget_can_exceed_inferred_parameter(initial):
+    class Flexible(tl.Int):
+        def validate(self, obj, value):
+            return value
+
+    class Source(tl.HasTraits):
+        value = Flexible(1, max=3)
+
+    source = Source(value=initial)
+    mirror = param.Model.from_traitlets(source)
+    assert mirror.value == initial
+    source.value = "unbounded"
+    assert mirror.value == "unbounded"
+    assert type(mirror.param.value) is param.Parameter
+    mirror.value = 4
+    assert source.value == 4
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_batched_writes(batch):
+    holds = []
+
+    class Source(Validated):
+        @contextmanager
+        def hold_sync(self):
+            holds.append("sync")
+            yield
+
+        @contextmanager
+        def hold_trait_notifications(self):
+            holds.append("traits")
+            with super().hold_trait_notifications():
+                yield
+
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    holds.clear()
+    observed = []
+    source.observe(lambda change: observed.append((source.value, source.other)), "value")
+    if batch:
+        with param.batch():
+            mirror.value = 15
+            mirror.other = 9
+    else:
+        mirror.param.update(value=15, other=9)
+    assert holds == ["sync", "traits"]
+    assert observed == [(10, 9)]
+    assert (mirror.value, mirror.other) == (10, 9)
+
+
+def test_link_lifetime():
+    class Source(tl.HasTraits):
+        count = tl.Int()
+
+    source = Source()
+    ref = weakref.ref(source)
+    mirror = param.Model.from_traitlets(source)
+    changes = []
+    mirror.param.watch(lambda e: changes.append(e.new), "count")
+    mirror_ref = weakref.ref(mirror)
+    del mirror
+    gc.collect()
+    source.count = 2
+    assert changes == [2]
+    mirror = mirror_ref()
+    del source
+    assert ref() is None
+    mirror.count = 3
+    mirror.unlink()
+
+
+def test_unlink():
+    source = Validated()
+    mirror = param.Model.from_traitlets(source)
+    mirror.unlink()
+    mirror.unlink()
+    mirror.value = 3
+    source.other = 4
+    assert (source.value, mirror.other) == (1, 2)
+
+
+@pytest.mark.parametrize("duplicate", [copy.copy, copy.deepcopy, lambda obj: pickle.loads(pickle.dumps(obj))])
+def test_copy_is_independent(duplicate):
+    source = Validated(value=4)
+    mirror = param.Model.from_traitlets(source)
+    clone = duplicate(mirror)
+    assert clone.value == 4
+    assert isinstance(clone.param.value, param.Integer)
+    clone.unlink()
+    clone.value = 3
+    assert mirror.value == source.value == 4
+    source.value = 6
+    assert mirror.value == 6 and clone.value == 3
+
+
+@pytest.mark.parametrize(("kind", "kwargs", "attr", "first", "second"), [
+    ("IntSlider", {"max": 5}, "value", 3, 5),
+    ("Dropdown", {"options": ["a", "b"]}, "index", 1, 0),
+    ("SelectMultiple", {"options": ["a", "b"]}, "index", (1,), (0, 1)),
+    ("Text", {}, "value", "hi", "bye"),
+    ("FloatRangeSlider", {}, "value", (0.5, 2.5), (1.0, 3.0)),
+])
+def test_ipywidgets(kind, kwargs, attr, first, second):
+    widgets = pytest.importorskip("ipywidgets")
+    widget = getattr(widgets, kind)(**kwargs)
+    try:
+        mirror = param.Model.from_traitlets(widget)
+        assert mirror.layout is widget.layout
+        setattr(widget, attr, first)
+        assert getattr(mirror, attr) == first
+        setattr(mirror, attr, second)
+        assert getattr(widget, attr) == second
+        if kind == "IntSlider":
+            mirror.value = 20
+            assert mirror.value == widget.value == 5
+        if kind == "Dropdown":
+            with pytest.raises(tl.TraitError):
+                mirror.index = 4
+            assert mirror.index == widget.index == 0
+    finally:
+        widget.close()
+
+
+def test_all_default_widgets():
+    widgets = pytest.importorskip("ipywidgets")
+    for name, cls in inspect.getmembers(widgets, inspect.isclass):
+        if not issubclass(cls, widgets.Widget):
+            continue
+        try:
+            widget = cls()
+        except (tl.TraitError, TypeError):
+            continue  # Some widgets require arguments, e.g. options or a callable.
+        try:
+            P = param.Model.from_traitlets(cls)
+            assert isinstance(P(), param.Model), name
+            mirror = param.Model.from_traitlets(widget)
+            assert isinstance(mirror, param.Model), name
+            mirror.unlink()
+        finally:
+            widget.close()

@@ -8,7 +8,7 @@ import sys
 import types
 import typing as t
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, dataclass_transform
 
 from .parameterized import (
@@ -461,6 +461,38 @@ class Model(Parameterized, metaclass=ModelMetaclass):
         """
         from ._model_sources import model_from_pydantic
         return model_from_pydantic(cls, model, name)
+
+    @classmethod
+    def from_traitlets(
+        cls, source: Any, *, name: str | None = None,
+        include: Iterable[str] | None = None, exclude: Iterable[str] | None = None,
+    ) -> Any:
+        """
+        Create a Model subclass from a traitlets HasTraits class.
+
+        By default, only public traits tagged ``sync=True`` are converted.
+        If no trait has that tag, all public traits are included. Names that
+        collide with Model attributes get a trailing underscore. Each
+        Parameter stores the original name in ``metadata["trait"]``.
+
+        Parameters
+        ----------
+        source : type[traitlets.HasTraits]
+            The class to convert.
+        name : str, optional
+            Name of the generated class. Defaults to the source class name.
+        include : iterable of str, optional
+            Trait names to use instead of the default selection.
+        exclude : iterable of str, optional
+            Trait names to omit from the selection.
+
+        Returns
+        -------
+        type[Model]
+            The generated subclass of ``cls``.
+        """
+        from ._traitlets_source import model_from_traitlets
+        return model_from_traitlets(cls, source, name, include, exclude)
 
     @classmethod
     def from_json_schema(

@@ -574,3 +574,10 @@ def test_all_default_widgets(widgets):
             if name != "name":
                 assert getattr(mirror, name) is getattr(widget, p.metadata["trait"]), (cls, name)
         mirror.unlink()
+
+
+def test_trait_without_help_has_no_doc():
+    class Source(tl.HasTraits):
+        value = tl.Int().tag(sync=True)
+
+    assert param.Model.from_traitlets(Source).param.value.doc is None

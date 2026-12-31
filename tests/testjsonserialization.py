@@ -350,6 +350,46 @@ class TestJSONSchema(unittest.TestCase):
             with self.assertRaisesRegex(param.serializer.UnsafeserializableException,''):
                 test.param.schema(safe=True, subset=[param_name], mode='json', properties_only=False)
 
+    @np_skip
+    def test_numpy_integer_serialization(self):
+        class P(param.Parameterized):
+            count = param.Integer()
+            ratio = param.Number()
+            span = param.Range()
+            pair = param.NumericTuple(default=(0, 0))
+            items = param.List()
+
+        p = P(
+            count=np.int64(3),
+            ratio=np.int32(5),
+            span=(np.int64(1), np.int64(4)),
+            pair=(np.int16(2), np.uint8(7)),
+            items=[np.int64(8), np.int32(9)],
+        )
+        serialized = p.param.serialize_parameters(
+            subset=['count', 'ratio', 'span', 'pair', 'items']
+        )
+        self.assertEqual(
+            json.loads(serialized),
+            {
+                'count': 3,
+                'ratio': 5,
+                'span': [1, 4],
+                'pair': [2, 7],
+                'items': [8, 9],
+            },
+        )
+        self.assertEqual(p.param.serialize_value('count'), '3')
+        self.assertEqual(param.Number.serialize(np.int64(3)), 3)
+        self.assertIs(type(param.Number.serialize(np.int64(3))), int)
+
+    @np_skip
+    def test_numpy_timedelta64_not_serialized_as_int(self):
+        duration = np.timedelta64(7, 'ns')
+        self.assertIs(param.Number.serialize(duration), duration)
+        with self.assertRaises(TypeError):
+            param.serializer.JSONSerialization._json_default(duration)
+
     def test_open_selectors_accept_any_scalar(self):
         class OpenSelectors(param.Parameterized):
             sel = param.Selector(default='a', objects=['a', 'b'], check_on_set=False)

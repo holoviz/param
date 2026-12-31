@@ -1074,6 +1074,12 @@ class Number(Dynamic[_T]):
 
         super().__setstate__(state)
 
+    @classmethod
+    def serialize(cls, value):
+        if (np := sys.modules.get("numpy")) and isinstance(value, np.integer) and value.dtype.kind in ("i", "u"):
+            return int(value)
+        return value
+
 
 class Integer(Number[_T]):
     """Numeric Parameter required to be an Integer."""

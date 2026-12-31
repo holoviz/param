@@ -1,7 +1,6 @@
 """Converting HasTraits classes and observing their instances with Param."""
 import copy
 import gc
-import inspect
 import pickle
 import subprocess
 import sys
@@ -126,6 +125,45 @@ def test_container_defaults_and_constraints():
         a.items = ["bad"]
     with pytest.raises(ValueError):
         a.pair = (1,)
+
+
+def test_mutable_array_default():
+    np = pytest.importorskip("numpy")
+
+    class Source(tl.HasTraits):
+        data = tl.Any(np.zeros(2))
+
+    P = param.Model.from_traitlets(Source)
+    a, b = P(), P()
+    a.data[0] = 3
+    assert b.data[0] == 0
+
+
+def test_assign_initially_unset_traits():
+    class Source(tl.HasTraits):
+        choice = tl.Enum(["a", "b"])
+        child = tl.Instance(dict)
+        pair = tl.Tuple(tl.Int(), tl.Int())
+
+    source = Source()
+    mirror = param.Model.from_traitlets(source)
+    assert mirror.choice is mirror.child is mirror.pair is None
+    mirror.choice = "b"
+    mirror.child = {"key": 1}
+    mirror.pair = (1, 2)
+    assert (source.choice, source.child, source.pair) == ("b", {"key": 1}, (1, 2))
+
+
+def test_pickle_does_not_require_local_source_class():
+    class Local(tl.HasTraits):
+        child = tl.Instance(dict, args=())
+
+    source = Local(child={"count": 2})
+    mirror = param.Model.from_traitlets(source)
+    clone = pickle.loads(pickle.dumps(mirror))
+    assert clone.child == source.child
+    clone.child = {}
+    assert source.child == {"count": 2}
 
 
 def test_trait_selection():
@@ -363,6 +401,17 @@ def test_copy_is_independent(duplicate):
     assert mirror.value == 6 and clone.value == 3
 
 
+@pytest.fixture
+def widgets(monkeypatch):
+    widgets = pytest.importorskip("ipywidgets")
+    created = []
+    # Include layout and style widgets created implicitly by their parents.
+    monkeypatch.setattr(widgets.Widget, "_widget_construction_callback", created.append)
+    yield widgets
+    for widget in created:
+        widget.close()
+
+
 @pytest.mark.parametrize(("kind", "kwargs", "attr", "first", "second"), [
     ("IntSlider", {"max": 5}, "value", 3, 5),
     ("Dropdown", {"options": ["a", "b"]}, "index", 1, 0),
@@ -370,41 +419,33 @@ def test_copy_is_independent(duplicate):
     ("Text", {}, "value", "hi", "bye"),
     ("FloatRangeSlider", {}, "value", (0.5, 2.5), (1.0, 3.0)),
 ])
-def test_ipywidgets(kind, kwargs, attr, first, second):
-    widgets = pytest.importorskip("ipywidgets")
+def test_ipywidgets(widgets, kind, kwargs, attr, first, second):
     widget = getattr(widgets, kind)(**kwargs)
-    try:
-        mirror = param.Model.from_traitlets(widget)
-        assert mirror.layout is widget.layout
-        setattr(widget, attr, first)
-        assert getattr(mirror, attr) == first
-        setattr(mirror, attr, second)
-        assert getattr(widget, attr) == second
-        if kind == "IntSlider":
-            mirror.value = 20
-            assert mirror.value == widget.value == 5
-        if kind == "Dropdown":
-            with pytest.raises(tl.TraitError):
-                mirror.index = 4
-            assert mirror.index == widget.index == 0
-    finally:
-        widget.close()
+    mirror = param.Model.from_traitlets(widget)
+    assert mirror.layout is widget.layout
+    setattr(widget, attr, first)
+    assert getattr(mirror, attr) == first
+    setattr(mirror, attr, second)
+    assert getattr(widget, attr) == second
+    if kind == "IntSlider":
+        mirror.value = 20
+        assert mirror.value == widget.value == 5
+    if kind == "Dropdown":
+        with pytest.raises(tl.TraitError):
+            mirror.index = 4
+        assert mirror.index == widget.index == 0
 
 
-def test_all_default_widgets():
-    widgets = pytest.importorskip("ipywidgets")
-    for name, cls in inspect.getmembers(widgets, inspect.isclass):
-        if not issubclass(cls, widgets.Widget):
+def test_all_default_widgets(widgets):
+    for cls in param.descendents(widgets.Widget):
+        if not cls.__module__.startswith("ipywidgets."):
             continue
         try:
             widget = cls()
         except (tl.TraitError, TypeError):
             continue  # Some widgets require arguments, e.g. options or a callable.
-        try:
-            P = param.Model.from_traitlets(cls)
-            assert isinstance(P(), param.Model), name
-            mirror = param.Model.from_traitlets(widget)
-            assert isinstance(mirror, param.Model), name
-            mirror.unlink()
-        finally:
-            widget.close()
+        P = param.Model.from_traitlets(cls)
+        assert isinstance(P(), param.Model), cls
+        mirror = param.Model.from_traitlets(widget)
+        assert isinstance(mirror, param.Model), cls
+        mirror.unlink()

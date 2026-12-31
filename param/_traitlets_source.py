@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import sys
 import typing as t
+import warnings
 import weakref
 
 from contextlib import nullcontext
@@ -66,22 +67,25 @@ def _parameter(trait: Any) -> Parameter:
     import traitlets as tl
 
     factory, kwargs = _parameter_type(trait)
-    if (factory is ClassSelector and isinstance(trait, tl.Instance) and not isinstance(trait, tl.Container)
-            and trait.default_value is tl.Undefined and not trait.read_only):
+    if (
+        factory is ClassSelector and isinstance(trait, tl.Instance) and not isinstance(trait, tl.Container)
+        and trait.default_value is tl.Undefined and not trait.read_only
+    ):
         # Instance defaults can construct a child widget. Defer them until needed.
         default = None
         kwargs["default_factory"] = trait.default
     else:
         try:
             default = trait.default()
-        except Exception:
-            # Custom traits may need an owning instance to compute a default.
+        except Exception:  # cleanup: ignore[blind-except] Custom defaults may require an owner.
             default = None
         if default is tl.Undefined:
             default = None
-    kwargs.update(default=default, allow_None=trait.allow_none, doc=trait.help, constant=trait.read_only,
-                  metadata={"trait": trait.name}, allow_refs=False)
-    if isinstance(default, (list, dict, set, tuple, bytearray)):
+    kwargs.update(
+        default=default, allow_None=trait.allow_none, doc=trait.help, constant=trait.read_only,
+        metadata={"trait": trait.name}, allow_refs=False,
+    )
+    if default is not None and not isinstance(default, (int, float, complex, str, bytes, type, memoryview)):
         kwargs["instantiate"] = True
     try:
         return factory(**kwargs)
@@ -89,6 +93,21 @@ def _parameter(trait: Any) -> Parameter:
         # Some traits depend on an instance default to satisfy their bounds.
         kwargs.update(default=None, allow_None=True)
         return factory(**kwargs)
+
+
+def _trait_value(source, key):
+    import traitlets as tl
+
+    if source.trait_has_value(key):
+        return getattr(source, key)
+    # Traits such as Enum and Instance can be unset until their first write.
+    # Reading an unset Enum also warns about traitlets' own Undefined default.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Explicit using of Undefined", DeprecationWarning, "traitlets")
+        try:
+            return getattr(source, key)
+        except tl.TraitError:
+            return None
 
 
 def model_from_traitlets(
@@ -118,11 +137,7 @@ def model_from_traitlets(
             attr += "_"
         p = _parameter(traits[key])
         if source is not cls:
-            try:
-                values[attr] = getattr(source, key)
-            except tl.TraitError:
-                # An unset Instance or Enum may have no valid default.
-                values[attr] = p.default
+            values[attr] = _trait_value(source, key)
             p = _compatible(p, values[attr])
         fields[attr] = p
     model = _create_model(base, name or cls.__name__, {}, fields, cls.__doc__, cls.__module__)
@@ -166,7 +181,7 @@ def _reduce(self):
     for name in cls.__dict__:
         if name in self.param and name != "name":
             p = copy.copy(self.param[name])
-            p.owner = None
+            p.owner = p.default_factory = None
             p.watchers = {}
             fields[name] = p
     return _restore, (cls.__base__, cls.__name__, fields, self.param.values())
@@ -184,8 +199,7 @@ def _same(a, b):
         return False
     try:
         return bool(Comparator.is_equal(a, b))
-    except Exception:
-        # Equality can raise or return an array with no scalar truth value.
+    except Exception:  # cleanup: ignore[blind-except] Equality is user-defined and may raise.
         return False
 
 
@@ -222,7 +236,7 @@ class _TraitLink:
         updates = {}
         for event in events:
             key = self.mirror.param[event.name].metadata["trait"]
-            if not _same(getattr(source, key), event.new):
+            if not _same(_trait_value(source, key), event.new):
                 updates[key] = event.new
         if not updates:
             return
@@ -234,7 +248,7 @@ class _TraitLink:
         finally:
             # Rejected and silently coerced values need not trigger observe().
             for key in updates:
-                self.update(self.names[key], getattr(source, key))
+                self.update(self.names[key], _trait_value(source, key))
 
 
 class _VariableTuple(Tuple):

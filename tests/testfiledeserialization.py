@@ -108,7 +108,7 @@ class TestFileDeserialization(unittest.TestCase):
     @np_skip
     def test_fail_to_deserialize(self):
         path = '{}/val.foo'.format(self.temp_dir)
-        with self.assertRaisesRegex(IOError, "does not exist or is not a file"):
+        with self.assertRaisesRegex(param.ValidationError, "does not exist or is not a file"):
             self._test_deserialize_array(P, path, 'array')
         with open(path, 'w'):
             pass

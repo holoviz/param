@@ -390,6 +390,31 @@ class TestPrimitiveTypesRoundTrip:
         paths = {e['path'] for e in exc_info.value.errors}
         assert paths == {'i', 'n', 'r[0]', 'r[1]', 'sel', 'ls[0]', 'li[0]', 'b'}
 
+    def test_empty_selector_selection_round_trips(self):
+        # ListSelector/ObjectSelector default to None (no selection)
+        # without allow_None, so to_dict writes None for them; that
+        # output must be readable back and allowed by the schema.
+        class S(param.Parameterized):
+            multi = param.ListSelector(objects=['a', 'b'])
+            single = param.ObjectSelector(objects=[1, 2])
+            chosen = param.ListSelector(default=['a'], objects=['a', 'b'])
+
+        exported = S().param.to_dict()
+        assert exported == {'multi': None, 'single': None, 'chosen': ['a']}
+        assert S.param.from_dict(exported).param.to_dict() == exported
+
+        # Applying the empty selection to an instance resets it, and
+        # does not leave allow_None set on the instance parameters.
+        instance = S(multi=['b'], single=2)
+        instance.param.from_dict({'multi': None, 'single': None})
+        assert instance.multi is None and instance.single is None
+        assert instance.param['multi'].allow_None is None
+        assert instance.param['single'].allow_None is None
+
+        props = S.param.schema(mode='dict')
+        assert {'type': 'null'} in props['multi']['anyOf']
+        assert {'type': 'null'} in props['single']['anyOf']
+
     def test_yaml_native_dates_accepted(self):
         class D(param.Parameterized):
             d = param.CalendarDate(default=dt.date(2025, 1, 1))

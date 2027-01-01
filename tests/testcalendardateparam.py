@@ -9,6 +9,17 @@ import param
 from .utils import check_defaults
 
 
+def test_crop_exclusive_calendar_bounds_with_numpy_dates():
+    np = pytest.importorskip("numpy")
+    lower, upper = dt.date(2025, 1, 1), dt.date(2025, 1, 3)
+    date = param.CalendarDate(bounds=(lower, upper), inclusive_bounds=(False, False))
+    assert date.crop_to_bounds(np.datetime64("2024-12-31")) is lower
+    assert date.crop_to_bounds(np.datetime64("2025-01-04")) is upper
+    for bound in (lower, upper):
+        value = np.datetime64(bound)
+        assert date.crop_to_bounds(value) is value
+
+
 class TestDateTimeParameters(unittest.TestCase):
 
     def _check_defaults(self, p):

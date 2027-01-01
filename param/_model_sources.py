@@ -29,6 +29,13 @@ def _subscript(form: Any, args: Any) -> Any:
     return form[args]
 
 
+def _accept_int(annotation: Any) -> Any:
+    """Widen float to int | float, as pydantic and JSON accept ints but isinstance doesn't."""
+    is_union = t.get_origin(annotation) in (t.Union, types.UnionType)
+    args = t.get_args(annotation) if is_union else (annotation,)
+    return _subscript(t.Union, (int, *args)) if float in args else annotation
+
+
 def _check_field_name(name: str, source: str) -> None:
     if name.startswith("_") or name == "param":
         raise ValueError(
@@ -119,9 +126,12 @@ class _PydanticConverter:
         if origin is t.Annotated:
             return _subscript(t.Annotated, (self.rewrite(args[0]), *annotation.__metadata__))
         new_args = tuple(self.rewrite(a) for a in args)
+        is_union = origin in (t.Union, types.UnionType)
+        if origin is list or is_union and len(set(args) - {type(None)}) > 1:
+            new_args = tuple(_accept_int(a) for a in new_args)
         if new_args == args:
             return annotation
-        if origin in (t.Union, types.UnionType):
+        if is_union:
             return _subscript(t.Union, new_args)
         try:
             return _subscript(origin, new_args)
@@ -318,7 +328,7 @@ class _SchemaConverter:
             else:
                 # Branch constraints such as `pattern` don't apply to the union as a whole.
                 types_ = [self.annotation(o, pname, {}) for o in non_null]
-                prop = {**outer, "$annotation": _subscript(t.Union, tuple(types_)) if types_ else Any}
+                prop = {**outer, "$annotation": _accept_int(_subscript(t.Union, tuple(types_))) if types_ else Any}
 
         type_ = prop.get("type")
         if isinstance(type_, list):
@@ -364,7 +374,7 @@ class _SchemaConverter:
         type_ = prop.get("type")
         if isinstance(type_, list):
             types_ = [self.annotation({**prop, "type": ty}, pname, {}) for ty in type_]
-            return _subscript(t.Union, tuple(types_))
+            return _accept_int(_subscript(t.Union, tuple(types_)))
 
         if type_ == "string":
             fmt = prop.get("format")
@@ -451,7 +461,7 @@ class _SchemaConverter:
             item_type = None
         if "minItems" in prop or "maxItems" in prop:
             kwargs["bounds"] = (prop.get("minItems", 0), prop.get("maxItems"))
-        return _subscript(list, item_type) if isinstance(item_type, type) else list
+        return _subscript(list, _accept_int(item_type)) if isinstance(item_type, type) else list
 
     def default(self, value: Any, annotation: Any) -> Any:
         inner = annotation

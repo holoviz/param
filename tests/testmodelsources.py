@@ -302,6 +302,20 @@ def test_from_pydantic_required_constrained_fields():
     assert param.Model.from_pydantic(Form(page=3, zip="10115", tags=["a"])).page == 3
 
 
+def test_from_pydantic_float_accepts_int():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Data(pydantic.BaseModel):
+        weights: list[float] = [1, 2]
+        value: float | str = 1
+
+    p = param.Model.from_pydantic(Data)()
+    assert p.weights == [1, 2]
+    assert p.value == 1
+    with pytest.raises(TypeError):
+        p.weights = ["a"]
+
+
 def test_from_pydantic_rejects_param_field_name():
     pydantic = pytest.importorskip("pydantic")
 
@@ -617,3 +631,14 @@ def test_from_json_schema_param_properties_nested():
 
     assert issubclass(P.param.inner.class_, param.Model)
     assert P().inner.x == 1
+
+
+def test_from_json_schema_number_accepts_integers():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "weights": {"type": "array", "items": {"type": "number"}, "default": [1, 2]},
+        "value": {"type": ["number", "string"], "default": 1},
+        "other": {"anyOf": [{"type": "number"}, {"type": "string"}], "default": 1},
+    }})
+    p = P(weights=[1, 2.5])
+    assert p.weights == [1, 2.5]
+    assert (p.value, p.other) == (1, 1)

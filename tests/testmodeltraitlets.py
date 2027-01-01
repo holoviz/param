@@ -581,3 +581,20 @@ def test_trait_without_help_has_no_doc():
         value = tl.Int().tag(sync=True)
 
     assert param.Model.from_traitlets(Source).param.value.doc is None
+
+
+def test_observer_that_replaces_another_trait_of_the_same_batch():
+    class Source(tl.HasTraits):
+        category = tl.Int().tag(sync=True)
+        selected = tl.Int().tag(sync=True)
+
+        @tl.observe("category")
+        def _reset(self, change):
+            self.selected = 0
+
+    source = Source(category=0, selected=5)
+    mirror = param.Model.from_traitlets(source)
+    with source.hold_trait_notifications():
+        source.category = 1
+        source.selected = 20
+    assert source.selected == mirror.selected == 0

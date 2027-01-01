@@ -220,7 +220,8 @@ class _TraitLink:
         source.observe(self.from_trait, names=list(self.names))
 
     def from_trait(self, change):
-        self.update(self.names[change.name], change.new)
+        # Another observer may have replaced the value before this one ran
+        self.update(self.names[change.name], _trait_value(change.owner, change.name))
 
     def update(self, attr, value):
         mirror = self.mirror

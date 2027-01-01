@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 
 from . import _jsonschema as _js
 from ._jsonschema import REDACTED
-from ._utils import Skip, _is_auto_name
+from ._utils import Skip, _is_auto_name, _name_is_field
 
 if t.TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
@@ -964,7 +964,8 @@ class DictSerialization(Serialization):
             value = params.get_value_generator(name)
             if (
                 not ctx.include_auto_name
-                and name == 'name' and not isinstance(pobj, type) and isinstance(value, str)
+                and name == 'name' and not _name_is_field(target_cls)
+                and not isinstance(pobj, type) and isinstance(value, str)
                 and _is_auto_name(target_cls.__name__, value)
             ):
                 continue
@@ -1481,7 +1482,10 @@ class DictSerialization(Serialization):
 
             # Auto-generated names (e.g. from another instance's to_dict) are
             # not configuration; applying them would trip the constant check.
-            if is_instance and key == 'name' and isinstance(raw_val, str) and _is_auto_name(target_cls.__name__, raw_val):
+            if (
+                is_instance and key == 'name' and not _name_is_field(target_cls)
+                and isinstance(raw_val, str) and _is_auto_name(target_cls.__name__, raw_val)
+            ):
                 continue
 
             p = serializable_params[key]
@@ -1853,12 +1857,15 @@ class DictSerialization(Serialization):
 
     @classmethod
     def _matches_state(
-        cls, state: tuple[dict[str, t.Any], dict[str, t.Any]], raw: Mapping[t.Any, t.Any], cls_name: str, ctx: _Context,
+        cls, state: tuple[dict[str, t.Any], dict[str, t.Any]], raw: Mapping[t.Any, t.Any], target_cls: type, ctx: _Context,
     ) -> bool:
         full, minimal = state
         incoming = {
             k: v for k, v in raw.items()
-            if k != ctx.type_key and not (k == 'name' and isinstance(v, str) and _is_auto_name(cls_name, v))
+            if k != ctx.type_key and not (
+                k == 'name' and not _name_is_field(target_cls)
+                and isinstance(v, str) and _is_auto_name(target_cls.__name__, v)
+            )
         }
         return (
             all(k in full and _wire_equal(full[k], v) for k, v in incoming.items())
@@ -1917,7 +1924,7 @@ class DictSerialization(Serialization):
                 if j not in states:
                     states[j] = cls._public_state(existing_list[j], ctx)
                 state = states[j]
-                if state is not None and cls._matches_state(state, elem, tcls.__name__, ctx):
+                if state is not None and cls._matches_state(state, elem, tcls, ctx):
                     claimed[j] += 1
                     if len(matches[i]) < 2:
                         matches[i].append(j)

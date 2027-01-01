@@ -1,10 +1,17 @@
+import copy
 import datetime as dt
 import enum
+import pickle
 import sys
 import typing as t
 
 import param
 import pytest
+
+
+class PickledModel(param.Model):
+    a: str
+    b: int
 
 
 def test_literal_annotation_infers_selector():
@@ -430,6 +437,185 @@ def test_literal_annotation_without_default_is_required():
         P()
 
 
+def test_construct_skips_required_check():
+    class P(param.Model):
+        label: str
+        count: int
+        flag: bool = True
+
+    p = P.construct(count=2)
+    assert p.label == ""
+    assert p.count == 2
+    assert p.missing_required() == ["label"]
+
+
+def test_construct_tracks_required_fields_as_they_are_set():
+    class P(param.Model):
+        a: str
+        b: int
+
+    p = P.construct()
+    assert p.missing_required() == ["a", "b"]
+    p.a = ""
+    assert p.missing_required() == ["b"]
+    p.param.update(b=1)
+    assert p.missing_required() == []
+
+
+def test_construct_instances_are_independent():
+    class P(param.Model):
+        a: str
+
+    p1, p2 = P.construct(), P.construct()
+    p1.a = "x"
+    assert p1.missing_required() == []
+    assert p2.missing_required() == ["a"]
+
+
+@pytest.mark.parametrize("duplicate", [
+    copy.copy, copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p)),
+], ids=["copy", "deepcopy", "pickle"])
+def test_construct_copies_track_required_fields_separately(duplicate):
+    p = PickledModel.construct()
+    q = duplicate(p)
+    q.a = "x"
+    assert p.missing_required() == ["a", "b"]
+    assert q.missing_required() == ["b"]
+    p.b = 1
+    assert p.missing_required() == ["a"]
+    assert q.missing_required() == ["b"]
+
+
+def test_missing_required_is_empty_for_regular_instances():
+    class P(param.Model):
+        a: str
+
+    assert P(a="x").missing_required() == []
+
+
+def test_construct_updates_missing_required_before_callbacks_run():
+    class P(param.Model):
+        a: str
+        b: str
+        seen: list = param.Field(default_factory=list)
+
+        @param.depends("a", watch=True)
+        def _on_a(self):
+            self.seen.append(self.missing_required())
+
+    p = P.construct()
+    p.a = "x"
+    assert p.seen == [["b"]]
+
+
+def test_construct_missing_required_is_available_on_init():
+    class P(param.Model):
+        a: str
+        b: str
+        seen: list = param.Field(default_factory=list)
+
+        @param.depends("a", watch=True, on_init=True)
+        def _on_a(self):
+            missing = self.missing_required()
+            if not self.seen:
+                self.b = "set on init"
+            self.seen = [*self.seen, missing]
+
+    p = P.construct()
+    assert p.seen == [["a", "b"]]
+    assert p.missing_required() == ["a"]
+
+
+def test_construct_tracks_fields_while_events_are_held_back():
+    class P(param.Model):
+        a: str
+        b: str
+
+    p = P.construct()
+    with param.parameterized.batch_call_watchers(p):
+        p.a = "x"
+        assert p.missing_required() == ["b"]
+    with param.parameterized.discard_events(p):
+        p.b = "x"
+    assert p.missing_required() == []
+
+
+def test_construct_ignores_rejected_values():
+    class P(param.Model):
+        a: int
+
+    p = P.construct()
+    with pytest.raises(ValueError):
+        p.a = "x"
+    assert p.missing_required() == ["a"]
+
+
+def test_required_field_drops_inherited_default_factory():
+    class Base(param.Model):
+        names: list[str] = param.Field(default_factory=lambda: ["a"])
+
+    class Sub(Base):
+        names: list[str]
+
+    p = Sub.construct()
+    assert p.names == []
+    assert p.missing_required() == ["names"]
+
+
+def test_required_field_drops_inherited_default_of_another_type():
+    class Base(param.Model):
+        flag: str = "hello"
+        day: int = 42
+        choice: str = "c"
+        data: str = "d"
+
+    class Sub(Base):
+        flag: bool
+        day: dt.date
+        choice: t.Literal["a", "b"]
+        data: dict
+
+    p = Sub.construct()
+    assert (p.flag, p.day, p.choice, p.data) == (False, None, "a", None)
+    assert p.missing_required() == ["choice", "data", "day", "flag"]
+
+
+def test_default_factory_field_drops_inherited_default_of_another_type():
+    class Base(param.Model):
+        flag: str = "hello"
+        day: int = 42
+
+    class Sub(Base):
+        flag: bool = param.Field(default_factory=lambda: True)
+        day: dt.date = param.Field(default_factory=lambda: dt.date(2025, 1, 1))
+
+    assert (Sub.flag, Sub.day) == (False, None)
+    assert (Sub().flag, Sub().day) == (True, dt.date(2025, 1, 1))
+
+
+def test_required_tuple_of_any_length():
+    class P(param.Model):
+        rgb: tuple[int, int, int]
+        bare: tuple
+        optional: tuple | None = None
+
+    assert P.param.rgb.length == 3
+    assert P.construct().rgb == (0, 0, 0)
+    p = P(rgb=(1, 2, 3), bare=(1, 2, 3, 4))
+    assert p.bare == (1, 2, 3, 4)
+    assert p.optional is None
+    with pytest.raises(ValueError):
+        p.rgb = (1, 2)
+
+
+def test_construct_validates_supplied_values():
+    class P(param.Model):
+        a: int
+
+    with pytest.raises(ValueError):
+        P.construct(a="x")
+
+
 def test_enum_annotation_without_default_is_required():
     class Status(enum.Enum):
         PENDING = "pending"
@@ -447,7 +633,7 @@ def test_enum_annotation_without_default_is_required():
     [
         (list, param.List, None),
         (dict, param.Dict, None),
-        (tuple, param.Tuple, None),
+        (tuple, param.ClassSelector, lambda p: p.class_ is tuple),
         (set, param.ClassSelector, lambda p: p.class_ is set),
     ],
 )

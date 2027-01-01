@@ -15,6 +15,7 @@ import copy
 import datetime as dt
 import enum
 import inspect
+import keyword
 import numbers
 import operator
 import os
@@ -86,7 +87,9 @@ from ._utils import (
     Skip,
     _find_stack_level,
     _in_ipython,
+    _identifier,
     _is_auto_name,
+    _name_is_field,
     _is_mutable_container,
     _recursive_repr,
     _thread_state,
@@ -2619,6 +2622,10 @@ class Parameter(_ParameterBase, t.Generic[_T]):
                 instance_private = getattr(obj, '_param__private', None)
                 if instance_private is None or not getattr(instance_private, 'initialized', False):
                     return
+                if instance_private.tracks_unset:
+                    # Rebound rather than mutated, since a shallow copy shares the set.
+                    obj_dict = obj.__dict__
+                    obj_dict['_model_unset'] = obj_dict['_model_unset'] - {name}  # pyright: ignore[reportIndexIssue]
                 obj_param = obj.param
                 obj_param._update_deps(name)
 
@@ -2750,7 +2757,7 @@ class Parameter(_ParameterBase, t.Generic[_T]):
         if self.owner is not None and self.name is not None and attrib_name != self.name:
             raise AttributeError(
                 f'The {type(self).__name__} parameter {self.name!r} has already been '
-                f'assigned a name by the {self.owner.name} class, '
+                f'assigned a name by the {_identifier(self.owner)} class, '
                 f'could not assign new name {attrib_name!r}. Parameters '
                 'may not be shared by multiple classes; '
                 'ensure that you create a new parameter '
@@ -3353,6 +3360,8 @@ class Parameters:
 
     @as_uninitialized
     def _generate_name(self_):
+        if _name_is_field(self_.cls):
+            return
         self_._set_name('%s%05d' % (self_.cls.__name__, object_count))
 
     @as_uninitialized
@@ -5015,7 +5024,10 @@ class Parameters:
         vals: list[tuple[str, t.Any]] = []
         for name, val in param_objs.items():
             value = self_.get_value_generator(name, param_objs)
-            if name == 'name' and onlychanged and isinstance(value, str) and _is_auto_name(self_.cls.__name__, value):
+            if (
+                name == 'name' and onlychanged and not _name_is_field(self_.cls)
+                and isinstance(value, str) and _is_auto_name(self_.cls.__name__, value)
+            ):
                 continue
             if not onlychanged or not Comparator.is_equal(value, val.default):
                 vals.append((name, value))
@@ -5761,12 +5773,13 @@ class Parameters:
         See python's logging module for details.
         """
         self_or_cls = self_.self_or_cls
-        if get_logger(name=self_or_cls.name).isEnabledFor(level):
+        logger = get_logger(name=_identifier(self_or_cls))
+        if logger.isEnabledFor(level):
 
             if dbprint_prefix and callable(dbprint_prefix):
                 msg = dbprint_prefix() + ": " + msg  # pylint: disable-msg=E1102
 
-            get_logger(name=self_or_cls.name).log(level, msg, *args, **kw)
+            logger.log(level, msg, *args, **kw)
 
     def warning(self_, msg,*args,**kw):
         """
@@ -6011,7 +6024,7 @@ class Parameters:
             if k in processed: continue
 
             # Suppresses automatically generated names.
-            if k == 'name' and (values[k] is not None
+            if k == 'name' and not _name_is_field(type(self)) and (values[k] is not None
                                 and re.match('^'+self.__class__.__name__+'[0-9]+$', values[k])):
                 continue
 
@@ -6021,7 +6034,7 @@ class Parameters:
 
             if value is None:
                 if unknown_value is False:
-                    raise Exception(f"{self.name}: unknown value of {k!r}")
+                    raise Exception(f"{_identifier(self)}: unknown value of {k!r}")
                 elif unknown_value is None:
                     # i.e. suppress repr
                     continue
@@ -6168,6 +6181,9 @@ class ParameterizedMetaclass(type):
         """
         name_param = dict_.get("name", None)
         private = mcs.__get_private()
+        if _name_is_field(mcs):
+            private.renamed = True
+            return
         if name_param is not None:
             if type(name_param) is not String:
                 raise TypeError(
@@ -6255,8 +6271,10 @@ class ParameterizedMetaclass(type):
             keyword_group = []
             for k, v in sorted(cls.__dict__.items()):
                 if isinstance(v, Parameter) and k not in processed_kws and not v.readonly:
-                    keyword_group.append(k)
                     processed_kws.add(k)
+                    # A signature can only hold valid argument names.
+                    if k.isidentifier() and not keyword.iskeyword(k):
+                        keyword_group.append(k)
             keyword_groups.append(keyword_group)
 
         keywords = [el for grp in reversed(keyword_groups) for el in grp]
@@ -6350,6 +6368,9 @@ class ParameterizedMetaclass(type):
             del slots['objtype']
 
         supers = classlist(mcs)[::-1]
+        if param_name == 'name' and _name_is_field(mcs):
+            # The field has nothing in common with Parameterized.name.
+            supers = [c for c in supers if _name_is_field(c)]
 
         # Explicitly inherit instantiate from super class and
         # check if type has changed to a more specific or different
@@ -6445,7 +6466,10 @@ class ParameterizedMetaclass(type):
         # Hack: Had to disable re-validation of None values because the
         # automatic appending of an unknown value on Selector opens a whole
         # rabbit hole in regard to the validation.
-        if type_change or slot_overridden and param.default is not None:
+        # Model fields that are required or have a default_factory only hold
+        # their type's default as a placeholder, which need not be valid.
+        placeholder = param_name in mcs.__dict__.get('_model_placeholders', ())
+        if not placeholder and (type_change or slot_overridden and param.default is not None):
             try:
                 param._validate(param.default)
             # Param has no base validation exception class. Param Parameters raise
@@ -6802,11 +6826,11 @@ def _parameterized_repr_html(p, open):
     """HTML representation for a Parameterized object."""
     if isinstance(p, Parameterized):
         cls = p.__class__
-        title = f"{cls.name}()"
+        title = f"{_identifier(cls)}()"
         value_field = 'Value'
     else:
         cls = p
-        title = cls.name
+        title = _identifier(cls)
         value_field = 'Default'
 
     tooltip_css = """
@@ -6880,7 +6904,7 @@ class _InitCache:
         to_ref = []
         factories = []
         for name, pobj in params.items():
-            if name == 'name':
+            if name == 'name' and not _name_is_field(pobj.owner):
                 continue
             if pobj.default_factory is not None:
                 factories.append((name, pobj))
@@ -6994,6 +7018,9 @@ class _InstancePrivate:
         ``_watch_async_ref_settle_change``. Lazy; ``None`` until something registers.
     syncing: frozenset[str]
         Names of the parameters being synced in the current context.
+    tracks_unset: bool
+        Whether the instance was created with ``Model.construct`` and lists its
+        unset required fields in ``_model_unset``.
     """
 
     __slots__ = [
@@ -7013,6 +7040,7 @@ class _InstancePrivate:
         'values',
         'explicit_no_refs',
         'unknown_values',
+        'tracks_unset',
     ]
 
     initialized: bool
@@ -7031,6 +7059,7 @@ class _InstancePrivate:
     values: dict[str, t.Any]
     explicit_no_refs: list[str]
     unknown_values: dict[str, t.Any] | None
+    tracks_unset: bool
 
     def __init__(
         self,
@@ -7066,6 +7095,7 @@ class _InstancePrivate:
         self.watchers = {} if watchers is None else watchers
         self.values = {} if values is None else values
         self.unknown_values = None
+        self.tracks_unset = False
 
     def replace_ref(self, name, ref, pending):
         # Called under the target lock, together with the value write.
@@ -7111,6 +7141,8 @@ class _InstancePrivate:
             setattr(self, k, v)
         if 'unknown_values' not in state:
             self.unknown_values = None
+        if 'tracks_unset' not in state:
+            self.tracks_unset = False
 
 
 C = t.TypeVar("C", bound="Parameterized")
@@ -7446,7 +7478,7 @@ class Parameterized(metaclass=ParameterizedMetaclass):
 
     def __str__(self):
         """Return a short representation of the name and class of this object."""
-        return f"<{self.__class__.__name__} {self.name}>"
+        return f"<{self.__class__.__name__} {_identifier(self)}>"
 
 
 class ParameterizedABCMetaclass(abc.ABCMeta, ParameterizedMetaclass):

@@ -74,6 +74,7 @@ tests-full = [
     "pandas",
     "narwhals",
     "polars",
+    "pydantic",
     "ipython",
     "jsonschema",
     "gmpy2",

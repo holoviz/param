@@ -11,12 +11,15 @@ import typing as t
 from collections.abc import Callable, Mapping
 from typing import Any, dataclass_transform
 
+from ._jsonschema import _tighter_bound
 from .parameterized import (
     Parameter,
     Parameterized,
     ParameterizedMetaclass,
     String,
     Undefined,
+    _InstancePrivate,
+    _raw_slot,
 )
 from .parameters import (
     Boolean,
@@ -104,7 +107,82 @@ def Field(
     )
 
 
+_CONSTRAINT_MODULES = ("annotated_types", "pydantic")
+_CONSTRAINED_PARAMETERS = (Integer, List, Number, String)
+
+# How repeated constraints combine, as a value has to satisfy all of them.
+_CONSTRAINTS: dict[str, Callable[[Any, Any], Any]] = {
+    "gt": max, "ge": max, "min_length": max,
+    "lt": min, "le": min, "max_length": min,
+    "multiple_of": lambda _, new: new, "pattern": lambda _, new: new,
+}
+
+
+def _collect_constraints(annotation: Any) -> dict[str, Any]:
+    """Gather annotated-types style constraints (e.g. ``Ge``, ``MaxLen``) from ``Annotated`` metadata."""
+    constraints: dict[str, Any] = {}
+    ann = annotation
+    while True:
+        origin = t.get_origin(ann)
+        if origin is t.Annotated:
+            metadata = [
+                meta for meta in t.get_args(ann)[1:]
+                if type(meta).__module__.split(".")[0] in _CONSTRAINT_MODULES
+            ]
+            # pydantic.Field() collects its constraints in a `metadata` list.
+            metadata += [nested for meta in metadata for nested in getattr(meta, "metadata", ())]
+            for meta in metadata:
+                for attr, combine in _CONSTRAINTS.items():
+                    value = getattr(meta, attr, None)
+                    if value is not None:
+                        constraints[attr] = combine(constraints[attr], value) if attr in constraints else value
+            ann = t.get_args(ann)[0]
+        elif origin in (t.Union, types.UnionType):
+            non_none = [a for a in t.get_args(ann) if a is not type(None)]
+            if len(non_none) != 1:
+                break
+            ann = non_none[0]
+        else:
+            break
+    return constraints
+
+
+def _step(multiple_of: Any, integer: bool) -> Any:
+    """Return the step for a multiple, or None if an Integer cannot express it."""
+    if not integer:
+        return multiple_of
+    return int(multiple_of) if multiple_of == multiple_of // 1 else None
+
+
+def _apply_constraints(
+    ptype: type[Parameter], kwargs: dict[str, Any], constraints: dict[str, Any]
+) -> None:
+    if issubclass(ptype, (Number, Date, CalendarDate)) and "bounds" not in kwargs:
+        low, low_inclusive = _tighter_bound(constraints.get("ge"), constraints.get("gt"), max)
+        high, high_inclusive = _tighter_bound(constraints.get("le"), constraints.get("lt"), min)
+        if low is not None or high is not None:
+            kwargs["bounds"] = (low, high)
+            kwargs["inclusive_bounds"] = (low_inclusive, high_inclusive)
+    if issubclass(ptype, Number) and "multiple_of" in constraints:
+        step = _step(constraints["multiple_of"], issubclass(ptype, Integer))
+        if step is not None:
+            kwargs.setdefault("step", step)
+    if issubclass(ptype, List) and "bounds" not in kwargs:
+        if "min_length" in constraints or "max_length" in constraints:
+            kwargs["bounds"] = (constraints.get("min_length", 0), constraints.get("max_length"))
+    if issubclass(ptype, String) and "pattern" in constraints:
+        kwargs.setdefault("regex", constraints["pattern"])
+
+
 def _annotation_parameter_factory(annotation: Any) -> tuple[type[Parameter], dict[str, Any]]:
+    ptype, kwargs = _infer_parameter(annotation)
+    constraints = _collect_constraints(annotation)
+    if constraints and isinstance(ptype, type):
+        _apply_constraints(ptype, kwargs, constraints)
+    return ptype, kwargs
+
+
+def _infer_parameter(annotation: Any) -> tuple[type[Parameter], dict[str, Any]]:
     kwargs: dict[str, Any] = {}
     ann = annotation
     # `Annotated` and `Optional` can occur in either order.
@@ -238,6 +316,26 @@ def _build_parameter_from_field(
         return type(factory)(**initial), is_required
     if factory is None:
         return Parameter(**factory_kwargs), is_required
+    if factory in _CONSTRAINED_PARAMETERS and factory_kwargs.get("default", Undefined) is Undefined:
+        # The type's default is only a placeholder until a value is given, so
+        # the constraints are set after the constructor has validated it. It is
+        # set explicitly so that a subclass doesn't inherit another type's default.
+        ptype = t.cast("type[Parameter]", factory)
+        factory_kwargs["default"] = copy.copy(ptype._slot_defaults["default"])
+        constraints = {k: factory_kwargs.pop(k) for k in ("bounds", "regex") if k in factory_kwargs}
+        parameter = ptype(**factory_kwargs)
+        for slot, value in constraints.items():
+            setattr(parameter, slot, value)
+        return parameter, is_required
+    if isinstance(factory, type) and issubclass(factory, Tuple):
+        default = factory_kwargs.get("default", Undefined)
+        length = factory_kwargs.get("length")
+        if length is None and factory is Tuple and (default is Undefined or default is None):
+            # Without a length or a default to take it from, any tuple is valid.
+            factory_kwargs.pop("length", None)
+            return ClassSelector(class_=tuple, **factory_kwargs), is_required
+        if length is not None and default is Undefined and factory._slot_defaults["default"] is not None:
+            factory_kwargs["default"] = (0,) * length
     return factory(**factory_kwargs), is_required
 
 
@@ -277,6 +375,7 @@ class ModelMetaclass(ParameterizedMetaclass):
         module_globals = getattr(sys.modules.get(module_name), "__dict__", {})
 
         required: set[str] = set()
+        placeholders: set[str] = set()
         for base in bases:
             required |= getattr(base, "_model_required", frozenset())
 
@@ -305,12 +404,21 @@ class ModelMetaclass(ParameterizedMetaclass):
                 explicit_value=explicit_value,
                 has_explicit_value=has_explicit_value,
             )
+            if is_required or namespace[attr].default_factory is not None:
+                placeholders.add(attr)
+                # The default of a base class may be of another type.
+                if _raw_slot(namespace[attr], "default") is Undefined:
+                    default = namespace[attr]._slot_defaults["default"]
+                    namespace[attr].default = default(namespace[attr]) if callable(default) else copy.copy(default)
             if is_required:
+                # A factory of the base class must not fill in a required field.
+                namespace[attr].default_factory = None
                 required.add(attr)
             else:
                 required.discard(attr)
 
         namespace["_model_required"] = frozenset(required)
+        namespace["_model_placeholders"] = frozenset(placeholders)
 
         return t.cast(
             "ModelMetaclass", super().__new__(mcs, name, bases, namespace)
@@ -321,6 +429,11 @@ class Model(Parameterized, metaclass=ModelMetaclass):
     """A Parameterized subclass that synthesizes Parameters from type annotations."""
 
     _model_required: t.ClassVar[frozenset[str]] = frozenset()
+    _model_placeholders: t.ClassVar[frozenset[str]] = frozenset()
+    # Whether `name` is an ordinary field rather than Param's constant identifier.
+    _model_name_is_field: t.ClassVar[bool] = False
+    # Required fields without a value yet; Parameter.__set__ removes them.
+    _model_unset: frozenset[str]
 
     # No return annotation: ParameterizedMetaclass.__get_signature only expands
     # __init__ into per-parameter keywords for introspection/tab-completion
@@ -335,3 +448,109 @@ class Model(Parameterized, metaclass=ModelMetaclass):
                 f"argument(s): {missing_str}"
             )
         super().__init__(**params)
+
+    @classmethod
+    def construct(cls, **params) -> t.Self:
+        """
+        Create an instance without requiring values for required fields.
+
+        Required fields that are not supplied hold their Parameter's
+        default until they are set, and ``missing_required`` lists the
+        ones that are still unset. Like pydantic's ``model_construct``,
+        this bypasses ``__init__``; it is meant for values that are filled
+        in incrementally, e.g. by a form.
+
+        Parameters
+        ----------
+        **params
+            Parameter values to set on the new instance.
+
+        Returns
+        -------
+        Model
+            The new instance.
+        """
+        inst = cls.__new__(cls)
+        unset = cls._model_required - params.keys()
+        if unset:
+            # Set first, since methods that depend on a field may run during __init__.
+            private = _InstancePrivate(explicit_no_refs=cls._param__private.explicit_no_refs)
+            private.tracks_unset = True
+            inst.__dict__.update(_param__private=private, _model_unset=unset)  # pyright: ignore[reportAttributeAccessIssue]
+        Parameterized.__init__(inst, **params)
+        return inst
+
+    def missing_required(self) -> list[str]:
+        """
+        Return the required fields that have not been given a value.
+
+        Only instances created with ``construct`` can have unset required
+        fields; for any other instance the result is empty.
+
+        Returns
+        -------
+        list[str]
+            Names of the unset required fields, sorted.
+        """
+        return sorted(getattr(self, "_model_unset", ()))
+
+    @classmethod
+    def from_pydantic(cls, model: Any, *, name: str | None = None) -> Any:
+        """
+        Create a Model subclass mirroring a pydantic model.
+
+        Field annotations, defaults, default factories, descriptions,
+        titles and constraints (e.g. ``ge``, ``max_length``) are carried
+        over, and nested pydantic models become nested Model classes.
+        A field called ``name`` is an ordinary field: it replaces the
+        constant ``name`` that Param otherwise generates.
+
+        Parameters
+        ----------
+        model : type[pydantic.BaseModel] | pydantic.BaseModel
+            The pydantic model class to convert. If an instance is given,
+            an instance of the converted class holding its values is
+            returned instead.
+        name : str, optional
+            Name of the generated class; defaults to the model's name.
+
+        Returns
+        -------
+        type[Model] | Model
+            The generated subclass of ``cls``, or an instance of it.
+        """
+        from ._model_sources import model_from_pydantic
+        return model_from_pydantic(cls, model, name)
+
+    @classmethod
+    def from_json_schema(
+        cls, schema: Mapping[str, Any], *, name: str | None = None
+    ) -> type[Model]:
+        """
+        Create a Model subclass from a JSON schema of type ``object``.
+
+        Local ``$ref``/``$defs`` and ``allOf`` are resolved, nullable
+        ``anyOf``/``oneOf`` unions set ``allow_None``, ``enum`` and
+        ``const`` options become selectors, string formats ``date`` and
+        ``date-time`` become date parameters and numeric bounds,
+        ``pattern`` and ``multipleOf`` are applied. Nested objects become
+        nested Model classes. Properties listed in ``required`` without a
+        default are required, others default to ``None``. A property
+        called ``name`` is an ordinary field, as in ``from_pydantic``. The original
+        property schema is kept in each Parameter's
+        ``metadata["json_schema"]``.
+
+        Parameters
+        ----------
+        schema : Mapping[str, Any]
+            A JSON schema describing an object.
+        name : str, optional
+            Name of the generated class; defaults to the schema title.
+
+        Returns
+        -------
+        type[Model]
+            The generated subclass of ``cls``.
+        """
+        from ._model_sources import model_from_json_schema
+        return model_from_json_schema(cls, schema, name)

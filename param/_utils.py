@@ -159,6 +159,17 @@ def _is_auto_name(class_name: str, instance_name: str) -> bool:
     return bool(re.match(pattern, instance_name))
 
 
+def _name_is_field(cls: t.Any) -> bool:
+    """Whether ``name`` is an ordinary field of a class instead of Param's identifier."""
+    return getattr(cls, '_model_name_is_field', False)
+
+
+def _identifier(obj: t.Any) -> str:
+    """Return the text that identifies a Parameterized class or instance in messages."""
+    cls = obj if isinstance(obj, type) else type(obj)
+    return cls.__name__ if _name_is_field(cls) else obj.name
+
+
 def _find_pname(pclass):
     """
     Go up the stack and attempt to find a Parameter declaration of the form

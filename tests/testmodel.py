@@ -562,6 +562,24 @@ def test_required_field_drops_inherited_default_factory():
     assert p.missing_required() == ["names"]
 
 
+def test_required_field_drops_inherited_default_of_another_type():
+    class Base(param.Model):
+        flag: str = "hello"
+        day: int = 42
+        choice: str = "c"
+        data: str = "d"
+
+    class Sub(Base):
+        flag: bool
+        day: dt.date
+        choice: t.Literal["a", "b"]
+        data: dict
+
+    p = Sub.construct()
+    assert (p.flag, p.day, p.choice, p.data) == (False, None, "a", None)
+    assert p.missing_required() == ["choice", "data", "day", "flag"]
+
+
 def test_required_tuple_of_any_length():
     class P(param.Model):
         rgb: tuple[int, int, int]

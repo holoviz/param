@@ -984,12 +984,43 @@ def test_from_json_schema_equal_names_in_different_places():
     {"$ref": "#/$defs/X"},
     {"type": "object", "properties": {"x": {"$ref": "#/$defs/X"}}},
     {"type": "object", "properties": {"x": {"type": "array", "items": {"$ref": "#"}}}},
+    {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/X"}, {"type": "null"}]}},
+    {"type": "array", "prefixItems": [{"anyOf": [{"$ref": "#/$defs/X"}, {"type": "null"}]}]},
+    {"type": "array", "items": {"$ref": "#/$defs/X", "minItems": 1}},
+    {"anyOf": [{"$ref": "#/$defs/X", "minLength": 1}, {"type": "null"}]},
+    {"anyOf": [{"$ref": "#/$defs/X", "minLength": 1}, {"type": "integer"}]},
+    {"type": "object", "properties": {"x": {"$ref": "#/$defs/X", "additionalProperties": False}}},
+    {"type": "object", "properties": {"x": {"allOf": [{"$ref": "#/$defs/X"}, {"required": ["x"]}]}}},
+    {"type": "object", "properties": {"x": {"allOf": [
+        {"$ref": "#/$defs/X"}, {"properties": {"x": {"$ref": "#/$defs/X", "minProperties": 1}}},
+    ]}}},
+    {"type": ["object", "string"], "properties": {"x": {"$ref": "#/$defs/X", "minProperties": 1}}},
+    {"anyOf": [{"type": "integer"}, {"oneOf": [{"$ref": "#/$defs/X", "minLength": 1}, {"type": "null"}]}]},
+    {"anyOf": [{"type": "integer"}, {"oneOf": [{"oneOf": [{"$ref": "#/$defs/X"}]}]}]},
 ])
 def test_from_json_schema_cyclic_references_end(definition):
     P = param.Model.from_json_schema({
         "type": "object", "$defs": {"X": definition}, "properties": {"x": {"$ref": "#/$defs/X"}},
     })
     assert P().x is None
+
+
+def test_from_json_schema_extension_refers_to_what_it_extends():
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"User": USER},
+        "properties": {"admin": {"allOf": [
+            {"$ref": "#/$defs/User"}, {"properties": {"manager": {"$ref": "#/$defs/User"}}},
+        ]}},
+    })
+    assert P.param.admin.class_.param.manager.class_.__name__ == "User"
+
+
+def test_from_json_schema_type_list_behind_reference():
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"Val": {"type": ["integer", "string", "null"]}},
+        "properties": {"x": {"$ref": "#/$defs/Val", "description": "A value"}},
+    })
+    assert set(P.param.x.class_) == {int, str}
 
 
 def test_from_json_schema_required_nested_object_matches_pydantic():
@@ -1081,6 +1112,43 @@ def test_from_json_schema_boolean_schemas():
     assert type(P.param.either) is param.Integer
     assert type(P.param.combined) is param.Integer
     assert P.param.pair.length == 2
+
+
+def test_from_json_schema_property_that_resolves_to_false():
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"Never": False},
+        "allOf": [{"properties": {"b": {"type": "string"}}}],
+        "properties": {"a": {"$ref": "#/$defs/Never"}, "b": False, "c": {"type": "string"}},
+    })
+    assert set(P.param) == {"c", "name"}
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_from_json_schema_enum_of_arrays(required):
+    P = param.Model.from_json_schema({
+        "type": "object", "properties": {"pair": {"enum": [[1, 2], [3, 4]]}}, "required": ["pair"] * required,
+    })
+    assert P.param.pair.objects == [[1, 2], [3, 4]]
+    assert P(pair=[3, 4]).pair == [3, 4]
+
+
+@pytest.mark.parametrize("name", ["param", "construct", "missing_required", "from_pydantic", "from_json_schema"])
+def test_from_json_schema_rejects_names_of_model_attributes(name):
+    with pytest.raises(ValueError, match=f"Cannot convert field '{name}'"):
+        param.Model.from_json_schema({"type": "object", "properties": {name: {"type": "boolean"}}})
+
+
+@pytest.mark.parametrize("multiple,step", [(2, 2), (2.0, 2), (0.5, None)])
+def test_multiple_of_on_integer(multiple, step):
+    at = pytest.importorskip("annotated_types")
+
+    class P(param.Model):
+        n: t.Annotated[int, at.MultipleOf(multiple)] = 0
+
+    Q = param.Model.from_json_schema({
+        "type": "object", "properties": {"n": {"type": "integer", "multipleOf": multiple}},
+    })
+    assert P.param.n.step == Q.param.n.step == step
 
 
 def test_from_json_schema_property_that_is_no_identifier():

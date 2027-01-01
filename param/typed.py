@@ -19,6 +19,7 @@ from .parameterized import (
     String,
     Undefined,
     _InstancePrivate,
+    _raw_slot,
 )
 from .parameters import (
     Boolean,
@@ -146,6 +147,13 @@ def _collect_constraints(annotation: Any) -> dict[str, Any]:
     return constraints
 
 
+def _step(multiple_of: Any, integer: bool) -> Any:
+    """Return the step for a multiple, or None if an Integer cannot express it."""
+    if not integer:
+        return multiple_of
+    return int(multiple_of) if multiple_of == multiple_of // 1 else None
+
+
 def _apply_constraints(
     ptype: type[Parameter], kwargs: dict[str, Any], constraints: dict[str, Any]
 ) -> None:
@@ -156,7 +164,9 @@ def _apply_constraints(
             kwargs["bounds"] = (low, high)
             kwargs["inclusive_bounds"] = (low_inclusive, high_inclusive)
     if issubclass(ptype, Number) and "multiple_of" in constraints:
-        kwargs.setdefault("step", constraints["multiple_of"])
+        step = _step(constraints["multiple_of"], issubclass(ptype, Integer))
+        if step is not None:
+            kwargs.setdefault("step", step)
     if issubclass(ptype, List) and "bounds" not in kwargs:
         if "min_length" in constraints or "max_length" in constraints:
             kwargs["bounds"] = (constraints.get("min_length", 0), constraints.get("max_length"))
@@ -399,6 +409,10 @@ class ModelMetaclass(ParameterizedMetaclass):
             if is_required:
                 # A factory of the base class must not fill in a required field.
                 namespace[attr].default_factory = None
+                # Nor must its default, which may be of another type.
+                if _raw_slot(namespace[attr], "default") is Undefined:
+                    default = namespace[attr]._slot_defaults["default"]
+                    namespace[attr].default = default(namespace[attr]) if callable(default) else default
                 required.add(attr)
             else:
                 required.discard(attr)

@@ -22,7 +22,7 @@ from urllib.parse import unquote
 from ._jsonschema import _tighter_bound
 from .parameterized import Undefined
 from .parameters import ListSelector, NumericTuple, Range, String
-from .typed import Field, Model, ModelMetaclass, _annotation_parameter_factory
+from .typed import Field, Model, ModelMetaclass, _annotation_parameter_factory, _step
 
 if t.TYPE_CHECKING:
     from pydantic import BaseModel
@@ -40,11 +40,16 @@ def _accept_int(annotation: Any) -> Any:
     return _subscript(t.Union, (int, *args)) if float in args else annotation
 
 
+# The public attributes of Model, which a field would replace.
+_RESERVED_NAMES = frozenset(n for n in dir(Model) if not n.startswith("_") and n != "name")
+
+
 def _check_field_name(name: str, source: str) -> None:
-    if name.startswith("_") or name == "param":
+    if name.startswith("_") or name in _RESERVED_NAMES:
+        reserved = ", ".join(map(repr, sorted(_RESERVED_NAMES)))
         raise ValueError(
             f"Cannot convert field {name!r} of {source}: Model fields may not "
-            "start with an underscore or be named 'param'."
+            f"start with an underscore or be named {reserved}."
         )
 
 
@@ -298,7 +303,7 @@ def _is_date_union(options: list[dict[str, Any]]) -> bool:
 # the converter's own markers.
 _ANNOTATION_KEYS = frozenset({
     "title", "description", "default", "examples", "example", "deprecated", "readOnly",
-    "writeOnly", "nullable", "$comment", "$name", "$pointer", "$defs", "definitions", "$schema", "$id",
+    "writeOnly", "nullable", "$comment", "$name", "$pointer", "$refs", "$defs", "definitions", "$schema", "$id",
 })
 
 # Longer fixed-length arrays become lists, as a tuple needs a placeholder of its length.
@@ -313,7 +318,7 @@ class _SchemaConverter:
         self.module = module
         self.converted: dict[str, type[Model]] = {}
         self.in_progress: set[str] = set()
-        self.expanding: set[str] = set()
+        self.expanding: set[Any] = set()
 
     def resolve(self, node: Any, seen: frozenset[str] = frozenset()) -> dict[str, Any]:
         """
@@ -321,7 +326,8 @@ class _SchemaConverter:
 
         ``$pointer`` is kept when the result is the referenced schema itself,
         apart from annotations, so that it can share one Model class.
-        ``$name`` is the last part of the reference, used to name the class.
+        ``$name`` is the last part of the reference, used to name the class,
+        and ``$refs`` holds all references that were followed, to detect cycles.
         """
         if isinstance(node, bool):
             # `true` accepts anything, `false` nothing.
@@ -335,6 +341,7 @@ class _SchemaConverter:
             target = self.resolve(self.lookup(ref), seen | {ref})
             target.setdefault("$name", ref.rsplit("/", 1)[-1])
             target.setdefault("$pointer", ref)
+            target["$refs"] = target.get("$refs", frozenset()) | {ref}
             parts.append(target)
         parts += [self.resolve(sub, seen) for sub in node.pop("allOf", None) or ()]
         return self.merge([*parts, node]) if parts else node
@@ -351,7 +358,10 @@ class _SchemaConverter:
             for key, prop in part.get("properties", {}).items():
                 props[key] = {"allOf": [props[key], prop]} if key in props and props[key] != prop else prop
             required = [*merged.get("required", []), *part.get("required", [])]
+            refs = merged.get("$refs", frozenset()) | part.get("$refs", frozenset())
             merged.update(part)
+            if refs:
+                merged["$refs"] = refs
             if props:
                 merged["properties"] = props
             if required:
@@ -382,7 +392,7 @@ class _SchemaConverter:
             annotations: dict[str, Any] = {}
             fields: dict[str, Any] = {}
             for pname, prop in schema.get("properties", {}).items():
-                if prop is False:
+                if "$never" in self.resolve(prop):
                     # The property must not be present.
                     continue
                 _check_field_name(pname, f"schema {name!r}")
@@ -394,63 +404,82 @@ class _SchemaConverter:
             self.converted[key] = cls
         return cls
 
-    def reduce(self, prop: dict[str, Any], pname: str) -> tuple[dict[str, Any], bool]:
-        """
-        Reduce ``anyOf``, ``oneOf`` and type lists to a single schema.
+    @contextlib.contextmanager
+    def expand(self, prop: Mapping[str, Any]) -> Generator[bool, None, None]:
+        """Mark the references of a schema as being expanded, yielding False if they already are."""
+        # Extending a reference is not the same as the reference itself.
+        key = prop.get("$pointer") or prop.get("$refs")
+        if not key:
+            yield True
+        elif key in self.expanding:
+            yield False
+        else:
+            self.expanding.add(key)
+            try:
+                yield True
+            finally:
+                self.expanding.discard(key)
 
-        Returns the schema, which holds an ``$annotation`` if it has to stay a
-        union, and whether it accepts null.
+    def convert(
+        self, prop: dict[str, Any], pname: str, kwargs: dict[str, Any]
+    ) -> tuple[dict[str, Any], Any, bool]:
         """
+        Return a resolved schema without unions, its type and whether it accepts null.
+
+        Parameter arguments are added to ``kwargs``. Every reference is marked
+        while it is expanded and a cyclic one stays unvalidated. All other
+        steps lead into a smaller part of the schema, so the conversion ends.
+        """
+        with self.expand(prop) as is_new:
+            return self.reduce(prop, pname, kwargs) if is_new else (prop, Any, False)
+
+    def reduce(
+        self, prop: dict[str, Any], pname: str, kwargs: dict[str, Any]
+    ) -> tuple[dict[str, Any], Any, bool]:
+        """Reduce ``anyOf``, ``oneOf`` and type lists for ``convert``."""
         nullable = prop.get("nullable") is True
-        seen = {prop.get("$pointer")}
-        while key := next((k for k in ("anyOf", "oneOf") if k in prop), None):
-            options = [o for o in map(self.resolve, prop[key]) if "$never" not in o]
-            non_null = [o for o in options if o.get("type") != "null"]
-            nullable = nullable or len(non_null) < len(options)
-            # The reference led to the union, not to what remains of it.
-            outer = {k: v for k, v in prop.items() if k not in (key, "$pointer")}
-            if non_null and all("const" in o for o in non_null):
-                outer["enum"] = [o["const"] for o in non_null]
-                titles = [o.get("title") for o in non_null]
-                if all(titles):
-                    outer["enumNames"] = titles
-                prop = outer
-            elif len(non_null) == 1:
-                option = non_null[0]
-                pointer = option.get("$pointer")
-                if pointer is not None and pointer in seen:
-                    return {k: v for k, v in outer.items() if k in _ANNOTATION_KEYS}, nullable
-                seen.add(pointer)
+        key = next((k for k in ("anyOf", "oneOf") if k in prop), None)
+        if key is None:
+            type_ = prop.get("type")
+            if isinstance(type_, list):
+                nullable = nullable or "null" in type_
+                non_null_types = [ty for ty in type_ if ty != "null"]
+                prop = {**prop, "type": non_null_types[0] if len(non_null_types) == 1 else non_null_types or None}
+            return prop, self.plain_annotation(prop, pname, kwargs), nullable
+
+        options = [o for o in map(self.resolve, prop[key]) if "$never" not in o]
+        non_null = [o for o in options if o.get("type") != "null"]
+        nullable = nullable or len(non_null) < len(options)
+        # The reference led to the union, not to what remains of it.
+        outer = {k: v for k, v in prop.items() if k not in (key, "$pointer")}
+        if non_null and all("const" in o for o in non_null):
+            outer["enum"] = [o["const"] for o in non_null]
+            titles = [o.get("title") for o in non_null]
+            if all(titles):
+                outer["enumNames"] = titles
+        elif len(non_null) == 1:
+            option = non_null[0]
+            with self.expand(option) as is_new:
+                if not is_new:
+                    return {k: v for k, v in outer.items() if k in _ANNOTATION_KEYS}, Any, nullable
                 if "$name" in option:
                     outer.pop("$name", None)
-                prop = self.merge([option, outer])
-                nullable = nullable or prop.get("nullable") is True
-            elif _is_date_union(non_null):
-                prop = {**outer, "type": "string", "format": "date-time"}
-            elif "enum" in outer:
-                # param's own schema export lists the value types next to `enum`.
-                prop = outer
-            else:
-                # Branch constraints such as `pattern` don't apply to the union as a whole.
-                types_ = [self.annotation(o, pname, {}) for o in non_null]
-                prop = {**outer, "$annotation": _accept_int(_subscript(t.Union, tuple(types_))) if types_ else Any}
-                break
-
-        type_ = prop.get("type")
-        if isinstance(type_, list):
-            nullable = nullable or "null" in type_
-            non_null_types = [ty for ty in type_ if ty != "null"]
-            prop = {**prop, "type": non_null_types[0] if len(non_null_types) == 1 else non_null_types or None}
-        return prop, nullable
+                prop, annotation, inner_nullable = self.reduce(self.merge([option, outer]), pname, kwargs)
+                return prop, annotation, nullable or inner_nullable
+        elif _is_date_union(non_null):
+            outer.update(type="string", format="date-time")
+        elif "enum" not in outer:
+            # Branch constraints such as `pattern` don't apply to the union as a whole.
+            types_ = [self.annotation(o, pname, {}) for o in non_null]
+            return outer, _accept_int(_subscript(t.Union, tuple(types_))) if types_ else Any, nullable
+        # param's own schema export lists the value types next to `enum`.
+        prop, annotation, inner_nullable = self.reduce(outer, pname, kwargs)
+        return prop, annotation, nullable or inner_nullable
 
     def property(self, prop: Any, pname: str, required: bool) -> tuple[Any, Any]:
         original = {} if prop is True else prop
         kwargs: dict[str, Any] = {"metadata": {"json_schema": dict(original)}}
-        resolved = self.resolve(prop)
-        prop, nullable = self.reduce(resolved, pname)
-        pointer = resolved.get("$pointer")
-        with self.expand(pointer if "properties" not in prop else None):
-            annotation = self.reduced_annotation(prop, pname, kwargs)
+        prop, annotation, nullable = self.convert(self.resolve(prop), pname, kwargs)
 
         if prop.get("description"):
             kwargs["doc"] = prop["description"]
@@ -476,31 +505,13 @@ class _SchemaConverter:
             raise ValueError(f"The default of property {pname!r} must have {kwargs['length']} items.")
         return annotation, Field(**kwargs)
 
-    @contextlib.contextmanager
-    def expand(self, pointer: str | None) -> Generator[None, None, None]:
-        """Mark a reference as being expanded, so that a cycle through it ends."""
-        if pointer is None or pointer in self.expanding:
-            yield
-            return
-        self.expanding.add(pointer)
-        try:
-            yield
-        finally:
-            self.expanding.discard(pointer)
-
     def annotation(self, prop: dict[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
         """Return the type of a resolved schema, adding Parameter arguments to ``kwargs``."""
-        pointer = prop.get("$pointer")
-        if pointer in self.expanding:
-            return Any
-        with self.expand(pointer):
-            prop, nullable = self.reduce(prop, pname)
-            annotation = self.reduced_annotation(prop, pname, kwargs)
+        _, annotation, nullable = self.convert(prop, pname, kwargs)
         return _subscript(t.Optional, annotation) if nullable and annotation is not Any else annotation
 
-    def reduced_annotation(self, prop: Mapping[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
-        if "$annotation" in prop:
-            return prop["$annotation"]
+    def plain_annotation(self, prop: Mapping[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
+        """Return the type of a schema without unions."""
         if "$recursive" in prop:
             return Any
         if "const" in prop and "enum" not in prop:
@@ -514,7 +525,7 @@ class _SchemaConverter:
 
         type_ = prop.get("type")
         if isinstance(type_, list):
-            types_ = [self.annotation({**prop, "type": ty}, pname, {}) for ty in type_]
+            types_ = [self.plain_annotation({**prop, "type": ty}, pname, {}) for ty in type_]
             return _accept_int(_subscript(t.Union, tuple(types_)))
 
         if type_ == "string":
@@ -530,7 +541,9 @@ class _SchemaConverter:
         if type_ in ("integer", "number"):
             kwargs.update(_limits(prop, ("Minimum", "Maximum")))
             if "multipleOf" in prop:
-                kwargs["step"] = prop["multipleOf"]
+                step = _step(prop["multipleOf"], type_ == "integer")
+                if step is not None:
+                    kwargs["step"] = step
             return _JSON_TYPES[type_]
 
         if type_ == "boolean":

@@ -195,7 +195,7 @@ class _PydanticConverter:
                 kwargs["default_factory"] = lambda d=default: copy.deepcopy(d)
             else:
                 kwargs["default"] = default
-        elif info.default_factory is not None and not getattr(info, "default_factory_takes_data", False):
+        elif info.default_factory is not None and not getattr(info, "default_factory_takes_validated_data", False):
             factory = info.default_factory
             kwargs["default_factory"] = lambda: self.value(factory())
         return Field(**kwargs)

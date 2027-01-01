@@ -316,6 +316,19 @@ def test_from_pydantic_float_accepts_int():
         p.weights = ["a"]
 
 
+def test_from_pydantic_default_factory_with_validated_data():
+    pydantic = pytest.importorskip("pydantic", minversion="2.10")
+
+    class Order(pydantic.BaseModel):
+        name: str = "a"
+        label: str = pydantic.Field(default_factory=lambda data: data["name"].upper())
+
+    P = param.Model.from_pydantic(Order)
+    with pytest.raises(TypeError, match="label"):
+        P()
+    assert param.Model.from_pydantic(Order(name="b")).label == "B"
+
+
 @pytest.fixture
 def hierarchy():
     pydantic = pytest.importorskip("pydantic")

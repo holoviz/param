@@ -484,6 +484,42 @@ class Model(Parameterized, metaclass=ModelMetaclass):
         return model_from_pydantic(cls, model, name)
 
     @classmethod
+    def from_traitlets(
+        cls, source: Any, *, name: str | None = None,
+        include: t.Iterable[str] | None = None, exclude: t.Iterable[str] | None = None,
+    ) -> Any:
+        """
+        Create a Model subclass or a linked instance from traitlets.
+
+        Given a HasTraits instance, the mirror starts with its current
+        values. Assignments on either side update the other until you call
+        ``mirror.unlink()``. The mirror does not keep the source alive.
+
+        By default, only public traits tagged ``sync=True`` are converted.
+        If no trait has that tag, all public traits are included. Names that
+        collide with Model attributes get a trailing underscore. Each
+        Parameter stores the original name in ``metadata["trait"]``.
+
+        Parameters
+        ----------
+        source : type[traitlets.HasTraits] | traitlets.HasTraits
+            The class to convert or the instance to mirror.
+        name : str, optional
+            Name of the generated class. Defaults to the source class name.
+        include : iterable of str, optional
+            Trait names to use instead of the default selection.
+        exclude : iterable of str, optional
+            Trait names to omit from the selection.
+
+        Returns
+        -------
+        type[Model] | Model
+            The generated subclass of ``cls``, or a linked instance of it.
+        """
+        from ._traitlets_source import model_from_traitlets
+        return model_from_traitlets(cls, source, name, include, exclude)
+
+    @classmethod
     def from_json_schema(
         cls, schema: Mapping[str, Any], *, name: str | None = None
     ) -> type[Model]:

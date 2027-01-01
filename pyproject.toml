@@ -75,6 +75,8 @@ tests-full = [
     "narwhals",
     "polars",
     "pydantic",
+    "traitlets",
+    "ipywidgets",
     "ipython",
     "jsonschema",
     "gmpy2",

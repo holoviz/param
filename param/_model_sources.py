@@ -7,6 +7,7 @@ machinery as a hand-written ``Model``.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import keyword
@@ -14,9 +15,11 @@ import re
 import types
 import typing as t
 
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from typing import Any
+from urllib.parse import unquote
 
+from ._jsonschema import _tighter_bound
 from .parameterized import Undefined
 from .parameters import ListSelector, NumericTuple, Range, String
 from .typed import Field, Model, ModelMetaclass, _annotation_parameter_factory
@@ -59,6 +62,8 @@ def _create_model(
         "__qualname__": name,
         **fields,
     }
+    if "name" in fields:
+        namespace["_model_name_is_field"] = True
     if doc:
         namespace["__doc__"] = doc
     return t.cast("type[Model]", ModelMetaclass(name, bases, namespace))
@@ -246,13 +251,37 @@ def _parse_date(value: Any, kind: Any) -> Any:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _limit(prop: Mapping[str, Any], limit: str, exclusive_limit: str) -> tuple[Any, bool]:
-    """Return a numeric limit and whether it is inclusive."""
-    value, exclusive = prop.get(limit), prop.get(exclusive_limit)
-    if exclusive is None or isinstance(exclusive, bool):
-        # OpenAPI 3.0 uses a boolean that modifies minimum/maximum.
-        return value, not exclusive
-    return (exclusive if value is None else value), False
+def _limits(prop: Mapping[str, Any], suffixes: tuple[str, str], prefix: str = "", kind: Any = None) -> dict[str, Any]:
+    """Return the bounds arguments for ``minimum``, ``exclusiveMaximum`` etc."""
+    bounds, inclusive = [], []
+    for suffix, pick in zip(suffixes, (max, min)):
+        limit = f"{prefix}{suffix}" if prefix else suffix.lower()
+        value = prop.get(limit)
+        exclusive = prop.get(f"{prefix}Exclusive{suffix}" if prefix else f"exclusive{suffix}")
+        if kind is not None:
+            value, exclusive = _parse_date(value, kind), _parse_date(exclusive, kind)
+        if isinstance(exclusive, bool):
+            # OpenAPI 3.0 uses a boolean that modifies minimum/maximum.
+            bound = value, not exclusive
+        else:
+            bound = _tighter_bound(value, exclusive, pick)
+        bounds.append(bound[0])
+        inclusive.append(bound[1])
+    if bounds == [None, None]:
+        return {}
+    return {"bounds": tuple(bounds), "inclusive_bounds": tuple(inclusive)}
+
+
+def _count(prop: Mapping[str, Any], key: str) -> int | None:
+    """Return ``minItems`` or ``maxItems``, ignoring values that are not a whole number."""
+    value = prop.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value // 1:
+        return None
+    return int(value)
+
+
+def _is_plain_type(obj: Any) -> bool:
+    return isinstance(obj, type) and t.get_origin(obj) is None and obj not in (Any, object)
 
 
 def _is_date_union(options: list[dict[str, Any]]) -> bool:
@@ -265,89 +294,121 @@ def _is_date_union(options: list[dict[str, Any]]) -> bool:
     )
 
 
+# Keywords that describe a schema without changing which values are valid, and
+# the converter's own markers.
+_ANNOTATION_KEYS = frozenset({
+    "title", "description", "default", "examples", "example", "deprecated", "readOnly",
+    "writeOnly", "nullable", "$comment", "$name", "$pointer", "$defs", "definitions", "$schema", "$id",
+})
+
+# Longer fixed-length arrays become lists, as a tuple needs a placeholder of its length.
+_MAX_TUPLE_LENGTH = 1000
+
+
 class _SchemaConverter:
 
     def __init__(self, base: type[Model], root: Mapping[str, Any], module: str):
         self.base = base
         self.root = root
         self.module = module
-        self.defs: Mapping[str, Any] = root.get("$defs") or root.get("definitions") or {}
         self.converted: dict[str, type[Model]] = {}
         self.in_progress: set[str] = set()
+        self.expanding: set[str] = set()
 
-    def resolve(self, node: Mapping[str, Any], seen: frozenset[str] = frozenset()) -> dict[str, Any]:
+    def resolve(self, node: Any, seen: frozenset[str] = frozenset()) -> dict[str, Any]:
+        """
+        Replace ``$ref`` and ``allOf`` by the keywords they stand for.
+
+        ``$pointer`` is kept when the result is the referenced schema itself,
+        apart from annotations, so that it can share one Model class.
+        ``$name`` is the last part of the reference, used to name the class.
+        """
+        if isinstance(node, bool):
+            # `true` accepts anything, `false` nothing.
+            return {} if node else {"$never": True}
         node = dict(node)
         ref = node.pop("$ref", None)
+        parts = []
         if ref is not None:
             if ref in seen:
                 return {**node, "$recursive": ref}
-            target = self.lookup(ref)
-            node = {**self.resolve(target, seen | {ref}), **node}
-            node.setdefault("$name", ref.rsplit("/", 1)[-1])
-        all_of = node.pop("allOf", None)
-        if all_of:
-            merged: dict[str, Any] = {}
-            for sub in all_of:
-                sub = self.resolve(sub, seen)
-                props = {**merged.get("properties", {}), **sub.get("properties", {})}
-                required = [*merged.get("required", []), *sub.get("required", [])]
-                merged.update(sub)
-                if props:
-                    merged["properties"] = props
-                if required:
-                    merged["required"] = required
-            node = {**merged, **node}
-        return node
+            target = self.resolve(self.lookup(ref), seen | {ref})
+            target.setdefault("$name", ref.rsplit("/", 1)[-1])
+            target.setdefault("$pointer", ref)
+            parts.append(target)
+        parts += [self.resolve(sub, seen) for sub in node.pop("allOf", None) or ()]
+        return self.merge([*parts, node]) if parts else node
 
-    def lookup(self, ref: str) -> Mapping[str, Any]:
+    def merge(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Combine schemas that all apply, where later ones override annotations."""
+        extended = sum(not part.keys() <= _ANNOTATION_KEYS for part in parts) > 1
+        merged: dict[str, Any] = {}
+        for part in parts:
+            if extended and "$pointer" in part:
+                # The title and description belong to the referenced schema.
+                part = {k: v for k, v in part.items() if k not in ("$name", "$pointer", "title", "description")}
+            props = dict(merged.get("properties", {}))
+            for key, prop in part.get("properties", {}).items():
+                props[key] = {"allOf": [props[key], prop]} if key in props and props[key] != prop else prop
+            required = [*merged.get("required", []), *part.get("required", [])]
+            merged.update(part)
+            if props:
+                merged["properties"] = props
+            if required:
+                merged["required"] = required
+        return merged
+
+    def lookup(self, ref: str) -> Any:
         if ref == "#":
             return self.root
         if not ref.startswith("#/"):
             raise ValueError(f"Only local schema references are supported, got {ref!r}.")
         node: Any = self.root
-        for part in ref[2:].split("/"):
-            node = node[part.replace("~1", "/").replace("~0", "~")]
+        for part in unquote(ref[2:]).split("/"):
+            node = node[int(part) if isinstance(node, list) else part.replace("~1", "/").replace("~0", "~")]
         return node
 
     def model(self, schema: Mapping[str, Any], name: str) -> type[Model] | None:
-        """Convert an object schema, or return None if it is already being converted."""
-        key = schema.get("$name")
-        if key and key in self.converted:
+        """Convert a resolved object schema, or return None if it is already being converted."""
+        key = schema.get("$pointer")
+        if key in self.converted:
             return self.converted[key]
-        if key and key in self.in_progress:
+        if key in self.in_progress:
             return None
         if key:
             self.in_progress.add(key)
         try:
-            schema = self.resolve(schema)
             required = set(schema.get("required", []))
             annotations: dict[str, Any] = {}
             fields: dict[str, Any] = {}
             for pname, prop in schema.get("properties", {}).items():
+                if prop is False:
+                    # The property must not be present.
+                    continue
                 _check_field_name(pname, f"schema {name!r}")
                 annotations[pname], fields[pname] = self.property(prop, pname, pname in required)
             cls = _create_model((self.base,), name, annotations, fields, schema.get("description"), self.module)
         finally:
-            if key:
-                self.in_progress.discard(key)
+            self.in_progress.discard(key)
         if key:
             self.converted[key] = cls
         return cls
 
-    def property(self, prop: Mapping[str, Any], pname: str, required: bool) -> tuple[Any, Any]:
-        # `true` is the schema that accepts anything.
-        original = prop = {} if prop is True else prop
-        prop = self.resolve(prop)
-        nullable = prop.get("nullable") is True
-        kwargs: dict[str, Any] = {"metadata": {"json_schema": dict(original)}}
+    def reduce(self, prop: dict[str, Any], pname: str) -> tuple[dict[str, Any], bool]:
+        """
+        Reduce ``anyOf``, ``oneOf`` and type lists to a single schema.
 
-        for key in ("anyOf", "oneOf"):
-            if key not in prop:
-                continue
-            options = [self.resolve(o) for o in prop[key]]
+        Returns the schema, which holds an ``$annotation`` if it has to stay a
+        union, and whether it accepts null.
+        """
+        nullable = prop.get("nullable") is True
+        seen = {prop.get("$pointer")}
+        while key := next((k for k in ("anyOf", "oneOf") if k in prop), None):
+            options = [o for o in map(self.resolve, prop[key]) if "$never" not in o]
             non_null = [o for o in options if o.get("type") != "null"]
             nullable = nullable or len(non_null) < len(options)
-            outer = {k: v for k, v in prop.items() if k != key}
+            # The reference led to the union, not to what remains of it.
+            outer = {k: v for k, v in prop.items() if k not in (key, "$pointer")}
             if non_null and all("const" in o for o in non_null):
                 outer["enum"] = [o["const"] for o in non_null]
                 titles = [o.get("title") for o in non_null]
@@ -355,7 +416,15 @@ class _SchemaConverter:
                     outer["enumNames"] = titles
                 prop = outer
             elif len(non_null) == 1:
-                prop = {**non_null[0], **outer}
+                option = non_null[0]
+                pointer = option.get("$pointer")
+                if pointer is not None and pointer in seen:
+                    return {k: v for k, v in outer.items() if k in _ANNOTATION_KEYS}, nullable
+                seen.add(pointer)
+                if "$name" in option:
+                    outer.pop("$name", None)
+                prop = self.merge([option, outer])
+                nullable = nullable or prop.get("nullable") is True
             elif _is_date_union(non_null):
                 prop = {**outer, "type": "string", "format": "date-time"}
             elif "enum" in outer:
@@ -365,14 +434,23 @@ class _SchemaConverter:
                 # Branch constraints such as `pattern` don't apply to the union as a whole.
                 types_ = [self.annotation(o, pname, {}) for o in non_null]
                 prop = {**outer, "$annotation": _accept_int(_subscript(t.Union, tuple(types_))) if types_ else Any}
+                break
 
         type_ = prop.get("type")
         if isinstance(type_, list):
             nullable = nullable or "null" in type_
             non_null_types = [ty for ty in type_ if ty != "null"]
             prop = {**prop, "type": non_null_types[0] if len(non_null_types) == 1 else non_null_types or None}
+        return prop, nullable
 
-        annotation = prop["$annotation"] if "$annotation" in prop else self.annotation(prop, pname, kwargs)
+    def property(self, prop: Any, pname: str, required: bool) -> tuple[Any, Any]:
+        original = {} if prop is True else prop
+        kwargs: dict[str, Any] = {"metadata": {"json_schema": dict(original)}}
+        resolved = self.resolve(prop)
+        prop, nullable = self.reduce(resolved, pname)
+        pointer = resolved.get("$pointer")
+        with self.expand(pointer if "properties" not in prop else None):
+            annotation = self.reduced_annotation(prop, pname, kwargs)
 
         if prop.get("description"):
             kwargs["doc"] = prop["description"]
@@ -386,8 +464,6 @@ class _SchemaConverter:
         elif not required:
             nullable = True
             kwargs["default"] = None
-        elif isinstance(annotation, type) and issubclass(annotation, Model) and not annotation._model_required:
-            kwargs["default_factory"] = annotation
 
         if nullable:
             annotation = _subscript(t.Optional, annotation) if annotation is not Any else Any
@@ -395,9 +471,36 @@ class _SchemaConverter:
             ptype, _ = _annotation_parameter_factory(annotation)
             if not (isinstance(ptype, type) and issubclass(ptype, String)):
                 del kwargs["regex"]
+        default = kwargs.get("default")
+        if "length" in kwargs and isinstance(default, (list, tuple)) and len(default) != kwargs["length"]:
+            raise ValueError(f"The default of property {pname!r} must have {kwargs['length']} items.")
         return annotation, Field(**kwargs)
 
-    def annotation(self, prop: Mapping[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
+    @contextlib.contextmanager
+    def expand(self, pointer: str | None) -> Generator[None, None, None]:
+        """Mark a reference as being expanded, so that a cycle through it ends."""
+        if pointer is None or pointer in self.expanding:
+            yield
+            return
+        self.expanding.add(pointer)
+        try:
+            yield
+        finally:
+            self.expanding.discard(pointer)
+
+    def annotation(self, prop: dict[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
+        """Return the type of a resolved schema, adding Parameter arguments to ``kwargs``."""
+        pointer = prop.get("$pointer")
+        if pointer in self.expanding:
+            return Any
+        with self.expand(pointer):
+            prop, nullable = self.reduce(prop, pname)
+            annotation = self.reduced_annotation(prop, pname, kwargs)
+        return _subscript(t.Optional, annotation) if nullable and annotation is not Any else annotation
+
+    def reduced_annotation(self, prop: Mapping[str, Any], pname: str, kwargs: dict[str, Any]) -> Any:
+        if "$annotation" in prop:
+            return prop["$annotation"]
         if "$recursive" in prop:
             return Any
         if "const" in prop and "enum" not in prop:
@@ -418,24 +521,14 @@ class _SchemaConverter:
             fmt = prop.get("format")
             if isinstance(fmt, str) and fmt in _DATE_FORMATS:
                 kind = _DATE_FORMATS[fmt]
-                low = prop.get("formatMinimum", prop.get("formatExclusiveMinimum"))
-                high = prop.get("formatMaximum", prop.get("formatExclusiveMaximum"))
-                if low is not None or high is not None:
-                    kwargs["bounds"] = (_parse_date(low, kind), _parse_date(high, kind))
-                    kwargs["inclusive_bounds"] = (
-                        "formatExclusiveMinimum" not in prop, "formatExclusiveMaximum" not in prop,
-                    )
+                kwargs.update(_limits(prop, ("Minimum", "Maximum"), "format", kind))
                 return kind
             if "pattern" in prop:
                 kwargs["regex"] = prop["pattern"]
             return str
 
         if type_ in ("integer", "number"):
-            low, low_inclusive = _limit(prop, "minimum", "exclusiveMinimum")
-            high, high_inclusive = _limit(prop, "maximum", "exclusiveMaximum")
-            if low is not None or high is not None:
-                kwargs["bounds"] = (low, high)
-                kwargs["inclusive_bounds"] = (low_inclusive, high_inclusive)
+            kwargs.update(_limits(prop, ("Minimum", "Maximum")))
             if "multipleOf" in prop:
                 kwargs["step"] = prop["multipleOf"]
             return _JSON_TYPES[type_]
@@ -448,6 +541,9 @@ class _SchemaConverter:
 
         if type_ == "object" or "properties" in prop:
             if "properties" in prop:
+                if prop.get("$pointer"):
+                    # The title and description of the property don't belong to the shared class.
+                    prop = self.resolve({"$ref": prop["$pointer"]})
                 # A recursive reference to a model still being converted stays unvalidated.
                 nested = self.model(prop, _class_name(str(prop.get("title") or prop.get("$name") or pname)))
                 return Any if nested is None else nested
@@ -466,7 +562,10 @@ class _SchemaConverter:
             return _subscript(tuple, item_types) if item_types else tuple
 
         additional = prop.get("additionalItems")
-        length = prop.get("minItems") if prop.get("minItems") == prop.get("maxItems") else None
+        min_items, max_items = _count(prop, "minItems"), _count(prop, "maxItems")
+        length = min_items if min_items == max_items else None
+        if length is not None and length > _MAX_TUPLE_LENGTH:
+            length = None
         items = prop.get("items")
         if isinstance(items, Mapping) and length is not None:
             items = self.resolve(items)
@@ -477,16 +576,19 @@ class _SchemaConverter:
                 additional = items
         if isinstance(additional, Mapping) and additional.get("type") in ("number", "integer"):
             bounds_kwargs: dict[str, Any] = {}
-            self.annotation(additional, pname, bounds_kwargs)
+            self.annotation(dict(additional), pname, bounds_kwargs)
             if length == 2 and "bounds" in bounds_kwargs:
                 kwargs.update(parameter=Range, **bounds_kwargs)
+                return tuple
+            if length is None and not prop.get("default"):
                 return tuple
             kwargs["parameter"] = NumericTuple
             if length is not None:
                 kwargs["length"] = length
             return tuple
         if length is not None and "items" not in prop:
-            return _subscript(tuple, (Any,) * length) if length else tuple
+            kwargs["length"] = length
+            return tuple
 
         items = prop.get("items")
         if isinstance(items, Mapping):
@@ -497,15 +599,20 @@ class _SchemaConverter:
             item_type = self.annotation(items, f"{pname}_item", {})
         else:
             item_type = None
-        if "minItems" in prop or "maxItems" in prop:
-            kwargs["bounds"] = (prop.get("minItems", 0), prop.get("maxItems"))
-        return _subscript(list, _accept_int(item_type)) if isinstance(item_type, type) else list
+        if min_items is not None or max_items is not None:
+            kwargs["bounds"] = (min_items or 0, max_items)
+        # Param checks items with isinstance, which needs plain types.
+        is_union = t.get_origin(item_type) in (t.Union, types.UnionType)
+        members = t.get_args(item_type) if is_union else (item_type,)
+        return _subscript(list, _accept_int(item_type)) if all(map(_is_plain_type, members)) else list
 
     def default(self, value: Any, annotation: Any) -> Any:
         inner = annotation
         if t.get_origin(inner) in (t.Union, types.UnionType):
             non_none = [a for a in t.get_args(inner) if a is not type(None)]
-            inner = non_none[0] if len(non_none) == 1 else inner
+            if len(non_none) > 1:
+                return self.union_default(value, non_none)
+            inner = non_none[0]
         if inner in (dt.date, dt.datetime):
             return _parse_date(value, inner)
         origin, args = t.get_origin(inner), t.get_args(inner)
@@ -518,15 +625,30 @@ class _SchemaConverter:
             return inner(**{k: self.default(v, annotations.get(k)) for k, v in value.items()})
         return value
 
+    def union_default(self, value: Any, options: list[Any]) -> Any:
+        """Convert a default to the first option it is valid for."""
+        if type(value) in options:
+            return value
+        for option in options:
+            kind = t.get_origin(option) or option
+            try:
+                converted = self.default(value, option)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(kind, type) and kind is not Any and isinstance(converted, kind):
+                return converted
+        return value
+
 
 def model_from_json_schema(
     base: type[Model], schema: Mapping[str, Any], name: str | None = None, module: str | None = None
 ) -> type[Model]:
     if not isinstance(schema, Mapping):
         raise TypeError(f"Expected a JSON schema mapping, got {type(schema).__name__}.")
-    resolved = _SchemaConverter(base, schema, module or __name__).resolve(schema)
+    converter = _SchemaConverter(base, schema, module or __name__)
+    resolved = converter.resolve(schema)
     if resolved.get("type", "object") != "object":
         raise ValueError("Model.from_json_schema expects a schema of type 'object'.")
-    converter = _SchemaConverter(base, schema, module or __name__)
+    resolved.setdefault("$pointer", "#")
     name = name or _class_name(resolved.get("title") or resolved.get("$name") or "Model")
     return t.cast("type[Model]", converter.model(resolved, name))

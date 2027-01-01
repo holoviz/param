@@ -1,5 +1,7 @@
 """Tests for creating Models from annotated constraints, pydantic models and JSON schemas."""
 import datetime as dt
+import inspect
+import re
 import enum
 import typing as t
 
@@ -556,8 +558,10 @@ def test_from_json_schema_refs_and_nested_objects():
     assert P.param.work.class_ is Address
     assert P.param.work.doc == "Office"
     assert P.param.inline.class_.__name__ == "Inline"
-    assert P().home.city == "Berlin"
-    assert P().work is None
+    with pytest.raises(TypeError, match="'home'"):
+        P()
+    assert P(home=Address()).home.city == "Berlin"
+    assert P(home=Address()).work is None
 
 
 def test_from_json_schema_recursive_ref_does_not_loop():
@@ -763,3 +767,387 @@ def test_from_json_schema_root_ref():
     })
     assert P.__name__ == "Node"
     assert P(child=P()).child.child is None
+
+
+# A field called `name`
+
+def _named(prop, required=True, title="User"):
+    return param.Model.from_json_schema({
+        "title": title, "type": "object", "properties": {"name": prop},
+        "required": ["name"] if required else [],
+    })
+
+
+def _named_pydantic():
+    pydantic = pytest.importorskip("pydantic")
+
+    class User(pydantic.BaseModel):
+        name: str
+
+    return param.Model.from_pydantic(User)
+
+
+@pytest.mark.parametrize("create", [_named_pydantic, lambda: _named({"type": "string"})], ids=["pydantic", "schema"])
+def test_name_is_an_ordinary_field(create):
+    User = create()
+    assert User.__name__ == "User"
+    assert not User.param.name.constant
+    assert User.param.name.doc is None
+    with pytest.raises(TypeError, match="'name'"):
+        User()
+
+    draft = User.construct()
+    assert draft.name == ""
+    assert draft.missing_required() == ["name"]
+    draft.name = "alice"
+    assert draft.missing_required() == []
+
+    user = User(name="bob")
+    events = []
+    user.param.watch(events.append, "name")
+    user.name = "carol"
+    assert [e.new for e in events] == ["carol"]
+    with pytest.raises(ValueError):
+        user.name = None
+
+
+def test_name_field_is_not_generated():
+    User = _named({"type": "string"}, required=False)
+    assert User.name is None
+    assert User().name is None
+    assert User().param.values(onlychanged=True) == {}
+
+
+def test_name_field_default_equal_to_class_name():
+    User = _named({"type": "string", "default": "User"}, required=False)
+    assert User().name == "User"
+
+
+@pytest.mark.parametrize("prop,good,bad", [
+    ({"type": "string", "pattern": "^[a-z]+$"}, "a", "A"),
+    ({"type": "integer", "minimum": 1}, 2, 0),
+    ({"type": "boolean"}, True, "x"),
+    ({"enum": ["a", "b"]}, "b", "c"),
+    ({"type": "array", "items": {"type": "string"}}, ["a"], [1]),
+])
+def test_name_field_of_any_type(prop, good, bad):
+    User = _named(prop)
+    user = User(name=good)
+    assert user.name == good
+    with pytest.raises((TypeError, ValueError)):
+        user.name = bad
+    with pytest.raises((TypeError, ValueError)):
+        user.name = None
+    assert good == User(**user.param.values()).name
+    repr(user), str(user), user.param.pprint(), user.param._repr_html_()
+    user.param.log(param.INFO, "message")
+
+
+def test_name_field_that_looks_generated_is_kept():
+    user = _named({"type": "string"})(name="User00012")
+    assert user.param.values(onlychanged=True) == {"name": "User00012"}
+    assert "User00012" in user.param.pprint()
+    data = user.param.to_dict()
+    assert data["name"] == "User00012"
+    other = type(user)(name="x")
+    other.param.from_dict(data)
+    assert other.name == "User00012"
+
+
+def test_name_field_of_nested_default_is_kept():
+    P = param.Model.from_json_schema({
+        "type": "object",
+        "properties": {"owner": {
+            "type": "object", "properties": {"name": {"type": "string"}}, "default": {"name": "alice"},
+        }},
+    })
+    assert P().owner.name == "alice"
+    assert P().owner is not P().owner
+
+
+def test_name_field_mutable_default_is_not_shared():
+    P = _named({"type": "array", "default": ["a"]}, required=False)
+    P().name.append("b")
+    assert P().name == ["a"]
+
+
+def test_name_field_in_subclasses():
+    User = _named({"type": "string"})
+
+    class Admin(User):
+        role: str = "admin"
+
+    admin = Admin(name="alice")
+    admin.name = "bob"
+    assert (admin.name, Admin.param.name.default) == ("bob", "")
+
+
+def test_name_field_declared_by_pydantic_subclass():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Base(pydantic.BaseModel):
+        size: int = 1
+
+    class Named(Base):
+        name: str | None = None
+
+    P = param.Model.from_pydantic(Named)
+    assert issubclass(P, param.Model.from_pydantic(Base).__mro__[1])
+    assert P().name is None
+    Converted = P.__mro__[1]
+    assert re.match("Base[0-9]+", Converted().name)
+
+
+def test_models_without_name_field_keep_identifier():
+    P = param.Model.from_json_schema({"title": "P", "type": "object", "properties": {"x": {"type": "integer"}}})
+    assert re.match("P[0-9]+", P().name)
+    assert P.param.name.constant
+
+
+# Combining and referencing schemas
+
+USER = {"type": "object", "title": "User", "properties": {"email": {"type": "string"}}, "required": ["email"]}
+
+
+def test_from_json_schema_all_of_with_own_properties():
+    Admin = param.Model.from_json_schema({
+        "title": "Admin", "type": "object", "$defs": {"User": USER},
+        "allOf": [{"$ref": "#/$defs/User"}],
+        "properties": {"role": {"type": "string"}}, "required": ["role"],
+    })
+    assert {"email", "role"} <= set(Admin.param)
+    assert Admin._model_required == {"email", "role"}
+
+
+def test_from_json_schema_ref_with_sibling_properties():
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"User": USER},
+        "properties": {
+            "user": {"$ref": "#/$defs/User", "title": "Owner", "description": "The owner"},
+            "extended": {"$ref": "#/$defs/User", "properties": {"role": {"type": "string"}}, "required": ["role"]},
+        },
+    })
+    User, Extended = P.param.user.class_, P.param.extended.class_
+    assert (User.__name__, P.param.user.label, P.param.user.doc) == ("User", "Owner", "The owner")
+    assert "role" not in User.param
+    assert Extended.__name__ == "Extended"
+    assert Extended._model_required == {"email", "role"}
+
+
+def test_from_json_schema_extended_definition_has_its_own_class():
+    P = param.Model.from_json_schema({
+        "type": "object",
+        "$defs": {"User": USER, "Admin": {"allOf": [
+            {"$ref": "#/$defs/User"}, {"properties": {"role": {"type": "string"}}},
+        ]}},
+        "properties": {
+            "user": {"$ref": "#/$defs/User"}, "admin": {"$ref": "#/$defs/Admin"}, "again": {"$ref": "#/$defs/Admin"},
+        },
+    })
+    assert P.param.admin.class_.__name__ == "Admin"
+    assert P.param.again.class_ is P.param.admin.class_
+    assert "role" in P.param.admin.class_.param
+    assert "role" not in P.param.user.class_.param
+
+
+def test_from_json_schema_all_of_constrains_same_property():
+    P = param.Model.from_json_schema({
+        "type": "object",
+        "allOf": [
+            {"properties": {"n": {"type": "integer"}}},
+            {"properties": {"n": {"minimum": 3}}},
+        ],
+    })
+    assert type(P.param.n) is param.Integer
+    assert P.param.n.bounds == (3, None)
+
+
+def test_from_json_schema_equal_names_in_different_places():
+    def item(prop):
+        return {"type": "object", "properties": {prop: {"type": "integer"}}}
+
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"a": {"Item": item("x")}, "b": {"Item": item("y")}},
+        "properties": {"a": {"$ref": "#/$defs/a/Item"}, "b": {"$ref": "#/$defs/b/Item"}},
+    })
+    assert "x" in P.param.a.class_.param
+    assert "y" in P.param.b.class_.param
+
+
+@pytest.mark.parametrize("definition", [
+    {"type": "array", "items": {"$ref": "#/$defs/X"}},
+    {"type": "array", "prefixItems": [{"$ref": "#/$defs/X"}]},
+    {"anyOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/X"}}]},
+    {"anyOf": [{"$ref": "#/$defs/X"}, {"type": "null"}]},
+    {"anyOf": [{"$ref": "#/$defs/X"}, {"type": "integer"}]},
+    {"allOf": [{"$ref": "#/$defs/X"}]},
+    {"$ref": "#/$defs/X"},
+    {"type": "object", "properties": {"x": {"$ref": "#/$defs/X"}}},
+    {"type": "object", "properties": {"x": {"type": "array", "items": {"$ref": "#"}}}},
+])
+def test_from_json_schema_cyclic_references_end(definition):
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"X": definition}, "properties": {"x": {"$ref": "#/$defs/X"}},
+    })
+    assert P().x is None
+
+
+def test_from_json_schema_required_nested_object_matches_pydantic():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Address(pydantic.BaseModel):
+        city: str = "Berlin"
+
+    class Person(pydantic.BaseModel):
+        address: Address
+
+    for P in (param.Model.from_pydantic(Person), param.Model.from_json_schema(Person.model_json_schema())):
+        assert P._model_required == {"address"}
+
+
+# Arrays
+
+@pytest.mark.parametrize("array", [{"type": "array"}, {"type": "array", "items": {"type": "number"}}])
+def test_from_json_schema_very_long_fixed_length_array_is_list(array):
+    P = param.Model.from_json_schema({
+        "type": "object", "properties": {"x": {**array, "minItems": 10**9, "maxItems": 10**9}}, "required": ["x"],
+    })
+    assert type(P.param.x) is param.List
+    assert P.param.x.bounds == (10**9, 10**9)
+
+
+def test_from_json_schema_fixed_length_arrays_when_required():
+    P = param.Model.from_json_schema({
+        "type": "object",
+        "properties": {
+            "any": {"type": "array", "minItems": 3, "maxItems": 3},
+            "numbers": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            "prefix": {"type": "array", "prefixItems": [{"type": "string"}] * 3},
+            "fraction": {"type": "array", "minItems": 1.5, "maxItems": 1.5},
+        },
+        "required": ["any", "numbers", "prefix"],
+    })
+    assert [P.param[p].length for p in ("any", "numbers", "prefix")] == [3, 3, 3]
+    assert type(P.param.numbers) is param.NumericTuple
+    assert type(P.param.fraction) is param.List
+
+
+def test_from_json_schema_union_items():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "simple": {"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]}},
+        # A list cannot be checked with isinstance(item, list[int]), so nothing is checked.
+        "mixed": {"type": "array", "items": {"anyOf": [
+            {"type": "integer"}, {"type": "array", "items": {"type": "integer"}},
+        ]}},
+    }})
+    assert P.param.simple.item_type == (int, str)
+    assert P(mixed=[1, [2]]).mixed == [1, [2]]
+
+
+# Unions and boolean schemas
+
+def test_from_json_schema_union_defaults():
+    target = {"anyOf": [{"type": "object", "properties": {"x": {"type": "integer"}}}, {"type": "string"}]}
+    when = {"anyOf": [{"type": "string", "format": "date"}, {"type": "integer"}]}
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "target": {**target, "default": {"x": 1}},
+        "text": {**target, "default": "a"},
+        "when": {**when, "default": "2024-01-02"},
+    }})
+    assert P().target.x == 1
+    assert P().text == "a"
+    assert P().when == dt.date(2024, 1, 2)
+
+
+def test_from_json_schema_nullable_ref_to_union():
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"Val": {"anyOf": [{"type": "integer"}, {"type": "string"}]}},
+        "properties": {"x": {"anyOf": [{"$ref": "#/$defs/Val"}, {"type": "null"}]}},
+    })
+    assert set(P.param.x.class_) == {int, str}
+    assert P.param.x.allow_None
+
+
+def test_from_json_schema_boolean_schemas():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "never": False,
+        "always": True,
+        "either": {"anyOf": [{"type": "integer"}, False]},
+        "combined": {"allOf": [True, {"type": "integer"}]},
+        "pair": {"type": "array", "prefixItems": [True, {"type": "integer"}]},
+    }})
+    assert "never" not in P.param
+    assert type(P.param.always) is param.Parameter
+    assert type(P.param.either) is param.Integer
+    assert type(P.param.combined) is param.Integer
+    assert P.param.pair.length == 2
+
+
+def test_from_json_schema_property_that_is_no_identifier():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "first-name": {"type": "string"}, "class": {"type": "string"}, "x": {"type": "string"},
+    }})
+    assert set(inspect.signature(P).parameters) == {"x", "name"}
+    assert P(**{"first-name": "a"}).param.values()["first-name"] == "a"
+
+
+# Constraints
+
+@pytest.mark.parametrize("prop,bounds,inclusive", [
+    ({"minimum": 1, "exclusiveMinimum": 5}, (5, None), (False, True)),
+    ({"minimum": 5, "exclusiveMinimum": 1}, (5, None), (True, True)),
+    ({"maximum": 5, "exclusiveMaximum": 5}, (None, 5), (True, False)),
+    ({"minimum": 5, "exclusiveMinimum": True}, (5, None), (False, True)),
+    ({"minimum": 5, "exclusiveMinimum": False}, (5, None), (True, True)),
+])
+def test_from_json_schema_tighter_bound_wins(prop, bounds, inclusive):
+    P = param.Model.from_json_schema({"type": "object", "properties": {"x": {"type": "integer", **prop}}})
+    assert P.param.x.bounds == bounds
+    assert P.param.x.inclusive_bounds == inclusive
+
+
+@pytest.mark.parametrize("exclusive,bound,inclusive", [
+    (False, dt.date(2024, 1, 1), True), (True, dt.date(2024, 1, 1), False),
+    ("2024-02-01", dt.date(2024, 2, 1), False), ("2023-02-01", dt.date(2024, 1, 1), True),
+])
+def test_from_json_schema_date_limits(exclusive, bound, inclusive):
+    P = param.Model.from_json_schema({"type": "object", "properties": {"x": {
+        "type": "string", "format": "date", "formatMinimum": "2024-01-01", "formatExclusiveMinimum": exclusive,
+    }}})
+    assert P.param.x.bounds == (bound, None)
+    assert P.param.x.inclusive_bounds == (inclusive, True)
+
+
+def test_annotated_constraints_are_combined():
+    at = pytest.importorskip("annotated_types")
+
+    class P(param.Model):
+        a: t.Annotated[int, at.Ge(5), at.Gt(1)] = 5
+        b: t.Annotated[int, at.Ge(5), at.Gt(5), at.Ge(0)] = 6
+        day: t.Annotated[dt.date, at.Ge(dt.date(2024, 1, 1))] = dt.date(2024, 1, 1)
+        when: t.Annotated[dt.datetime, at.Lt(dt.datetime(2024, 1, 1))] = dt.datetime(2023, 1, 1)
+
+    assert (P.param.a.bounds, P.param.a.inclusive_bounds) == ((5, None), (True, True))
+    assert (P.param.b.bounds, P.param.b.inclusive_bounds) == ((5, None), (False, True))
+    assert P.param.day.bounds == (dt.date(2024, 1, 1), None)
+    assert P.param.when.inclusive_bounds == (True, False)
+
+
+def test_annotated_pydantic_field_on_model():
+    pydantic = pytest.importorskip("pydantic")
+
+    class P(param.Model):
+        n: t.Annotated[int, pydantic.Field(ge=1, le=10)] = 1
+        code: t.Annotated[str, pydantic.Field(pattern=r"^[0-9]{3}$")] = "123"
+        items: t.Annotated[list[int], pydantic.Field(min_length=1)] = [1]
+
+    assert P.param.n.bounds == (1, 10)
+    assert P.param.code.regex == r"^[0-9]{3}$"
+    assert P.param.items.bounds == (1, None)
+
+
+def test_from_pydantic_required_field_drops_inherited_factory(hierarchy):
+    S = param.Model.from_pydantic(hierarchy[1])
+    draft = S.construct()
+    assert draft.names == []
+    assert draft.missing_required() == ["names"]

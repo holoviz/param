@@ -1,10 +1,17 @@
+import copy
 import datetime as dt
 import enum
+import pickle
 import sys
 import typing as t
 
 import param
 import pytest
+
+
+class PickledModel(param.Model):
+    a: str
+    b: int
 
 
 def test_literal_annotation_infers_selector():
@@ -463,6 +470,20 @@ def test_construct_instances_are_independent():
     p1.a = "x"
     assert p1.missing_required() == []
     assert p2.missing_required() == ["a"]
+
+
+@pytest.mark.parametrize("duplicate", [
+    copy.copy, copy.deepcopy, lambda p: pickle.loads(pickle.dumps(p)),
+], ids=["copy", "deepcopy", "pickle"])
+def test_construct_copies_track_required_fields_separately(duplicate):
+    p = PickledModel.construct()
+    q = duplicate(p)
+    q.a = "x"
+    assert p.missing_required() == ["a", "b"]
+    assert q.missing_required() == ["b"]
+    p.b = 1
+    assert p.missing_required() == ["a"]
+    assert q.missing_required() == ["b"]
 
 
 def test_missing_required_is_empty_for_regular_instances():

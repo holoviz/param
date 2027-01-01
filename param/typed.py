@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, dataclass_transform
 
 from .parameterized import (
+    Event,
     Parameter,
     Parameterized,
     ParameterizedMetaclass,
@@ -105,6 +106,7 @@ def Field(
 
 
 _CONSTRAINT_MODULES = ("annotated_types", "pydantic")
+_CONSTRAINED_PARAMETERS = (Integer, List, Number, String)
 
 
 def _collect_constraints(annotation: Any) -> dict[str, Any]:
@@ -292,6 +294,17 @@ def _build_parameter_from_field(
         return type(factory)(**initial), is_required
     if factory is None:
         return Parameter(**factory_kwargs), is_required
+    if factory in _CONSTRAINED_PARAMETERS and factory_kwargs.get("default", Undefined) is Undefined:
+        # The type's default is only a placeholder until a value is given, so
+        # the constraints are set after the constructor has validated it. It is
+        # set explicitly so that a subclass doesn't inherit another type's default.
+        ptype = t.cast("type[Parameter]", factory)
+        factory_kwargs["default"] = copy.copy(ptype._slot_defaults["default"])
+        constraints = {k: factory_kwargs.pop(k) for k in ("bounds", "regex") if k in factory_kwargs}
+        parameter = ptype(**factory_kwargs)
+        for slot, value in constraints.items():
+            setattr(parameter, slot, value)
+        return parameter, is_required
     return factory(**factory_kwargs), is_required
 
 
@@ -331,6 +344,7 @@ class ModelMetaclass(ParameterizedMetaclass):
         module_globals = getattr(sys.modules.get(module_name), "__dict__", {})
 
         required: set[str] = set()
+        placeholders: set[str] = set()
         for base in bases:
             required |= getattr(base, "_model_required", frozenset())
 
@@ -359,22 +373,32 @@ class ModelMetaclass(ParameterizedMetaclass):
                 explicit_value=explicit_value,
                 has_explicit_value=has_explicit_value,
             )
+            if is_required or namespace[attr].default_factory is not None:
+                placeholders.add(attr)
             if is_required:
                 required.add(attr)
             else:
                 required.discard(attr)
 
         namespace["_model_required"] = frozenset(required)
+        namespace["_model_placeholders"] = frozenset(placeholders)
 
         return t.cast(
             "ModelMetaclass", super().__new__(mcs, name, bases, namespace)
         )
 
 
+def _mark_set(*events: Event) -> None:
+    # Rebound rather than mutated, since a shallow copy shares the set.
+    for event in events:
+        event.obj._model_unset = event.obj._model_unset - {event.name}
+
+
 class Model(Parameterized, metaclass=ModelMetaclass):
     """A Parameterized subclass that synthesizes Parameters from type annotations."""
 
     _model_required: t.ClassVar[frozenset[str]] = frozenset()
+    _model_placeholders: t.ClassVar[frozenset[str]] = frozenset()
     _model_unset: set[str]
 
     # No return annotation: ParameterizedMetaclass.__get_signature only expands
@@ -414,12 +438,9 @@ class Model(Parameterized, metaclass=ModelMetaclass):
         """
         inst = cls.__new__(cls)
         Parameterized.__init__(inst, **params)
-        unset = set(cls._model_required - params.keys())
-        inst._model_unset = unset
-        if unset:
-            def mark_set(*events):
-                unset.difference_update(event.name for event in events)
-            inst.param.watch(mark_set, sorted(unset), onlychanged=False)
+        inst._model_unset = set(cls._model_required - params.keys())
+        if inst._model_unset:
+            inst.param.watch(_mark_set, sorted(inst._model_unset), onlychanged=False)
         return inst
 
     def missing_required(self) -> list[str]:

@@ -56,6 +56,44 @@ def test_annotated_types_length_bounds_list():
         P(items=[1, 2, 3, 4])
 
 
+def test_annotated_constraints_on_required_fields():
+    at = pytest.importorskip("annotated_types")
+
+    class P(param.Model):
+        x: t.Annotated[int, at.Ge(1)]
+        y: t.Annotated[float, {"bounds": (1, 5)}]
+        items: t.Annotated[list[int], at.MinLen(1)]
+
+    class Q(P):
+        x: t.Annotated[int, at.Ge(2)]
+
+    assert P._model_required == {"x", "y", "items"}
+    assert Q.param.x.bounds == (2, None)
+    assert P(x=1, y=1, items=[1]).x == 1
+    with pytest.raises(TypeError, match="'x'"):
+        P(y=1, items=[1])
+    for invalid in ({"x": 0}, {"x": None}, {"y": 0}, {"items": []}):
+        with pytest.raises(ValueError):
+            P(**{"x": 1, "y": 1, "items": [1], **invalid})
+    with pytest.raises(ValueError):
+        Q(x=1, y=1, items=[1])
+
+
+def test_annotated_constraints_on_default_factory():
+    at = pytest.importorskip("annotated_types")
+
+    class P(param.Model):
+        items: t.Annotated[list[int], at.MinLen(1)] = param.Field(default_factory=lambda: [1])
+
+    class Q(P):
+        items: t.Annotated[list[int], at.MinLen(2)] = param.Field(default_factory=lambda: [1, 2])
+
+    assert P().items == [1]
+    assert Q().items == [1, 2]
+    with pytest.raises(ValueError):
+        Q(items=[1])
+
+
 def test_annotated_mapping_bounds_take_precedence():
     at = pytest.importorskip("annotated_types")
 
@@ -240,6 +278,108 @@ def test_from_pydantic_unwraps_secret_values():
     P = param.Model.from_pydantic(Credentials)
     assert isinstance(P.param.token, param.String)
     assert param.Model.from_pydantic(Credentials(token="abc")).token == "abc"
+
+
+def test_from_pydantic_required_constrained_fields():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Form(pydantic.BaseModel):
+        page: int = pydantic.Field(gt=0)
+        zip: str = pydantic.Field(pattern=r"^\d{5}$")
+        tags: list[str] = pydantic.Field(min_length=1)
+        sizes: list[int] = pydantic.Field([1], min_length=1)
+
+    for P in (param.Model.from_pydantic(Form), param.Model.from_json_schema(Form.model_json_schema())):
+        assert P._model_required == {"page", "zip", "tags"}
+        assert P.param.page.bounds == (0, None)
+        assert P.param.zip.regex == r"^\d{5}$"
+        draft = P.construct()
+        assert draft.missing_required() == ["page", "tags", "zip"]
+        with pytest.raises(ValueError):
+            draft.page = 0
+        assert P(page=1, zip="10115", tags=["a"]).sizes == [1]
+
+    assert param.Model.from_pydantic(Form(page=3, zip="10115", tags=["a"])).page == 3
+
+
+def test_from_pydantic_float_accepts_int():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Data(pydantic.BaseModel):
+        weights: list[float] = [1, 2]
+        value: float | str = 1
+
+    p = param.Model.from_pydantic(Data)()
+    assert p.weights == [1, 2]
+    assert p.value == 1
+    with pytest.raises(TypeError):
+        p.weights = ["a"]
+
+
+def test_from_pydantic_default_factory_with_validated_data():
+    pydantic = pytest.importorskip("pydantic", minversion="2.10")
+
+    class Order(pydantic.BaseModel):
+        name: str = "a"
+        label: str = pydantic.Field(default_factory=lambda data: data["name"].upper())
+
+    P = param.Model.from_pydantic(Order)
+    with pytest.raises(TypeError, match="label"):
+        P()
+    assert param.Model.from_pydantic(Order(name="b")).label == "B"
+
+
+@pytest.fixture
+def hierarchy():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Base(pydantic.BaseModel):
+        size: int = pydantic.Field(5, gt=0, description="Size", title="SIZE")
+        names: list[str] = pydantic.Field(default_factory=lambda: ["a"])
+
+    class Sub(Base):
+        size: int = -1
+        names: list[int]
+        extra: int = 2
+
+    return Base, Sub
+
+
+def test_from_pydantic_accepts_subclass_instances(hierarchy):
+    pydantic = pytest.importorskip("pydantic")
+    Base, Sub = hierarchy
+
+    class Holder(pydantic.BaseModel):
+        item: Base
+        items: list[Base] = []
+
+    p = param.Model.from_pydantic(Holder(item=Sub(names=[1]), items=[Sub(names=[2])]))
+    assert p.item.extra == 2
+    assert p.items[0].names == [2]
+    assert isinstance(p.item, type(p).param.item.class_)
+
+
+def test_from_pydantic_redeclared_fields_replace_inherited(hierarchy):
+    S = param.Model.from_pydantic(hierarchy[1])
+
+    assert S.param.size.default == -1
+    assert S.param.size.bounds is None
+    assert S.param.size.doc is None
+    assert S.param.size.label == "Size"
+    assert S.param.names.item_type is int
+    assert S._model_required == {"names"}
+
+
+def test_from_pydantic_generic_model():
+    pydantic = pytest.importorskip("pydantic")
+    T = t.TypeVar("T")
+
+    class Box(pydantic.BaseModel, t.Generic[T]):
+        value: T
+
+    P = param.Model.from_pydantic(Box[int])
+    assert isinstance(P.param.value, param.Integer)
+    assert P(value=1).value == 1
 
 
 def test_from_pydantic_rejects_param_field_name():
@@ -557,3 +697,69 @@ def test_from_json_schema_param_properties_nested():
 
     assert issubclass(P.param.inner.class_, param.Model)
     assert P().inner.x == 1
+
+
+def test_from_json_schema_number_accepts_integers():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "weights": {"type": "array", "items": {"type": "number"}, "default": [1, 2]},
+        "value": {"type": ["number", "string"], "default": 1},
+        "other": {"anyOf": [{"type": "number"}, {"type": "string"}], "default": 1},
+    }})
+    p = P(weights=[1, 2.5])
+    assert p.weights == [1, 2.5]
+    assert (p.value, p.other) == (1, 1)
+
+
+def test_from_json_schema_converts_nested_defaults():
+    item = {"type": "object", "properties": {
+        "x": {"type": "integer"}, "day": {"type": "string", "format": "date"},
+    }}
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "items": {"type": "array", "items": item, "default": [{"x": 1, "day": "2024-01-01"}]},
+        "days": {"type": "array", "items": {"type": "string", "format": "date"}, "default": ["2024-01-01"]},
+    }})
+    p = P()
+    assert isinstance(p.items[0], P.param.items.item_type)
+    assert (p.items[0].x, p.items[0].day) == (1, dt.date(2024, 1, 1))
+    assert p.days == [dt.date(2024, 1, 1)]
+
+
+def test_from_json_schema_mutable_defaults_are_not_shared():
+    schema = {"type": "object", "properties": {
+        "any": {"default": ["a"]},
+        "union": {"anyOf": [{"type": "array"}, {"type": "string"}], "default": ["a"]},
+        "items": {"type": "array", "default": ["a"]},
+    }}
+    P = param.Model.from_json_schema(schema)
+    a, b = P(), P()
+    P.param["items"].default.append("class")
+    for pname in ("any", "union", "items"):
+        getattr(a, pname).append("b")
+        assert getattr(b, pname) == ["a"]
+        assert schema["properties"][pname]["default"] == ["a"]
+
+
+def test_from_json_schema_openapi_keywords():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "closed": {"type": "integer", "minimum": 0, "exclusiveMinimum": False, "default": 0},
+        "open": {"type": "integer", "maximum": 5, "exclusiveMaximum": True, "default": 0},
+        "maybe": {"type": "integer", "nullable": True},
+    }, "required": ["maybe"]})
+    assert P.param.closed.inclusive_bounds == (True, True)
+    assert P.param.open.bounds == (None, 5)
+    assert P.param.open.inclusive_bounds == (True, False)
+    assert P.param.maybe.allow_None
+
+
+def test_from_json_schema_true_property():
+    P = param.Model.from_json_schema({"type": "object", "properties": {"m": True}})
+    assert type(P.param.m) is param.Parameter
+
+
+def test_from_json_schema_root_ref():
+    P = param.Model.from_json_schema({
+        "$ref": "#/$defs/Node",
+        "$defs": {"Node": {"type": "object", "properties": {"child": {"$ref": "#/$defs/Node"}}}},
+    })
+    assert P.__name__ == "Node"
+    assert P(child=P()).child.child is None

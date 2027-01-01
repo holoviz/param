@@ -17,6 +17,7 @@ import typing as t
 from collections.abc import Mapping
 from typing import Any
 
+from .parameterized import Undefined
 from .parameters import ListSelector, NumericTuple, Range, String
 from .typed import Field, Model, ModelMetaclass, _annotation_parameter_factory
 
@@ -29,6 +30,13 @@ def _subscript(form: Any, args: Any) -> Any:
     return form[args]
 
 
+def _accept_int(annotation: Any) -> Any:
+    """Widen float to int | float, as pydantic and JSON accept ints but isinstance doesn't."""
+    is_union = t.get_origin(annotation) in (t.Union, types.UnionType)
+    args = t.get_args(annotation) if is_union else (annotation,)
+    return _subscript(t.Union, (int, *args)) if float in args else annotation
+
+
 def _check_field_name(name: str, source: str) -> None:
     if name.startswith("_") or name == "param":
         raise ValueError(
@@ -38,7 +46,7 @@ def _check_field_name(name: str, source: str) -> None:
 
 
 def _create_model(
-    base: type[Model],
+    bases: tuple[type[Model], ...],
     name: str,
     annotations: dict[str, Any],
     fields: dict[str, Any],
@@ -53,18 +61,22 @@ def _create_model(
     }
     if doc:
         namespace["__doc__"] = doc
-    return t.cast("type[Model]", ModelMetaclass(name, (base,), namespace))
+    return t.cast("type[Model]", ModelMetaclass(name, bases, namespace))
 
 
 # pydantic
 
 
-def _is_pydantic_model(obj: Any) -> bool:
+def _is_pydantic_model(obj: Any) -> t.TypeGuard[type[BaseModel]]:
     try:
         from pydantic import BaseModel
     except ImportError:
         return False
     return isinstance(obj, type) and issubclass(obj, BaseModel)
+
+
+# Slots a redeclared field must not inherit from the converted base model.
+_DETACHED_SLOTS = ("bounds", "inclusive_bounds", "step", "regex", "item_type", "doc", "_label")
 
 
 def _is_secret_str(obj: Any) -> bool:
@@ -79,10 +91,19 @@ class _PydanticConverter:
         self.in_progress: set[type] = set()
 
     def convert(self, model: type[BaseModel], name: str | None = None) -> type[Model]:
+        from pydantic import BaseModel
+
         if model in self.converted:
             return self.converted[model]
         self.in_progress.add(model)
         try:
+            # Subclass the converted bases, so that a field typed with a base
+            # model accepts instances of its subclasses.
+            bases = tuple(
+                self.convert(b) for b in model.__bases__
+                if b is not BaseModel and _is_pydantic_model(b)
+            )
+            inherited = {fname for b in bases for fname in b.param}
             annotations: dict[str, Any] = {}
             fields: dict[str, Any] = {}
             for fname, info in model.model_fields.items():
@@ -92,8 +113,10 @@ class _PydanticConverter:
                     annotation = _subscript(t.Annotated, (annotation, *info.metadata))
                 annotations[fname] = annotation
                 fields[fname] = self.field(info)
+                if fname in inherited:
+                    self.detach(annotation, fields[fname])
             cls = _create_model(
-                self.base, name or model.__name__, annotations, fields,
+                bases or (self.base,), name or model.__name__, annotations, fields,
                 model.__doc__, model.__module__,
             )
         finally:
@@ -101,11 +124,21 @@ class _PydanticConverter:
         self.converted[model] = cls
         return cls
 
+    def detach(self, annotation: Any, field: Any) -> None:
+        """Reset what Param would inherit, as pydantic fields replace those of the base."""
+        ptype, inferred = _annotation_parameter_factory(annotation)
+        for slot in _DETACHED_SLOTS:
+            if slot in ptype._slot_defaults and slot not in inferred:
+                field.kwargs.setdefault(slot.lstrip("_"), ptype._slot_defaults[slot])
+        if field.default is not Undefined:
+            field.default_factory = None
+
     def rewrite(self, annotation: Any) -> Any:
         """Replace nested pydantic models with their converted Model classes."""
         if _is_pydantic_model(annotation):
-            # A self-referencing model cannot be converted before it exists.
-            if annotation in self.in_progress:
+            # A self-referencing model, or a subclass of it, cannot be converted
+            # before the model exists.
+            if issubclass(annotation, tuple(self.in_progress)):
                 return Any
             return self.convert(annotation)
         if _is_secret_str(annotation):
@@ -119,9 +152,12 @@ class _PydanticConverter:
         if origin is t.Annotated:
             return _subscript(t.Annotated, (self.rewrite(args[0]), *annotation.__metadata__))
         new_args = tuple(self.rewrite(a) for a in args)
+        is_union = origin in (t.Union, types.UnionType)
+        if origin is list or is_union and len(set(args) - {type(None)}) > 1:
+            new_args = tuple(_accept_int(a) for a in new_args)
         if new_args == args:
             return annotation
-        if origin in (t.Union, types.UnionType):
+        if is_union:
             return _subscript(t.Union, new_args)
         try:
             return _subscript(origin, new_args)
@@ -159,7 +195,7 @@ class _PydanticConverter:
                 kwargs["default_factory"] = lambda d=default: copy.deepcopy(d)
             else:
                 kwargs["default"] = default
-        elif info.default_factory is not None and not getattr(info, "default_factory_takes_data", False):
+        elif info.default_factory is not None and not getattr(info, "default_factory_takes_validated_data", False):
             factory = info.default_factory
             kwargs["default_factory"] = lambda: self.value(factory())
         return Field(**kwargs)
@@ -208,6 +244,15 @@ def _parse_date(value: Any, kind: Any) -> Any:
     if kind is dt.date:
         return dt.date.fromisoformat(value)
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _limit(prop: Mapping[str, Any], limit: str, exclusive_limit: str) -> tuple[Any, bool]:
+    """Return a numeric limit and whether it is inclusive."""
+    value, exclusive = prop.get(limit), prop.get(exclusive_limit)
+    if exclusive is None or isinstance(exclusive, bool):
+        # OpenAPI 3.0 uses a boolean that modifies minimum/maximum.
+        return value, not exclusive
+    return (exclusive if value is None else value), False
 
 
 def _is_date_union(options: list[dict[str, Any]]) -> bool:
@@ -281,7 +326,7 @@ class _SchemaConverter:
             for pname, prop in schema.get("properties", {}).items():
                 _check_field_name(pname, f"schema {name!r}")
                 annotations[pname], fields[pname] = self.property(prop, pname, pname in required)
-            cls = _create_model(self.base, name, annotations, fields, schema.get("description"), self.module)
+            cls = _create_model((self.base,), name, annotations, fields, schema.get("description"), self.module)
         finally:
             if key:
                 self.in_progress.discard(key)
@@ -290,9 +335,10 @@ class _SchemaConverter:
         return cls
 
     def property(self, prop: Mapping[str, Any], pname: str, required: bool) -> tuple[Any, Any]:
-        original = prop
+        # `true` is the schema that accepts anything.
+        original = prop = {} if prop is True else prop
         prop = self.resolve(prop)
-        nullable = False
+        nullable = prop.get("nullable") is True
         kwargs: dict[str, Any] = {"metadata": {"json_schema": dict(original)}}
 
         for key in ("anyOf", "oneOf"):
@@ -318,7 +364,7 @@ class _SchemaConverter:
             else:
                 # Branch constraints such as `pattern` don't apply to the union as a whole.
                 types_ = [self.annotation(o, pname, {}) for o in non_null]
-                prop = {**outer, "$annotation": _subscript(t.Union, tuple(types_)) if types_ else Any}
+                prop = {**outer, "$annotation": _accept_int(_subscript(t.Union, tuple(types_))) if types_ else Any}
 
         type_ = prop.get("type")
         if isinstance(type_, list):
@@ -334,7 +380,9 @@ class _SchemaConverter:
             kwargs["label"] = prop["title"]
 
         if "default" in prop:
-            kwargs["default"] = self.default(prop["default"], annotation)
+            kwargs["default"] = self.default(copy.deepcopy(prop["default"]), annotation)
+            if isinstance(kwargs["default"], (list, dict)):
+                kwargs["instantiate"] = True
         elif not required:
             nullable = True
             kwargs["default"] = None
@@ -364,7 +412,7 @@ class _SchemaConverter:
         type_ = prop.get("type")
         if isinstance(type_, list):
             types_ = [self.annotation({**prop, "type": ty}, pname, {}) for ty in type_]
-            return _subscript(t.Union, tuple(types_))
+            return _accept_int(_subscript(t.Union, tuple(types_)))
 
         if type_ == "string":
             fmt = prop.get("format")
@@ -383,11 +431,11 @@ class _SchemaConverter:
             return str
 
         if type_ in ("integer", "number"):
-            low = prop.get("minimum", prop.get("exclusiveMinimum"))
-            high = prop.get("maximum", prop.get("exclusiveMaximum"))
+            low, low_inclusive = _limit(prop, "minimum", "exclusiveMinimum")
+            high, high_inclusive = _limit(prop, "maximum", "exclusiveMaximum")
             if low is not None or high is not None:
                 kwargs["bounds"] = (low, high)
-                kwargs["inclusive_bounds"] = ("exclusiveMinimum" not in prop, "exclusiveMaximum" not in prop)
+                kwargs["inclusive_bounds"] = (low_inclusive, high_inclusive)
             if "multipleOf" in prop:
                 kwargs["step"] = prop["multipleOf"]
             return _JSON_TYPES[type_]
@@ -451,7 +499,7 @@ class _SchemaConverter:
             item_type = None
         if "minItems" in prop or "maxItems" in prop:
             kwargs["bounds"] = (prop.get("minItems", 0), prop.get("maxItems"))
-        return _subscript(list, item_type) if isinstance(item_type, type) else list
+        return _subscript(list, _accept_int(item_type)) if isinstance(item_type, type) else list
 
     def default(self, value: Any, annotation: Any) -> Any:
         inner = annotation
@@ -460,10 +508,14 @@ class _SchemaConverter:
             inner = non_none[0] if len(non_none) == 1 else inner
         if inner in (dt.date, dt.datetime):
             return _parse_date(value, inner)
-        if isinstance(value, list) and (inner is tuple or t.get_origin(inner) is tuple):
-            return tuple(value)
+        origin, args = t.get_origin(inner), t.get_args(inner)
+        if isinstance(value, list) and (inner is tuple or origin is tuple):
+            return tuple(map(self.default, value, args)) if len(args) == len(value) else tuple(value)
+        if isinstance(value, list) and origin is list:
+            return [self.default(v, args[0]) for v in value]
         if isinstance(inner, type) and issubclass(inner, Model) and isinstance(value, Mapping):
-            return inner(**value)
+            annotations = inner.__annotations__
+            return inner(**{k: self.default(v, annotations.get(k)) for k, v in value.items()})
         return value
 
 
@@ -476,4 +528,5 @@ def model_from_json_schema(
     if resolved.get("type", "object") != "object":
         raise ValueError("Model.from_json_schema expects a schema of type 'object'.")
     converter = _SchemaConverter(base, schema, module or __name__)
-    return t.cast("type[Model]", converter.model(schema, name or _class_name(schema.get("title") or "Model")))
+    name = name or _class_name(resolved.get("title") or resolved.get("$name") or "Model")
+    return t.cast("type[Model]", converter.model(resolved, name))

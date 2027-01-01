@@ -580,6 +580,19 @@ def test_required_field_drops_inherited_default_of_another_type():
     assert p.missing_required() == ["choice", "data", "day", "flag"]
 
 
+def test_default_factory_field_drops_inherited_default_of_another_type():
+    class Base(param.Model):
+        flag: str = "hello"
+        day: int = 42
+
+    class Sub(Base):
+        flag: bool = param.Field(default_factory=lambda: True)
+        day: dt.date = param.Field(default_factory=lambda: dt.date(2025, 1, 1))
+
+    assert (Sub.flag, Sub.day) == (False, None)
+    assert (Sub().flag, Sub().day) == (True, dt.date(2025, 1, 1))
+
+
 def test_required_tuple_of_any_length():
     class P(param.Model):
         rgb: tuple[int, int, int]

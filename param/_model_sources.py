@@ -303,7 +303,7 @@ def _is_date_union(options: list[dict[str, Any]]) -> bool:
 # the converter's own markers.
 _ANNOTATION_KEYS = frozenset({
     "title", "description", "default", "examples", "example", "deprecated", "readOnly",
-    "writeOnly", "nullable", "$comment", "$name", "$pointer", "$refs", "$defs", "definitions", "$schema", "$id",
+    "writeOnly", "nullable", "$comment", "$name", "$pointer", "$source", "$defs", "definitions", "$schema", "$id",
 })
 
 # Longer fixed-length arrays become lists, as a tuple needs a placeholder of its length.
@@ -319,6 +319,8 @@ class _SchemaConverter:
         self.converted: dict[str, type[Model]] = {}
         self.in_progress: set[str] = set()
         self.expanding: set[Any] = set()
+        # Schemas created by merge(), kept alive since they are identified by id.
+        self.merged: dict[int, tuple[dict[str, Any], frozenset[Any]]] = {}
 
     def resolve(self, node: Any, seen: frozenset[str] = frozenset()) -> dict[str, Any]:
         """
@@ -327,8 +329,9 @@ class _SchemaConverter:
         ``$pointer`` is kept when the result is the referenced schema itself,
         apart from annotations, so that it can share one Model class.
         ``$name`` is the last part of the reference, used to name the class,
-        and ``$refs`` holds all references that were followed, to detect cycles.
+        and ``$source`` identifies the given schema, to detect cycles.
         """
+        source = self.source(node)
         if isinstance(node, bool):
             # `true` accepts anything, `false` nothing.
             return {} if node else {"$never": True}
@@ -341,10 +344,15 @@ class _SchemaConverter:
             target = self.resolve(self.lookup(ref), seen | {ref})
             target.setdefault("$name", ref.rsplit("/", 1)[-1])
             target.setdefault("$pointer", ref)
-            target["$refs"] = target.get("$refs", frozenset()) | {ref}
             parts.append(target)
         parts += [self.resolve(sub, seen) for sub in node.pop("allOf", None) or ()]
-        return self.merge([*parts, node]) if parts else node
+        return {**(self.merge([*parts, node]) if parts else node), "$source": source}
+
+    def source(self, node: Any) -> frozenset[Any]:
+        """Return the parts of the root schema that a schema consists of."""
+        if id(node) in self.merged:
+            return self.merged[id(node)][1]
+        return frozenset({node if isinstance(node, bool) else id(node)})
 
     def merge(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         """Combine schemas that all apply, where later ones override annotations."""
@@ -356,12 +364,13 @@ class _SchemaConverter:
                 part = {k: v for k, v in part.items() if k not in ("$name", "$pointer", "title", "description")}
             props = dict(merged.get("properties", {}))
             for key, prop in part.get("properties", {}).items():
-                props[key] = {"allOf": [props[key], prop]} if key in props and props[key] != prop else prop
+                if key in props and props[key] != prop:
+                    both = {"allOf": [props[key], prop]}
+                    self.merged[id(both)] = both, self.source(props[key]) | self.source(prop)
+                    prop = both
+                props[key] = prop
             required = [*merged.get("required", []), *part.get("required", [])]
-            refs = merged.get("$refs", frozenset()) | part.get("$refs", frozenset())
             merged.update(part)
-            if refs:
-                merged["$refs"] = refs
             if props:
                 merged["properties"] = props
             if required:
@@ -406,9 +415,11 @@ class _SchemaConverter:
 
     @contextlib.contextmanager
     def expand(self, prop: Mapping[str, Any]) -> Generator[bool, None, None]:
-        """Mark the references of a schema as being expanded, yielding False if they already are."""
-        # Extending a reference is not the same as the reference itself.
-        key = prop.get("$pointer") or prop.get("$refs")
+        """Mark a resolved schema as being expanded, yielding False if it already is."""
+        key = prop.get("$pointer")
+        if key is None and "$source" in prop:
+            # The same parts can occur again with fewer unions left to reduce.
+            key = prop["$source"], id(prop.get("anyOf")), id(prop.get("oneOf"))
         if not key:
             yield True
         elif key in self.expanding:
@@ -426,9 +437,10 @@ class _SchemaConverter:
         """
         Return a resolved schema without unions, its type and whether it accepts null.
 
-        Parameter arguments are added to ``kwargs``. Every reference is marked
-        while it is expanded and a cyclic one stays unvalidated. All other
-        steps lead into a smaller part of the schema, so the conversion ends.
+        Parameter arguments are added to ``kwargs``. Every schema is marked
+        while it is expanded, and one that contains itself through a reference
+        stays unvalidated at that point. The root schema has a finite number
+        of parts, so the conversion ends.
         """
         with self.expand(prop) as is_new:
             return self.reduce(prop, pname, kwargs) if is_new else (prop, Any, False)
@@ -459,13 +471,12 @@ class _SchemaConverter:
                 outer["enumNames"] = titles
         elif len(non_null) == 1:
             option = non_null[0]
-            with self.expand(option) as is_new:
-                if not is_new:
-                    return {k: v for k, v in outer.items() if k in _ANNOTATION_KEYS}, Any, nullable
-                if "$name" in option:
-                    outer.pop("$name", None)
-                prop, annotation, inner_nullable = self.reduce(self.merge([option, outer]), pname, kwargs)
-                return prop, annotation, nullable or inner_nullable
+            if "$name" in option:
+                outer.pop("$name", None)
+            merged = self.merge([option, outer])
+            merged["$source"] = option.get("$source", frozenset()) | prop.get("$source", frozenset())
+            prop, annotation, inner_nullable = self.convert(merged, pname, kwargs)
+            return prop, annotation, nullable or inner_nullable
         elif _is_date_union(non_null):
             outer.update(type="string", format="date-time")
         elif "enum" not in outer:

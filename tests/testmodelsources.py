@@ -1015,6 +1015,42 @@ def test_from_json_schema_extension_refers_to_what_it_extends():
     assert P.param.admin.class_.param.manager.class_.__name__ == "User"
 
 
+def test_from_json_schema_nested_extensions_of_the_same_definition():
+    P = param.Model.from_json_schema({
+        "type": "object", "$defs": {"User": USER},
+        "properties": {
+            "department": {"allOf": [{"$ref": "#/$defs/User"}, {"properties": {
+                "lead": {"allOf": [{"$ref": "#/$defs/User"}, {"properties": {"phone": {"type": "string"}}}]},
+            }}]},
+        },
+    })
+    Lead = P.param.department.class_.param.lead.class_
+    assert {"email", "phone"} <= set(Lead.param)
+
+
+def test_from_json_schema_extension_of_nullable_definition_reuses_it():
+    P = param.Model.from_json_schema({
+        "type": "object",
+        "$defs": {"User": USER, "Maybe": {"anyOf": [{"$ref": "#/$defs/User"}, {"type": "null"}]}},
+        "properties": {"admin": {"allOf": [
+            {"$ref": "#/$defs/Maybe"}, {"properties": {"manager": {"$ref": "#/$defs/Maybe"}}},
+        ]}},
+    })
+    Manager = P.param.admin.class_.param.manager.class_
+    assert Manager.__name__ == "User"
+    assert Manager._model_required == {"email"}
+
+
+def test_from_json_schema_metadata_holds_original_schema():
+    first, second = {"type": "integer"}, {"minimum": 3}
+    P = param.Model.from_json_schema({
+        "type": "object", "properties": {"m": first},
+        "allOf": [{"properties": {"n": first}}, {"properties": {"n": second}}],
+    })
+    assert P.param.m.metadata["json_schema"] == first
+    assert P.param.n.metadata["json_schema"] == {"allOf": [first, second]}
+
+
 def test_from_json_schema_type_list_behind_reference():
     P = param.Model.from_json_schema({
         "type": "object", "$defs": {"Val": {"type": ["integer", "string", "null"]}},

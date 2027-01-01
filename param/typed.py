@@ -406,13 +406,13 @@ class ModelMetaclass(ParameterizedMetaclass):
             )
             if is_required or namespace[attr].default_factory is not None:
                 placeholders.add(attr)
+                # The default of a base class may be of another type.
+                if _raw_slot(namespace[attr], "default") is Undefined:
+                    default = namespace[attr]._slot_defaults["default"]
+                    namespace[attr].default = default(namespace[attr]) if callable(default) else copy.copy(default)
             if is_required:
                 # A factory of the base class must not fill in a required field.
                 namespace[attr].default_factory = None
-                # Nor must its default, which may be of another type.
-                if _raw_slot(namespace[attr], "default") is Undefined:
-                    default = namespace[attr]._slot_defaults["default"]
-                    namespace[attr].default = default(namespace[attr]) if callable(default) else default
                 required.add(attr)
             else:
                 required.discard(attr)

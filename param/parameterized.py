@@ -6445,7 +6445,10 @@ class ParameterizedMetaclass(type):
         # Hack: Had to disable re-validation of None values because the
         # automatic appending of an unknown value on Selector opens a whole
         # rabbit hole in regard to the validation.
-        if type_change or slot_overridden and param.default is not None:
+        # Model fields that are required or have a default_factory only hold
+        # their type's default as a placeholder, which need not be valid.
+        placeholder = param_name in mcs.__dict__.get('_model_placeholders', ())
+        if not placeholder and (type_change or slot_overridden and param.default is not None):
             try:
                 param._validate(param.default)
             # Param has no base validation exception class. Param Parameters raise

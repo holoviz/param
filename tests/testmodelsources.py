@@ -56,6 +56,44 @@ def test_annotated_types_length_bounds_list():
         P(items=[1, 2, 3, 4])
 
 
+def test_annotated_constraints_on_required_fields():
+    at = pytest.importorskip("annotated_types")
+
+    class P(param.Model):
+        x: t.Annotated[int, at.Ge(1)]
+        y: t.Annotated[float, {"bounds": (1, 5)}]
+        items: t.Annotated[list[int], at.MinLen(1)]
+
+    class Q(P):
+        x: t.Annotated[int, at.Ge(2)]
+
+    assert P._model_required == {"x", "y", "items"}
+    assert Q.param.x.bounds == (2, None)
+    assert P(x=1, y=1, items=[1]).x == 1
+    with pytest.raises(TypeError, match="'x'"):
+        P(y=1, items=[1])
+    for invalid in ({"x": 0}, {"x": None}, {"y": 0}, {"items": []}):
+        with pytest.raises(ValueError):
+            P(**{"x": 1, "y": 1, "items": [1], **invalid})
+    with pytest.raises(ValueError):
+        Q(x=1, y=1, items=[1])
+
+
+def test_annotated_constraints_on_default_factory():
+    at = pytest.importorskip("annotated_types")
+
+    class P(param.Model):
+        items: t.Annotated[list[int], at.MinLen(1)] = param.Field(default_factory=lambda: [1])
+
+    class Q(P):
+        items: t.Annotated[list[int], at.MinLen(2)] = param.Field(default_factory=lambda: [1, 2])
+
+    assert P().items == [1]
+    assert Q().items == [1, 2]
+    with pytest.raises(ValueError):
+        Q(items=[1])
+
+
 def test_annotated_mapping_bounds_take_precedence():
     at = pytest.importorskip("annotated_types")
 
@@ -240,6 +278,28 @@ def test_from_pydantic_unwraps_secret_values():
     P = param.Model.from_pydantic(Credentials)
     assert isinstance(P.param.token, param.String)
     assert param.Model.from_pydantic(Credentials(token="abc")).token == "abc"
+
+
+def test_from_pydantic_required_constrained_fields():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Form(pydantic.BaseModel):
+        page: int = pydantic.Field(gt=0)
+        zip: str = pydantic.Field(pattern=r"^\d{5}$")
+        tags: list[str] = pydantic.Field(min_length=1)
+        sizes: list[int] = pydantic.Field([1], min_length=1)
+
+    for P in (param.Model.from_pydantic(Form), param.Model.from_json_schema(Form.model_json_schema())):
+        assert P._model_required == {"page", "zip", "tags"}
+        assert P.param.page.bounds == (0, None)
+        assert P.param.zip.regex == r"^\d{5}$"
+        draft = P.construct()
+        assert draft.missing_required() == ["page", "tags", "zip"]
+        with pytest.raises(ValueError):
+            draft.page = 0
+        assert P(page=1, zip="10115", tags=["a"]).sizes == [1]
+
+    assert param.Model.from_pydantic(Form(page=3, zip="10115", tags=["a"])).page == 3
 
 
 def test_from_pydantic_rejects_param_field_name():

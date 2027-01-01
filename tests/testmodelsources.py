@@ -316,6 +316,59 @@ def test_from_pydantic_float_accepts_int():
         p.weights = ["a"]
 
 
+@pytest.fixture
+def hierarchy():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Base(pydantic.BaseModel):
+        size: int = pydantic.Field(5, gt=0, description="Size", title="SIZE")
+        names: list[str] = pydantic.Field(default_factory=lambda: ["a"])
+
+    class Sub(Base):
+        size: int = -1
+        names: list[int]
+        extra: int = 2
+
+    return Base, Sub
+
+
+def test_from_pydantic_accepts_subclass_instances(hierarchy):
+    pydantic = pytest.importorskip("pydantic")
+    Base, Sub = hierarchy
+
+    class Holder(pydantic.BaseModel):
+        item: Base
+        items: list[Base] = []
+
+    p = param.Model.from_pydantic(Holder(item=Sub(names=[1]), items=[Sub(names=[2])]))
+    assert p.item.extra == 2
+    assert p.items[0].names == [2]
+    assert isinstance(p.item, type(p).param.item.class_)
+
+
+def test_from_pydantic_redeclared_fields_replace_inherited(hierarchy):
+    S = param.Model.from_pydantic(hierarchy[1])
+
+    assert S.param.size.default == -1
+    assert S.param.size.bounds is None
+    assert S.param.size.doc is None
+    assert S.param.size.label == "Size"
+    assert S.param.names.item_type is int
+    assert S._model_required == {"names"}
+
+
+def test_from_pydantic_generic_model():
+    pydantic = pytest.importorskip("pydantic")
+    T = t.TypeVar("T")
+
+    class Box(pydantic.BaseModel, t.Generic[T]):
+        value: T
+
+    P = param.Model.from_pydantic(Box[int])
+    assert isinstance(P.param.value, param.Integer)
+    assert P(value=1).value == 1
+
+
 def test_from_pydantic_rejects_param_field_name():
     pydantic = pytest.importorskip("pydantic")
 

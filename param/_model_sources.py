@@ -17,6 +17,7 @@ import typing as t
 from collections.abc import Mapping
 from typing import Any
 
+from .parameterized import Undefined
 from .parameters import ListSelector, NumericTuple, Range, String
 from .typed import Field, Model, ModelMetaclass, _annotation_parameter_factory
 
@@ -45,7 +46,7 @@ def _check_field_name(name: str, source: str) -> None:
 
 
 def _create_model(
-    base: type[Model],
+    bases: tuple[type[Model], ...],
     name: str,
     annotations: dict[str, Any],
     fields: dict[str, Any],
@@ -60,18 +61,22 @@ def _create_model(
     }
     if doc:
         namespace["__doc__"] = doc
-    return t.cast("type[Model]", ModelMetaclass(name, (base,), namespace))
+    return t.cast("type[Model]", ModelMetaclass(name, bases, namespace))
 
 
 # pydantic
 
 
-def _is_pydantic_model(obj: Any) -> bool:
+def _is_pydantic_model(obj: Any) -> t.TypeGuard[type[BaseModel]]:
     try:
         from pydantic import BaseModel
     except ImportError:
         return False
     return isinstance(obj, type) and issubclass(obj, BaseModel)
+
+
+# Slots a redeclared field must not inherit from the converted base model.
+_DETACHED_SLOTS = ("bounds", "inclusive_bounds", "step", "regex", "item_type", "doc", "_label")
 
 
 def _is_secret_str(obj: Any) -> bool:
@@ -86,10 +91,19 @@ class _PydanticConverter:
         self.in_progress: set[type] = set()
 
     def convert(self, model: type[BaseModel], name: str | None = None) -> type[Model]:
+        from pydantic import BaseModel
+
         if model in self.converted:
             return self.converted[model]
         self.in_progress.add(model)
         try:
+            # Subclass the converted bases, so that a field typed with a base
+            # model accepts instances of its subclasses.
+            bases = tuple(
+                self.convert(b) for b in model.__bases__
+                if b is not BaseModel and _is_pydantic_model(b)
+            )
+            inherited = {fname for b in bases for fname in b.param}
             annotations: dict[str, Any] = {}
             fields: dict[str, Any] = {}
             for fname, info in model.model_fields.items():
@@ -99,8 +113,10 @@ class _PydanticConverter:
                     annotation = _subscript(t.Annotated, (annotation, *info.metadata))
                 annotations[fname] = annotation
                 fields[fname] = self.field(info)
+                if fname in inherited:
+                    self.detach(annotation, fields[fname])
             cls = _create_model(
-                self.base, name or model.__name__, annotations, fields,
+                bases or (self.base,), name or model.__name__, annotations, fields,
                 model.__doc__, model.__module__,
             )
         finally:
@@ -108,11 +124,21 @@ class _PydanticConverter:
         self.converted[model] = cls
         return cls
 
+    def detach(self, annotation: Any, field: Any) -> None:
+        """Reset what Param would inherit, as pydantic fields replace those of the base."""
+        ptype, inferred = _annotation_parameter_factory(annotation)
+        for slot in _DETACHED_SLOTS:
+            if slot in ptype._slot_defaults and slot not in inferred:
+                field.kwargs.setdefault(slot.lstrip("_"), ptype._slot_defaults[slot])
+        if field.default is not Undefined:
+            field.default_factory = None
+
     def rewrite(self, annotation: Any) -> Any:
         """Replace nested pydantic models with their converted Model classes."""
         if _is_pydantic_model(annotation):
-            # A self-referencing model cannot be converted before it exists.
-            if annotation in self.in_progress:
+            # A self-referencing model, or a subclass of it, cannot be converted
+            # before the model exists.
+            if issubclass(annotation, tuple(self.in_progress)):
                 return Any
             return self.convert(annotation)
         if _is_secret_str(annotation):
@@ -291,7 +317,7 @@ class _SchemaConverter:
             for pname, prop in schema.get("properties", {}).items():
                 _check_field_name(pname, f"schema {name!r}")
                 annotations[pname], fields[pname] = self.property(prop, pname, pname in required)
-            cls = _create_model(self.base, name, annotations, fields, schema.get("description"), self.module)
+            cls = _create_model((self.base,), name, annotations, fields, schema.get("description"), self.module)
         finally:
             if key:
                 self.in_progress.discard(key)

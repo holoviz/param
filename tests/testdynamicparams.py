@@ -52,6 +52,27 @@ class TestDynamicParameterBasics(TestDynamicParameters):
         self.assertEqual(
             self.t1.param['y']._value_is_dynamic(self.t1), False)
 
+    def test_set_dynamic_time_fn_sublistattr(self):
+        """set_dynamic_time_fn propagates to subobjects via sublistattr."""
+        class Inner(param.Parameterized):
+            x = param.Dynamic(default=numbergen.UniformRandom(lbound=-1, ubound=1, seed=1))
+
+        class Outer(param.Parameterized):
+            inner = param.Parameter(default=None)
+
+            def __init__(self, **params):
+                super().__init__(**params)
+                self.inners = [Inner()]
+
+        outer = Outer()
+        time_fn = lambda: 0
+        outer.param.set_dynamic_time_fn(time_fn, sublistattr='inners')
+
+        inner = outer.inners[0]
+        self.assertIs(inner._Dynamic_time_fn, time_fn)
+        gen = inner.param.get_value_generator('x')
+        self.assertIs(gen._Dynamic_time_fn, time_fn)
+
     def test_inspect_x(self):
         """No value generated yet."""
         self.assertEqual(self.t1.param.inspect_value('x'), None)

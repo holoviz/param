@@ -370,7 +370,9 @@ class _SchemaConverter:
             kwargs["label"] = prop["title"]
 
         if "default" in prop:
-            kwargs["default"] = self.default(prop["default"], annotation)
+            kwargs["default"] = self.default(copy.deepcopy(prop["default"]), annotation)
+            if isinstance(kwargs["default"], (list, dict)):
+                kwargs["instantiate"] = True
         elif not required:
             nullable = True
             kwargs["default"] = None
@@ -496,10 +498,14 @@ class _SchemaConverter:
             inner = non_none[0] if len(non_none) == 1 else inner
         if inner in (dt.date, dt.datetime):
             return _parse_date(value, inner)
-        if isinstance(value, list) and (inner is tuple or t.get_origin(inner) is tuple):
-            return tuple(value)
+        origin, args = t.get_origin(inner), t.get_args(inner)
+        if isinstance(value, list) and (inner is tuple or origin is tuple):
+            return tuple(map(self.default, value, args)) if len(args) == len(value) else tuple(value)
+        if isinstance(value, list) and origin is list:
+            return [self.default(v, args[0]) for v in value]
         if isinstance(inner, type) and issubclass(inner, Model) and isinstance(value, Mapping):
-            return inner(**value)
+            annotations = inner.__annotations__
+            return inner(**{k: self.default(v, annotations.get(k)) for k, v in value.items()})
         return value
 
 

@@ -695,3 +695,32 @@ def test_from_json_schema_number_accepts_integers():
     p = P(weights=[1, 2.5])
     assert p.weights == [1, 2.5]
     assert (p.value, p.other) == (1, 1)
+
+
+def test_from_json_schema_converts_nested_defaults():
+    item = {"type": "object", "properties": {
+        "x": {"type": "integer"}, "day": {"type": "string", "format": "date"},
+    }}
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "items": {"type": "array", "items": item, "default": [{"x": 1, "day": "2024-01-01"}]},
+        "days": {"type": "array", "items": {"type": "string", "format": "date"}, "default": ["2024-01-01"]},
+    }})
+    p = P()
+    assert isinstance(p.items[0], P.param.items.item_type)
+    assert (p.items[0].x, p.items[0].day) == (1, dt.date(2024, 1, 1))
+    assert p.days == [dt.date(2024, 1, 1)]
+
+
+def test_from_json_schema_mutable_defaults_are_not_shared():
+    schema = {"type": "object", "properties": {
+        "any": {"default": ["a"]},
+        "union": {"anyOf": [{"type": "array"}, {"type": "string"}], "default": ["a"]},
+        "items": {"type": "array", "default": ["a"]},
+    }}
+    P = param.Model.from_json_schema(schema)
+    a, b = P(), P()
+    P.param["items"].default.append("class")
+    for pname in ("any", "union", "items"):
+        getattr(a, pname).append("b")
+        assert getattr(b, pname) == ["a"]
+        assert schema["properties"][pname]["default"] == ["a"]

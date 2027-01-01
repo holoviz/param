@@ -143,7 +143,7 @@ def model_from_traitlets(
             values[attr] = _trait_value(source, key)
             p = _compatible(p, values[attr])
         fields[attr] = p
-    model = _create_model(base, name or cls.__name__, {}, fields, cls.__doc__, cls.__module__)
+    model = _create_model((base,), name or cls.__name__, {}, fields, cls.__doc__, cls.__module__)
     if source is cls:
         return model
     mirror = model(**values)
@@ -188,7 +188,7 @@ def _reduce(self):
 
 def _restore(base, name, fields, values):
     fields.update(unlink=_unlink, __reduce__=_reduce)
-    return _create_model(base, name, {}, fields, None, __name__)(**values)
+    return _create_model((base,), name, {}, fields, None, __name__)(**values)
 
 
 def _same(a, b):

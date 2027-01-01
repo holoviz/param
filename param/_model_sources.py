@@ -246,6 +246,15 @@ def _parse_date(value: Any, kind: Any) -> Any:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _limit(prop: Mapping[str, Any], limit: str, exclusive_limit: str) -> tuple[Any, bool]:
+    """Return a numeric limit and whether it is inclusive."""
+    value, exclusive = prop.get(limit), prop.get(exclusive_limit)
+    if exclusive is None or isinstance(exclusive, bool):
+        # OpenAPI 3.0 uses a boolean that modifies minimum/maximum.
+        return value, not exclusive
+    return (exclusive if value is None else value), False
+
+
 def _is_date_union(options: list[dict[str, Any]]) -> bool:
     """Match param's Date export: date-time, date and an ISO pattern string branch."""
     if not options or any(o.get("type") != "string" for o in options):
@@ -326,9 +335,10 @@ class _SchemaConverter:
         return cls
 
     def property(self, prop: Mapping[str, Any], pname: str, required: bool) -> tuple[Any, Any]:
-        original = prop
+        # `true` is the schema that accepts anything.
+        original = prop = {} if prop is True else prop
         prop = self.resolve(prop)
-        nullable = False
+        nullable = prop.get("nullable") is True
         kwargs: dict[str, Any] = {"metadata": {"json_schema": dict(original)}}
 
         for key in ("anyOf", "oneOf"):
@@ -421,11 +431,11 @@ class _SchemaConverter:
             return str
 
         if type_ in ("integer", "number"):
-            low = prop.get("minimum", prop.get("exclusiveMinimum"))
-            high = prop.get("maximum", prop.get("exclusiveMaximum"))
+            low, low_inclusive = _limit(prop, "minimum", "exclusiveMinimum")
+            high, high_inclusive = _limit(prop, "maximum", "exclusiveMaximum")
             if low is not None or high is not None:
                 kwargs["bounds"] = (low, high)
-                kwargs["inclusive_bounds"] = ("exclusiveMinimum" not in prop, "exclusiveMaximum" not in prop)
+                kwargs["inclusive_bounds"] = (low_inclusive, high_inclusive)
             if "multipleOf" in prop:
                 kwargs["step"] = prop["multipleOf"]
             return _JSON_TYPES[type_]
@@ -518,4 +528,5 @@ def model_from_json_schema(
     if resolved.get("type", "object") != "object":
         raise ValueError("Model.from_json_schema expects a schema of type 'object'.")
     converter = _SchemaConverter(base, schema, module or __name__)
-    return t.cast("type[Model]", converter.model(schema, name or _class_name(schema.get("title") or "Model")))
+    name = name or _class_name(resolved.get("title") or resolved.get("$name") or "Model")
+    return t.cast("type[Model]", converter.model(resolved, name))

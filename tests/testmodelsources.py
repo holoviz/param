@@ -724,3 +724,29 @@ def test_from_json_schema_mutable_defaults_are_not_shared():
         getattr(a, pname).append("b")
         assert getattr(b, pname) == ["a"]
         assert schema["properties"][pname]["default"] == ["a"]
+
+
+def test_from_json_schema_openapi_keywords():
+    P = param.Model.from_json_schema({"type": "object", "properties": {
+        "closed": {"type": "integer", "minimum": 0, "exclusiveMinimum": False, "default": 0},
+        "open": {"type": "integer", "maximum": 5, "exclusiveMaximum": True, "default": 0},
+        "maybe": {"type": "integer", "nullable": True},
+    }, "required": ["maybe"]})
+    assert P.param.closed.inclusive_bounds == (True, True)
+    assert P.param.open.bounds == (None, 5)
+    assert P.param.open.inclusive_bounds == (True, False)
+    assert P.param.maybe.allow_None
+
+
+def test_from_json_schema_true_property():
+    P = param.Model.from_json_schema({"type": "object", "properties": {"m": True}})
+    assert type(P.param.m) is param.Parameter
+
+
+def test_from_json_schema_root_ref():
+    P = param.Model.from_json_schema({
+        "$ref": "#/$defs/Node",
+        "$defs": {"Node": {"type": "object", "properties": {"child": {"$ref": "#/$defs/Node"}}}},
+    })
+    assert P.__name__ == "Node"
+    assert P(child=P()).child.child is None

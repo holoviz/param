@@ -103,6 +103,21 @@ def _add_error(
     errors.append({'loc': loc, 'reason': reason, 'code': code})
 
 
+def _has_empty_selector_default(p: t.Any) -> bool:
+    """Whether ``p`` is a selector whose empty selection is ``None``.
+
+    ``ListSelector`` and ``ObjectSelector`` default to ``None`` (no
+    selection) without setting ``allow_None``, so ``None`` is the value
+    ``to_dict`` writes for them even though assigning ``None`` is
+    rejected. Serialization must therefore accept ``None`` back for
+    these parameters, and their schema must allow ``null``, or the
+    exported dict cannot be read back.
+    """
+    from .parameters import Selector
+
+    return isinstance(p, Selector) and p.default is None and not p.allow_None
+
+
 def _redact_secret_errors(
     errors: list[dict[str, t.Any]], start: int, name: str
 ) -> None:
@@ -1232,13 +1247,24 @@ class DictSerialization(Serialization):
             if name in values and isinstance(cp, Selector) and not cp.check_on_set
             and (secret_loc is not None or policy.get(name, (False, True))[0])
         ]
+        # An empty selector selection is None, which the constructor
+        # rejects; omitting it leaves the same None default in place.
+        class_params = target_cls.param.objects('existing')
+        empty_none = {
+            name for name, value in values.items()
+            if value is None and name in class_params
+            and _has_empty_selector_default(class_params[name])
+        }
+        held = [name for name in held if name not in empty_none]
 
         def build() -> Parameterized:
             with _frozen_options(ctx.safe):
                 return _build()
 
         def _build() -> Parameterized:
-            instance = target_cls(**{k: v for k, v in values.items() if k not in held})
+            instance = target_cls(**{
+                k: v for k, v in values.items() if k not in held and k not in empty_none
+            })
             # Keep the secret/serializable settings of the instance this replaces.
             for name, (secret, serializable) in policy.items():
                 ip = instance.param[name]
@@ -1280,37 +1306,56 @@ class DictSerialization(Serialization):
         unrestored: list[str] = []
 
         def update() -> None:
+            # An empty selector selection is None, which assignment
+            # rejects unless allow_None is set; allow it for this update
+            # only and restore it afterwards.
+            toggled = {
+                k: current[k].allow_None for k, v in values.items()
+                if v is None and k in current and _has_empty_selector_default(current[k])
+            }
+            for k in toggled:
+                object.__setattr__(current[k], 'allow_None', True)
             try:
-                # Untrusted input never grows an open selector's shared options.
-                with _frozen_options(ctx.safe):
-                    params.update(values)
-            except Exception:
-                with discard_events(pobj):
-                    for k, v in originals.items():
-                        ip = priv.params.get(k)
-                        if ip is not None:
-                            # A watcher may have flagged the parameter after the
-                            # update; these slots are set directly so that
-                            # Parameter watchers do not fire.
-                            object.__setattr__(ip, 'constant', flags[k][0])
-                            object.__setattr__(ip, 'readonly', flags[k][1])
-                        try:
-                            setattr(pobj, k, v)
-                        except Exception:
-                            pass
-                    # Restoring a value above disconnects its reference, and
-                    # assigning the reference again reconnects it.
-                    for k, ref in refs.items():
-                        if priv.refs.get(k) is not ref:
+                try:
+                    # Untrusted input never grows an open selector's shared options.
+                    with _frozen_options(ctx.safe):
+                        params.update(values)
+                except Exception:
+                    with discard_events(pobj):
+                        for k, v in originals.items():
+                            ip = priv.params.get(k)
+                            if ip is not None:
+                                # A watcher may have flagged the parameter after the
+                                # update; these slots are set directly so that
+                                # Parameter watchers do not fire.
+                                object.__setattr__(ip, 'constant', flags[k][0])
+                                object.__setattr__(ip, 'readonly', flags[k][1])
                             try:
-                                setattr(pobj, k, ref)
+                                setattr(pobj, k, v)
                             except Exception:
                                 pass
-                unrestored.extend(
-                    k for k, v in originals.items()
-                    if not Comparator.is_equal(params.get_value_generator(k), v)
-                )
-                raise
+                        # Restoring a value above disconnects its reference, and
+                        # assigning the reference again reconnects it.
+                        for k, ref in refs.items():
+                            if priv.refs.get(k) is not ref:
+                                try:
+                                    setattr(pobj, k, ref)
+                                except Exception:
+                                    pass
+                    unrestored.extend(
+                        k for k, v in originals.items()
+                        if not Comparator.is_equal(params.get_value_generator(k), v)
+                    )
+                    raise
+            finally:
+                # The update may have copied the instance parameters, so
+                # restore allow_None on the copies now in place as well
+                # as on the objects captured before the update.
+                now = params.objects('existing')
+                for k, allow_none in toggled.items():
+                    object.__setattr__(current[k], 'allow_None', allow_none)
+                    if k in now and now[k] is not current[k]:
+                        object.__setattr__(now[k], 'allow_None', allow_none)
 
         cls._run_application_code(
             update, 'update', type(pobj), pobj, values, {}, ctx, (), unrestored=unrestored,
@@ -1558,7 +1603,15 @@ class DictSerialization(Serialization):
         from .parameters import List as ParamList, ListSelector, Selector
 
         if raw is None:
-            if p.allow_None or (isinstance(p, Selector) and not isinstance(p, ListSelector) and None in p.objects):
+            if (
+                p.allow_None
+                or _has_empty_selector_default(p)
+                or (
+                    isinstance(p, Selector)
+                    and not isinstance(p, ListSelector)
+                    and None in p.objects
+                )
+            ):
                 return None
             _add_error(errors, loc, f"Parameter {p.name!r} does not allow None.", 'value_error')
             return _INVALID
@@ -2014,7 +2067,7 @@ class DictSerialization(Serialization):
         enum_has_none = (
             isinstance(p, Selector) and not isinstance(p, ListSelector) and None in type_schema.get('enum', ())
         )
-        if p.allow_None and type_schema and not enum_has_none:
+        if (p.allow_None or _has_empty_selector_default(p)) and type_schema and not enum_has_none:
             prop_schema = _js.nullable(type_schema)
         else:
             prop_schema = dict(type_schema)

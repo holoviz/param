@@ -1023,6 +1023,272 @@ class TestParamDepends:
         inst.a = 2
         assert method_count == 1
 
+    def test_param_depends_on_method_order_reversed_declaration(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb1', watch=True)
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('x', watch=True)
+            def cb1(self):
+                calls.append('cb1')
+
+        d = D()
+        d.x = 5
+        assert calls == ['cb1', 'cb2']
+
+    def test_param_depends_on_method_order_transitive_and_unwatched(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb2', watch=True)
+            def cb3(self):
+                calls.append('cb3')
+
+            @param.depends('helper', watch=True)
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('cb1')
+            def helper(self):
+                pass
+
+            @param.depends('x', watch=True)
+            def cb1(self):
+                calls.append('cb1')
+
+        d = D()
+        d.x = 5
+        assert calls == ['cb1', 'cb2', 'cb3']
+
+    def test_param_depends_on_method_order_diamond_preserves_declaration_order(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb2', 'cb3', watch=True)
+            def cb4(self):
+                calls.append('cb4')
+
+            @param.depends('x', watch=True)
+            def independent(self):
+                calls.append('independent')
+
+            @param.depends('cb1', watch=True)
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('cb1', watch=True)
+            def cb3(self):
+                calls.append('cb3')
+
+            @param.depends('x', watch=True)
+            def cb1(self):
+                calls.append('cb1')
+
+        d = D()
+        d.x = 5
+        assert calls == ['independent', 'cb1', 'cb2', 'cb3', 'cb4']
+
+    def test_param_depends_on_method_order_on_init(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb1', watch=True, on_init=True)
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('x', watch=True, on_init=True)
+            def cb1(self):
+                calls.append('cb1')
+
+        d = D()
+        assert calls == ['cb1', 'cb2']
+        calls.clear()
+        d.x = 5
+        assert calls == ['cb1', 'cb2']
+
+    def test_param_depends_on_method_order_subclass_override(self):
+        calls = []
+
+        class Base(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb1', watch=True)
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('x', watch=True)
+            def cb1(self):
+                calls.append('base_cb1')
+
+        class Sub(Base):
+            @param.depends('x', watch=True)
+            def cb1(self):
+                calls.append('sub_cb1')
+
+        s = Sub()
+        s.x = 5
+        assert calls == ['sub_cb1', 'cb2']
+
+    def test_param_depends_on_method_order_dynamic_subparameter(self):
+        calls = []
+
+        class Sub(param.Parameterized):
+            x = param.Number(0)
+
+        class Main(param.Parameterized):
+            sub = param.Parameter()
+
+            @param.depends('cb1', watch=True)
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('sub.x', watch=True)
+            def cb1(self):
+                calls.append('cb1')
+
+        sub1 = Sub()
+        main = Main(sub=sub1)
+        sub1.x = 1
+        assert calls == ['cb1', 'cb2']
+
+        calls.clear()
+        sub2 = Sub(x=2)
+        main.sub = sub2
+        assert calls == ['cb1', 'cb2']
+
+        calls.clear()
+        sub2.x = 3
+        assert calls == ['cb1', 'cb2']
+
+    def test_param_depends_on_method_order_subclass_reverses_dependency(self):
+        calls = []
+
+        class Base(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb1', watch=True)
+            def cb2(self):
+                calls.append('base_cb2')
+
+            @param.depends('x', watch=True)
+            def cb1(self):
+                calls.append('base_cb1')
+
+        class Sub(Base):
+            @param.depends('cb2', watch=True)
+            def cb1(self):
+                calls.append('sub_cb1')
+
+            @param.depends('x', watch=True)
+            def cb2(self):
+                calls.append('sub_cb2')
+
+        s = Sub()
+        s.x = 5
+        assert calls == ['sub_cb2', 'sub_cb1']
+
+    def test_param_depends_on_method_order_queued(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('cb1', watch='queued')
+            def cb2(self):
+                calls.append('cb2')
+
+            @param.depends('x', watch='queued')
+            def cb1(self):
+                calls.append('cb1')
+
+        d = D()
+        d.x = 1
+        assert calls == ['cb1', 'cb2']
+
+    def test_param_depends_on_method_order_unwatched_diamond(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('u1', 'u2', watch=True)
+            def cb_top(self):
+                calls.append('cb_top')
+
+            @param.depends('cb_base')
+            def u1(self):
+                pass
+
+            @param.depends('cb_base')
+            def u2(self):
+                pass
+
+            @param.depends('x', watch=True)
+            def cb_base(self):
+                calls.append('cb_base')
+
+        d = D()
+        d.x = 1
+        assert calls == ['cb_base', 'cb_top']
+
+    def test_param_depends_on_method_order_preserves_parameter_only_order(self):
+        calls = []
+
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            @param.depends('x', watch=True)
+            def z_first(self):
+                calls.append('z_first')
+
+            @param.depends('x', watch=True)
+            def a_second(self):
+                calls.append('a_second')
+
+            @param.depends('x', watch=True)
+            def m_third(self):
+                calls.append('m_third')
+
+        d = D()
+        d.x = 1
+        assert calls == ['z_first', 'a_second', 'm_third']
+
+    def test_order_watched_methods_cycle_fallback(self):
+        class D(param.Parameterized):
+            x = param.Number(0)
+
+            def a(self):
+                pass
+
+            def b(self):
+                pass
+
+            @param.depends('x', watch=True)
+            def c(self):
+                pass
+
+        D.a._dinfo = {'dependencies': ('b',), 'watch': True}
+        D.b._dinfo = {'dependencies': ('a',), 'watch': True}
+
+        watched = [
+            ('a', False, False, (), ()),
+            ('b', False, False, (), ()),
+            ('c', False, False, (), ()),
+        ]
+        ordered = param.parameterized._order_watched_methods(D, watched)
+        assert [entry[0] for entry in ordered] == ['c', 'a', 'b']
+
     async def test_param_depends_on_method_async(self):
 
         method_count = 0

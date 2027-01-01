@@ -54,11 +54,11 @@ Once you've declared your parameters, a whole wealth of features and better beha
 
 ```{code-block} python
 >>> B(a="four")
-ValueError: Parameter 'a' must be an integer.
+ValueError: Integer parameter 'B.a' must be an integer, not <class 'str'>.
 
 >>> o2 = B()
 >>> o2.b = -5
-ValueError: Parameter 'b' must be at least 0
+ValueError: Integer parameter 'B.b' must be at least 0, not -5.
 ```
 
 Of course, you could always add more code to an ordinary Python class to check for errors like that, but as described in the [User Guide](user_guide/Simplifying_Codebases), that quickly gets unwieldy, with dozens of lines of exceptions, assertions, property definitions, and decorators that obscure what you actually wrote your code to do. Param lets you focus on the code you're writing, while letting your users know exactly what inputs they can supply.

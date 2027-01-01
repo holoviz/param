@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, dataclass_transform
 
 from .parameterized import (
+    Event,
     Parameter,
     Parameterized,
     ParameterizedMetaclass,
@@ -387,6 +388,12 @@ class ModelMetaclass(ParameterizedMetaclass):
         )
 
 
+def _mark_set(*events: Event) -> None:
+    # Rebound rather than mutated, since a shallow copy shares the set.
+    for event in events:
+        event.obj._model_unset = event.obj._model_unset - {event.name}
+
+
 class Model(Parameterized, metaclass=ModelMetaclass):
     """A Parameterized subclass that synthesizes Parameters from type annotations."""
 
@@ -431,12 +438,9 @@ class Model(Parameterized, metaclass=ModelMetaclass):
         """
         inst = cls.__new__(cls)
         Parameterized.__init__(inst, **params)
-        unset = set(cls._model_required - params.keys())
-        inst._model_unset = unset
-        if unset:
-            def mark_set(*events):
-                unset.difference_update(event.name for event in events)
-            inst.param.watch(mark_set, sorted(unset), onlychanged=False)
+        inst._model_unset = set(cls._model_required - params.keys())
+        if inst._model_unset:
+            inst.param.watch(_mark_set, sorted(inst._model_unset), onlychanged=False)
         return inst
 
     def missing_required(self) -> list[str]:

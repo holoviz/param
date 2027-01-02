@@ -905,6 +905,31 @@ class TestWatchMethod(unittest.TestCase):
         obj.b = 3
         self.assertEqual(obj.c, 6)
 
+    def test_deepcopy_nested_watcher(self):
+        class Branch(param.Parameterized):
+            child = param.ClassSelector(class_=SimpleWatchExample, default=SimpleWatchExample())
+
+        class Parent(param.Parameterized):
+            branch = param.ClassSelector(class_=Branch, default=Branch())
+            observed = param.List()
+
+            @param.depends('branch.child.a', watch=True)
+            def record(self):
+                self.observed.append(self.branch.child.a)
+
+        parent = Parent()
+        copied = copy.deepcopy(parent)
+        copied.branch.child.a = 1
+        assert copied.observed == [1]
+        assert parent.observed == []
+
+        old = copied.branch.child
+        copied.branch.child = SimpleWatchExample(a=2)
+        old.a = 3
+        copied.branch.child.a = 4
+        assert copied.observed == [1, 2, 4]
+        assert parent.observed == []
+
     def test_watcher_method_deepcopy(self):
         obj = WatchMethodExample(b=5)
 

@@ -294,6 +294,114 @@ class TestDynamicCallableAcrossNumberSiblings(unittest.TestCase):
                 self.assertEqual(P().v, expected)
 
 
+class TestSetDynamicTimeFn(unittest.TestCase):
+    """Regression tests for cls/instance.param.set_dynamic_time_fn() (#668)."""
+
+    def setUp(self):
+        super().setUp()
+        self._orig_time_dependent = param.Dynamic.time_dependent
+        param.Dynamic.time_dependent = True
+
+    def tearDown(self):
+        param.Dynamic.time_dependent = self._orig_time_dependent
+        super().tearDown()
+
+    def test_class_set_dynamic_time_fn_updates_existing_generator(self):
+        class Foo(param.Parameterized):
+            x = param.Dynamic(default=numbergen.UniformRandom(lbound=-1, ubound=1, seed=1))
+            y = param.Dynamic(default=1)
+
+        orig_default_time_fn = param.Dynamic.time_fn
+        custom_time = param.Time(time_type=int)
+        custom_time(0)
+
+        Foo.param.set_dynamic_time_fn(custom_time)
+
+        gen = Foo.param.get_value_generator('x')
+        self.assertIs(gen._Dynamic_time_fn, custom_time)
+        # Shared descriptor default Dynamic.time_fn must remain unchanged.
+        self.assertIs(param.Dynamic.time_fn, orig_default_time_fn)
+        self.assertIs(Foo.param.x.time_fn, orig_default_time_fn)
+
+        v1 = Foo.x
+        with param.Dynamic.time_fn as global_t:
+            global_t += 1
+            v2 = Foo.x
+        self.assertEqual(v1, v2)
+
+        custom_time += 1
+        v3 = Foo.x
+        self.assertNotEqual(v1, v3)
+
+    def test_class_set_dynamic_time_fn_none_disables_caching(self):
+        class Foo(param.Parameterized):
+            x = param.Dynamic(default=numbergen.UniformRandom(lbound=-1, ubound=1, seed=2))
+
+        Foo.param.set_dynamic_time_fn(None)
+        self.assertIsNone(Foo.param.get_value_generator('x')._Dynamic_time_fn)
+        self.assertNotEqual(Foo.x, Foo.x)
+
+    def test_class_assigned_generator_inherits_class_dynamic_time_fn(self):
+        class Foo(param.Parameterized):
+            a = param.Dynamic()
+            n = param.Number(default=1.0)
+
+        custom_time = param.Time(time_type=int)
+        custom_time(0)
+        Foo.param.set_dynamic_time_fn(custom_time)
+
+        Foo.a = numbergen.UniformRandom(lbound=-1, ubound=1, seed=3)
+        Foo.n = numbergen.UniformRandom(lbound=-1, ubound=1, seed=4)
+
+        self.assertIs(Foo.param.get_value_generator('a')._Dynamic_time_fn, custom_time)
+        self.assertIs(Foo.param.get_value_generator('n')._Dynamic_time_fn, custom_time)
+
+        a1 = Foo.a
+        with param.Dynamic.time_fn as global_t:
+            global_t += 1
+            a2 = Foo.a
+        self.assertEqual(a1, a2)
+
+        custom_time += 1
+        self.assertNotEqual(a1, Foo.a)
+
+    def test_instance_assigned_generator_inherits_class_dynamic_time_fn(self):
+        class Foo(param.Parameterized):
+            a = param.Dynamic()
+
+        custom_time = param.Time(time_type=int)
+        custom_time(0)
+        Foo.param.set_dynamic_time_fn(custom_time)
+
+        foo = Foo()
+        foo.a = numbergen.UniformRandom(lbound=-1, ubound=1, seed=5)
+        self.assertIs(foo.param.get_value_generator('a')._Dynamic_time_fn, custom_time)
+
+        v1 = foo.a
+        with param.Dynamic.time_fn as global_t:
+            global_t += 1
+            v2 = foo.a
+        self.assertEqual(v1, v2)
+
+        custom_time += 1
+        self.assertNotEqual(v1, foo.a)
+
+    def test_subclass_class_assignment_uses_subclass_dynamic_time_fn(self):
+        class Base(param.Parameterized):
+            a = param.Dynamic()
+
+        class Sub(Base):
+            pass
+
+        sub_time = param.Time(time_type=int)
+        sub_time(0)
+        Sub.param.set_dynamic_time_fn(sub_time)
+        Sub.a = numbergen.UniformRandom(lbound=-1, ubound=1, seed=6)
+
+        self.assertFalse(hasattr(Base, '_Dynamic_time_fn'))
+        self.assertIs(Sub.param.get_value_generator('a')._Dynamic_time_fn, sub_time)
+
+
 # Commented out block in the original doctest version.
 # Maybe these are features originally planned but never implemented
 

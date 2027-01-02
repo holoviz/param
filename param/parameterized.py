@@ -4424,15 +4424,18 @@ class Parameters:
 
     def set_dynamic_time_fn(self_, time_fn: Callable, sublistattr: str | None = None) -> None:
         """
-        Set ``time_fn`` for all :class:`param.Dynamic` Parameters of this class or
-        instance object that are currently being dynamically
-        generated.
+        Set ``_Dynamic_time_fn=time_fn`` for all :class:`param.Dynamic` Parameters
+        of this class or instance object that are currently being dynamically
+        generated (accessible via :meth:`get_value_generator`).
 
         Additionally, sets ``_Dynamic_time_fn=time_fn`` on this class or
         instance object, so that any future changes to Dynamic
         Parameters can inherit ``time_fn`` (e.g. if a :class:`param.Number` is changed
         from a float to a number generator, the number generator will
         inherit ``time_fn``).
+
+        This does not modify the shared class-level default ``Dynamic.time_fn``
+        attribute on the :class:`param.Parameter` object itself.
 
         If specified, sublistattr is the name of an attribute of this
         class or instance that contains an iterable collection of
@@ -4447,7 +4450,7 @@ class Parameters:
         for n, p in param_objs.items():
             if not hasattr(p, '_value_is_dynamic'):
                 continue
-            is_dynamic = p._value_is_dynamic(None, self_._cls) if self_.self is None else p._value_is_dynamic(self_.self)
+            is_dynamic = p._value_is_dynamic(None, self_.cls) if self_.self is None else p._value_is_dynamic(self_.self)
             if is_dynamic:
                 g = self_.get_value_generator(n, param_objs)
                 g._Dynamic_time_fn = time_fn
